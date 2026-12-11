@@ -531,7 +531,7 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
           <PanelHeader title="Rendite- & Kostenüberleitung" subtitle="Deterministische Kennzahlen (M2a synthetische Referenz)" />
           <div className="grid grid-cols-2 gap-x-6 gap-y-3 p-4 sm:grid-cols-3 sm:p-5">
             <KpiItem label="TWR (Zeitgewichtet)" value={formatPercent(summary.twrPct, { signed: true })} tone="positive" />
-            <KpiItem label="IZF (Geldgewichtet p.a.)" value={formatPercent(summary.izfPct, { signed: true })} tone="positive" />
+            <KpiItem label="IZF (p.a.)" value={formatPercent(summary.izfPct, { signed: true })} tone="positive" />
             <KpiItem label="Max. Drawdown" value={formatPercent(summary.maxDrawdownPct, { signed: true })} tone="negative" />
             <KpiItem label="Realisiert (FIFO)" value={formatEUR(summary.realizedPnlEUR, { signed: true })} tone="positive" />
             <KpiItem label="Dividenden netto" value={formatEUR(summary.dividendsNetEUR, { signed: true })} tone="positive" />

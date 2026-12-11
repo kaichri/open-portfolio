@@ -84,7 +84,7 @@ export function PositionsPage({
         cell: (info) => {
           const h = info.row.original;
           return (
-            <div className="min-w-[210px]">
+            <div className="min-w-[170px] max-w-[260px]">
               <Link
                 to="/positions/$instrumentId"
                 params={{ instrumentId: h.id }}
@@ -270,7 +270,7 @@ export function PositionsPage({
             aria-label="Positionsstatus filtern"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value as 'OPEN' | 'CLOSED' | 'ALL')}
-            className="min-h-[38px] rounded-[6px] border border-[var(--op-divider)] bg-[var(--op-bg)] px-3 text-[13px] text-[var(--op-text)]"
+            className="h-[38px] rounded-[6px] border border-[var(--op-divider)] bg-[var(--op-bg)] px-3 py-0 text-[13px] text-[var(--op-text)]"
           >
             <option value="OPEN">Offene Positionen</option>
             <option value="CLOSED">Geschlossene Positionen</option>
@@ -281,7 +281,7 @@ export function PositionsPage({
             aria-label="Anlageklasse filtern"
             value={assetFilter}
             onChange={(e) => setAssetFilter(e.target.value)}
-            className="min-h-[38px] rounded-[6px] border border-[var(--op-divider)] bg-[var(--op-bg)] px-3 text-[13px] text-[var(--op-text)]"
+            className="h-[38px] rounded-[6px] border border-[var(--op-divider)] bg-[var(--op-bg)] px-3 py-0 text-[13px] text-[var(--op-text)]"
           >
             <option value="ALL">Alle Klassen</option>
             <option value="ETF">ETF</option>
@@ -332,7 +332,7 @@ export function PositionsPage({
                           <th
                             key={header.id}
                             aria-sort={ariaSort}
-                            className={cn('px-3 py-2.5 first:pl-4 last:pr-4 font-medium whitespace-nowrap', isNumeric && 'text-right')}
+                            className={cn('px-2 py-2.5 first:pl-4 last:pr-4 font-medium whitespace-nowrap', isNumeric && 'text-right')}
                           >
                             <button
                               type="button"
@@ -368,7 +368,7 @@ export function PositionsPage({
                         return (
                           <td
                             key={cell.id}
-                            className={cn('px-3 py-3 first:pl-4 last:pr-4', isNumeric && 'text-right')}
+                            className={cn('px-2 py-3 first:pl-4 last:pr-4', isNumeric && 'text-right')}
                           >
                             {flexRender(cell.column.columnDef.cell, cell.getContext())}
                           </td>

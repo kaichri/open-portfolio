@@ -67,6 +67,12 @@ export function AllocationPage({ scope }: { scope: PortfolioScope }) {
       series: [
         {
           type: 'treemap',
+          left: 4,
+          right: 4,
+          top: 4,
+          bottom: 4,
+          width: 'auto',
+          height: 'auto',
           roam: false,
           nodeClick: false,
           breadcrumb: { show: false },
@@ -80,9 +86,9 @@ export function AllocationPage({ scope }: { scope: PortfolioScope }) {
           },
           upperLabel: {
             show: true,
-            height: 22,
-            color: '#E9EFF7',
-            fontSize: 11,
+            height: 24,
+            color: isDark ? '#E9EFF7' : '#172334',
+            fontSize: 12,
             fontWeight: 600,
           },
           levels: [

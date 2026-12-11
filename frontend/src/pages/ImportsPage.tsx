@@ -116,7 +116,7 @@ export function ImportsPage({ scope }: { scope: PortfolioScope }) {
                         [item.id]: e.target.value as 'SKIP_AS_DUPLICATE' | 'IMPORT_AS_DISTINCT' | '',
                       }))
                     }
-                    className="min-h-[38px] rounded-[6px] border border-[var(--op-warning)] bg-[var(--op-bg)] px-2.5 text-[12.5px]"
+                    className="h-[38px] rounded-[6px] border border-[var(--op-warning)] bg-[var(--op-bg)] px-2.5 py-0 text-[12.5px]"
                   >
                     <option value="">Entscheidung wählen…</option>
                     <option value="SKIP_AS_DUPLICATE">Als Dublette überspringen</option>

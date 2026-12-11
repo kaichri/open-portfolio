@@ -66,7 +66,7 @@ export function ActivityPage({ scope }: { scope: PortfolioScope }) {
             aria-label="Aktivitätstyp filtern"
             value={typeFilter}
             onChange={(e) => setTypeFilter(e.target.value)}
-            className="min-h-[38px] rounded-[6px] border border-[var(--op-divider)] bg-[var(--op-bg)] px-3 text-[13px]"
+            className="h-[38px] rounded-[6px] border border-[var(--op-divider)] bg-[var(--op-bg)] px-3 py-0 text-[13px]"
           >
             <option value="ALL">Alle Typen</option>
             <option value="KAUF">Kauf</option>
