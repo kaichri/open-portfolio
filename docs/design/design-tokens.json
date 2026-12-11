@@ -1,0 +1,208 @@
+{
+  "units": {
+    "length": "CSS px",
+    "fontWeight": "CSS numeric weight",
+    "color": "CSS color value"
+  },
+  "parqetObserved": {
+    "evidence": "Computed CSS and rendered element geometry in signed-in browser. Dark appearance with System selected. Sample-specific values.",
+    "theme": {
+      "active": "system-dark",
+      "available": [
+        "System",
+        "Hell",
+        "Dunkel"
+      ],
+      "lightComputed": null
+    },
+    "typography": {
+      "family": [
+        "Inter",
+        "Inter Fallback: Helvetica"
+      ],
+      "body": {
+        "px": 16,
+        "weight": 400
+      },
+      "portfolioTitle": {
+        "px": 24,
+        "weight": 400
+      },
+      "sectionTitle": {
+        "px": 18,
+        "weight": 500
+      },
+      "chartTab": {
+        "px": 14,
+        "weight": 500
+      },
+      "holdingsRow": {
+        "px": 14,
+        "weight": 400
+      }
+    },
+    "desktop": {
+      "sidebarPx": 256,
+      "searchControlHeightPx": 63,
+      "portfolioHeaderHeightPx": 366,
+      "contentInsetPx": 32,
+      "chartTabGroupHeightPx": 45,
+      "chartTabPaddingPx": [
+        8,
+        0
+      ],
+      "chartGroupPaddingPx": [
+        4,
+        32
+      ],
+      "chartTabRadiusPx": 6,
+      "holdingsRowHeightExamplePx": 75
+    },
+    "tablet": {
+      "viewport": [
+        768,
+        900
+      ],
+      "documentWidthPx": 753,
+      "drawerPx": 256,
+      "holdingsRowHeightExamplePx": 109,
+      "contentInsetPx": 32
+    },
+    "mobile": {
+      "viewport": [
+        390,
+        844
+      ],
+      "documentWidthPx": 375,
+      "closedDrawerWidthPx": 375,
+      "openDrawerWidthPx": 384,
+      "contentInsetPx": 16,
+      "chartTabGroupHeightPx": 60,
+      "portfolioDialogWidthPx": 340
+    },
+    "dashboardBreakpoints": {
+      "sideBySideMetricsPx": 768,
+      "persistentSidebarPx": 1280,
+      "parallelChartPanelsPx": 1536
+    },
+    "color": {
+      "bodyBackground": "oklch(0.13 0.028 261.692)",
+      "bodyText": "oklch(0.967 0.003 264.542)",
+      "secondaryText": "oklch(0.928 0.006 264.531)",
+      "holdingsText": "oklch(0.872 0.01 258.338)",
+      "panel": "rgb(24, 32, 47)",
+      "divider": "oklch(0.373 0.034 259.733)",
+      "activeTab": "rgb(0, 153, 145)",
+      "sampleChartStrokes": [
+        "rgb(1, 188, 254)",
+        "rgb(229, 230, 234)"
+      ],
+      "samplePerformanceMarks": {
+        "positive": "rgb(5, 223, 114)",
+        "negative": "rgb(254, 100, 102)"
+      }
+    },
+    "border": {
+      "sampleHoldingsRowPx": 1,
+      "chartTabGroupPx": 1,
+      "portfolioHeaderPx": 2
+    },
+    "shadow": {
+      "sampleChartTabs": "none",
+      "sampleHoldingsRow": "none",
+      "popup": null
+    },
+    "interpretation": {
+      "chartStrokeToSeries": "not verified",
+      "semanticTextGainLoss": "not measured",
+      "exactBreakpointsOutsideDashboard": "not verified",
+      "valuesEstimated": false
+    }
+  },
+  "openPortfolioProposed": {
+    "evidence": "Independent product design. Targets require implementation and visual acceptance.",
+    "typography": {
+      "family": [
+        "Instrument Sans",
+        "system-ui",
+        "sans-serif"
+      ],
+      "scalePx": [
+        12,
+        14,
+        16,
+        20,
+        28,
+        36
+      ],
+      "weights": [
+        400,
+        500,
+        600,
+        700
+      ],
+      "numericVariant": "tabular-nums"
+    },
+    "spacingPx": [
+      4,
+      8,
+      12,
+      16,
+      24,
+      32
+    ],
+    "radiusPx": {
+      "control": 6,
+      "panel": 10
+    },
+    "layout": {
+      "touchTargetPx": 44,
+      "desktopNavWidthPx": 224,
+      "contentMaxPx": 1728,
+      "tableRowMinPx": 48,
+      "compactGutterPx": 16,
+      "wideGutterPx": 24,
+      "tableAtPx": 768,
+      "permanentNavAtPx": 1200,
+      "secondaryRailAtPx": 1680
+    },
+    "elevation": {
+      "panel": "none",
+      "overlay": "0 12px 32px rgb(15 23 42 / 18%)"
+    },
+    "light": {
+      "background": "#F3F6FA",
+      "surface": "#FFFFFF",
+      "text": "#172334",
+      "muted": "#4F6075",
+      "accent": "#244DB3",
+      "divider": "#D4DEEA",
+      "positive": "#116344",
+      "negative": "#A4313A",
+      "warning": "#7D5000",
+      "chart": [
+        "#244DB3",
+        "#116344",
+        "#8A4F15",
+        "#70419B"
+      ]
+    },
+    "dark": {
+      "background": "#10161F",
+      "surface": "#18222F",
+      "text": "#E9EFF7",
+      "muted": "#A7B7C9",
+      "accent": "#A2B8FF",
+      "divider": "#34475F",
+      "positive": "#75DBAB",
+      "negative": "#FF9D9F",
+      "warning": "#F7C368",
+      "chart": [
+        "#A2B8FF",
+        "#75DBAB",
+        "#F7C368",
+        "#DEBBFF"
+      ]
+    }
+  }
+}

@@ -1,0 +1,52 @@
+# API-Anforderungen
+
+## Anwendungsgrenzen
+
+React, TypeScript und Vite liefern eine PWA. Tailwind und shadcn/ui bilden die UI, ECharts die Visualisierung, TanStack Table und Query Tabellenzustand und Datenabrufe. Spring Boot stellt REST unter `/api/v1` und einen separaten MCP-Endpunkt bereit. PostgreSQL speichert Domäne, Import- und Bewertungsrevisionen. Flyway versioniert das Datenbankschema. Docker Compose bündelt die Laufzeit. Same-Origin HTTPS für UI und REST über Tailscale, serverseitige Single-User-Anmeldung, Cookie mit Secure, HttpOnly und SameSite sowie CSRF-Schutz für Browser-Schreiboperationen. Eingehende UI- und MCP-Zugänge werden getrennt autorisiert.
+
+## REST-Verträge
+
+| Pfad | Methode | Vertrag |
+| --- | --- | --- |
+| `/api/v1/portfolios`, `/api/v1/views` | GET, POST | Listen, Kontenzuordnung oder Ansichtsdefinition prüfen und erstellen |
+| `/api/v1/portfolios/{id}`, `/api/v1/views/{id}` | GET, PATCH | Lesen und versionsgeprüfte Änderung mit If-Match |
+| `/api/v1/summary` | GET | Scope, Stichtag, Brutto/Cash/Schulden/Netto, Kreditstatus und Abdeckung |
+| `/api/v1/positions`, `/api/v1/positions/{instrumentId}` | GET | Bewertete Holdings, Status, Buchungsbezug, Kurse und Einstand |
+| `/api/v1/activities`, `/api/v1/activities/{id}` | GET | Konto, Typ, Instrument, Zeitraum, Quelle, Gruppen und Buchungsdetails |
+| `/api/v1/activities`, `/api/v1/activities/{id}/revisions` | POST | Manuelle Buchung oder Korrektur als versioniertes Ledgerereignis mit Idempotenz |
+| `/api/v1/performance`, `/api/v1/allocation` | GET | Kennzahlen, Serien, Methodenrevision, Benchmark-Vergleich, Exposure-Gruppen |
+| `/api/v1/income`, `/api/v1/dividend-events`, `/api/v1/costs` | GET | Brutto/Netto, Zeitraster, Ankündigungen, Gebühren, Steuern, Zinsen und separate Schätzwerte |
+| `/api/v1/accounts`, `/api/v1/credit-facilities/{id}` | GET | Kontosalden und Kreditstatus je Vertrag, Ursprungsbuchungen, Sicherheitendetails |
+| `/api/v1/credit-facilities/{id}/rules` | GET, POST | Regeln je Vertrag, neue befristete Version mit Prüfung auf Konflikte |
+| `/api/v1/credit-facilities/{id}/stress` | POST | Szenarioberechnung auf einer Basisrevision, ohne Ledgeränderung |
+| `/api/v1/imports` | POST, GET | Lokalen PDF-Batch oder explizit gewählten historischen Export als Multipart annehmen und Auftrag mit 202 zurückgeben; Läufe listen |
+| `/api/v1/imports/{batchId}` | GET | Zustand, Dokument-/Zeilenfehler, Dubletten, Summen, Zielkonto und Vorschau |
+| `/api/v1/imports/{batchId}/commit` | POST | Prüfversion und bestätigte Dokumente, atomare Buchung mit Idempotency-Key |
+| `/api/v1/integrations/coinbase/sync` | POST | Lesenden Sync oder Backfill anstoßen, als 202 mit Lauf-ID quittieren |
+| `/api/v1/integrations/coinbase/runs/{id}` | GET | Fortschritt, Datumsabdeckung, Abweichungen, Typverteilung und letzter Erfolg |
+| `/api/v1/settings`, `/api/v1/data-status` | GET, PATCH / GET | UI-Präferenzen und Fachregeln mit Revision; getrennte lesende Übersicht für Datenquellen |
+
+Schreiboperationen für Kontostammdaten und fachliche Regelsätze werden beim Spezifizieren des OpenAPI-Vertrags ergänzt. Sie teilen dieselben Validierungs- und Versionsregeln. Normalisierung, Risikorechnung und Vergleiche laufen einheitlich serverseitig.
+
+### Gemeinsame Formate
+
+- Geld als Dezimalstring und ISO-Währung, Mengen als Dezimalstrings mit Instrument-ID und Einheit. Prozentquoten als Dezimalstrings mit expliziter Einheitskonvention `ratio` oder `percentagePoints`. Zeitpunkte in ISO 8601 UTC, Bewertungstage als `YYYY-MM-DD` mit Bewertungszeitzone.
+- Lesende Endpunkte akzeptieren `scope`, `asOf` oder `from`/`to`; die effektiven Grenzen kommen zurück. Sorten/Felder stehen auf einer Positivliste. Cursor-Paginierung mit stabiler Tie-breaker-ID und nachvollziehbarem Snapshot. Serien erhalten Granularität und maximale Punktzahl. Aggregation respektiert Datenlücken.
+- Metadaten enthalten u. a. `valuationRevision`, `methodVersion`, `asOf`, `status`, `missingCount` und effektiven Scope. Einzelreihen nennen Quelle und `observedAt` oder verweisen auf eine maschinenlesbare Quellenauflistung. Unbekannte Werte bleiben null mit Grundcode, auch der MCP-Ausgabe.
+- Fehler als `application/problem+json` mit stabilen Codes und Request-ID, ohne Brokerbelege oder Geheimnisse. 422 für nicht validierbare Buchung/Regel, 409 für konkurrierenden Import-Commit oder abweichende Wiederholung desselben Idempotency-Keys, 412 für veraltete Bearbeitungsrevision, 429/503 für vorübergehende Begrenzungen. Finanzantworten `Cache-Control: no-store`. TanStack Query kann während einer aktiven Sitzung im Speicher zwischenspeichern.
+
+## Quellenadapter
+
+**Flatex PDF.** Datei lokal empfangen und auf Typ und akzeptable Größe prüfen. Begrenzte lokale Extraktion ohne externe Konvertierung. Dokumenttypen und Layoutvarianten über synthetische, freigegebene Testbelege versionieren. Hash erkennt identische Dateien, Referenz und Buchungsfingerabdruck verhindern erneute Übernahme alternativer Exporte. Ähnliche gleichzeitige Trades gehen bei fehlender eindeutiger Referenz in eine Prüfliste. Vorschau erhält Positions- und Cash-Legs, Brutto, Netto, Gebühren, Steuern und Fundstellen. Unbekannte Formatvarianten und unlesbare Seiten werden mit Dokumentgrund ausgewiesen. Rohbelege in privaten Speicher, Speicherung und Aufbewahrung explizit konfigurieren. Die Parqet-Hilfe belegt die Referenzfunktion für Kauf, Verkauf und Dividende. Österreichische Varianten sind für den eigenen Parser separat nachzuweisen. [flatex PDF-Import bei Parqet](https://faq.parqet.com/de/articles/871917-flatex-pdf-import)
+
+**Historische Parqet-Daten.** Nur vom Eigentümer freigegebene lokale Exportdateien verwenden. M0 belegt Format und eindeutige Feldzuordnung. Ein passender Adapter liefert Vorschau, Konfliktliste, Cutover-Datum und Saldenabgleich im vorhandenen Importvertrag. Keine Abhängigkeit von einer Parqet-Anmeldung oder automatischem Abruf. Nicht verfügbare oder unbekannte Formate führen zu einem klaren Prüfbefund. Die Exportaktion war im beobachteten Basistarif gesperrt.
+
+**Coinbase.** Coinbase App Track APIs für Accounts und Transaktionen als Ausgangspunkt. Genaue Abdeckung von Advanced-Trade-Fills, Konvertierungen, Transfers, Rewards und historischen Zeiträumen mit dem eigenen Konto in M3 überprüfen. Private Zugriffsdaten ausschließlich serverseitig, minimaler Leseumfang. Statusänderungen durch Lookback-Fenster nachführen, Limits und Cursor respektieren. Ein Checkpoint gilt erst nach konsistenter Persistenz der Seite bzw. des Intervalls. Quell-ID pro Event eindeutig speichern, Überschneidungen zwischen Track und Fills fachlich abgleichen. Coinbase-Saldo je Asset als Kontrollgröße verwenden. Differenzen führen zu Befunden mit Ursachenhinweis. Bei nachgewiesenen Lücken ist ein lokaler CSV-Backfill als gezielter Fallback vorgesehen. [Coinbase Accounts](https://docs.cdp.coinbase.com/coinbase-app/track-apis/accounts) · [Coinbase Transactions](https://docs.cdp.coinbase.com/coinbase-app/track-apis/transactions)
+
+**Marktdaten.** Adapter für Wertpapierkurse, Krypto und Fiat-FX. Vertrag über Instrument-/Notierungsidentität, Preiswährung, Zeit-/Handelskalender, native oder adjustierte Serie, Granularität, Backfill und Kursrevision. EUR-Notierung mit passendem Handelsplatz bevorzugen, sonst Handelspreis plus historische FX. EZB-Referenzkurse sind ein Kandidat für gedeckte Fiat-Paare und keine Intraday-Quelle. Vor einer produktiven Wahl Nutzungsrechte, Wiederverwendung, Lizenzen und Grenzfälle validieren. [EZB-Referenzkurse](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html)
+
+**OpenClaw Market Monitor.** Im Projektordner lag kein Code des bestehenden Monitors vor. Wiederverwendung bleibt eine Entscheidung nach Vertragsprüfung. Vorzugsweise liest ein Adapter dessen dokumentierte API oder Exporte. Ein Testuniversum aus EUR-ETF, Fremdwährungsaktie, ETC und Krypto prüft ID-Mapping, EUR-Historie, FX, Zeitstempel, Lücken, Aktualität und Nutzungsrechte. Bei funktionierender Teilabdeckung Monitor nur dafür nutzen. Ansonsten entsprechendes Quellmodul separat betreiben. OpenPortfolio speichert die zur Reproduktion verwendeten Marktdatensätze und führt keine doppelten Abrufe für denselben Feed ein.
+
+## MCP für OpenClaw
+
+Privater Streamable-HTTP-Endpunkt `/mcp`, eigener lesender Principal, Zugriff per TLS im Tailnet und begrenzte Tool-Auswahl. Vorgeschlagene Tools sind `get_portfolio_summary`, `list_positions`, `get_performance` und `get_credit_status`. Eingaben sind Scope, Datum und begrenzte Filter. Ausgaben sind kompakte strukturierte Objekte mit Methodenversion, Datenqualität und Stichtag aus denselben Abfragen wie die UI. Kein Zugriff auf Originalbelege, Geheimnisse, Raw-Payloads oder Schreibbefehle. Logs enthalten Status, Laufzeit und technische IDs. Die Unterstützung des Transports und der Authentisierung in der installierten OpenClaw-Version ist Teil der Abnahme. [OpenClaw-MCP-Konfiguration](https://docs.openclaw.ai/tools/mcp)
