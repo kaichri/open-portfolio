@@ -337,6 +337,11 @@ func (s *Service) postEventTx(ctx context.Context, tx *sql.Tx, in PostEventInput
 		}
 	}
 
+	// Atomically invalidate cached valuation snapshots affected by this booking or historical correction.
+	if _, err := tx.ExecContext(ctx, `UPDATE valuation_snapshots SET valid = 0 WHERE as_of_date >= ? AND valid = 1`, in.TradeDate); err != nil {
+		return Event{}, fmt.Errorf("invalidate valuation_snapshots: %w", err)
+	}
+
 	return Event{
 		ID:                  eventID,
 		EventType:           in.EventType,

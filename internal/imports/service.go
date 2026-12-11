@@ -667,9 +667,9 @@ func (s *Service) CommitBatch(ctx context.Context, batchID string, in CommitInpu
 		return CommitResult{}, err
 	}
 
-	// Keep WAL file bounded after a committed import batch without background polling.
+	// Keep WAL bounded without forcing unnecessary TRUNCATE fsync I/O on small commits.
 	if didWrite {
-		_ = s.store.CheckpointTruncate(ctx)
+		_, _ = s.store.CheckpointIfWALExceeds(ctx, db.DefaultWALThresholdBytes)
 	}
 	return result, nil
 }

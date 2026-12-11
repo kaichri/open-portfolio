@@ -242,12 +242,37 @@ func IsBusyError(err error) bool {
 		strings.Contains(msg, "sqlite_locked")
 }
 
-// CheckpointTruncate bounds WAL growth explicitly after large import commits or backups.
+// CheckpointTruncate bounds WAL growth explicitly after backups or shutdown.
 func (s *Store) CheckpointTruncate(ctx context.Context) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	_, err := s.writeDB.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
 	return err
+}
+
+// DefaultWALThresholdBytes avoids unnecessary fsync/truncate I/O on small writes
+// while guaranteeing the WAL file stays bounded on a shared NAS.
+const DefaultWALThresholdBytes int64 = 4 * 1024 * 1024 // 4 MiB
+
+// WALSizeBytes returns the current size of the SQLite -wal file (0 if absent).
+func (s *Store) WALSizeBytes() int64 {
+	st, err := os.Stat(s.path + "-wal")
+	if err != nil {
+		return 0
+	}
+	return st.Size()
+}
+
+// CheckpointIfWALExceeds runs PRAGMA wal_checkpoint(TRUNCATE) only when the WAL file exceeds thresholdBytes,
+// minimizing unnecessary disk I/O on a shared Synology NAS while preventing unbounded WAL growth.
+func (s *Store) CheckpointIfWALExceeds(ctx context.Context, thresholdBytes int64) (bool, error) {
+	if thresholdBytes <= 0 {
+		thresholdBytes = DefaultWALThresholdBytes
+	}
+	if s.WALSizeBytes() < thresholdBytes {
+		return false, nil
+	}
+	return true, s.CheckpointTruncate(ctx)
 }
 
 // Migrate applies all embedded versioned SQL migrations in order and verifies checksums of existing ones.
