@@ -86,7 +86,7 @@ export function ImportsPage({ scope }: { scope: PortfolioScope }) {
               aria-label="Importquelle wählen"
               value={sourceType}
               onChange={(e) => setSourceType(e.target.value as 'FLATEX_PDF' | 'PARQET_HISTORICAL_SYNTHETIC')}
-              className="h-[38px] rounded-[6px] border border-[var(--op-divider)] bg-[var(--op-bg)] px-3 py-0 text-[13px]"
+              className="h-[38px] leading-[36px] rounded-[6px] border border-[var(--op-divider)] bg-[var(--op-bg)] px-3 py-0 text-[13px]"
             >
               <option value="FLATEX_PDF">Flatex AT PDF (flatex-at-synthetic-v1)</option>
               <option value="PARQET_HISTORICAL_SYNTHETIC">Parqet Beispiel-CSV (unverifiziert)</option>

@@ -247,6 +247,11 @@ func (e *Engine) EvaluatePositions(ctx context.Context, rawScope, asOfDate strin
 		return nil, SummaryResponse{}, err
 	}
 
+	// Fast path: return valid cached valuation snapshot (invalidated atomically on any ledger/quote/FX mutation).
+	if cachedPos, cachedSum, ok := e.loadSnapshot(ctx, sf.key, asOfDate); ok {
+		return cachedPos, cachedSum, nil
+	}
+
 	instruments, err := e.accounts.ListInstruments(ctx)
 	if err != nil {
 		return nil, SummaryResponse{}, err
@@ -737,13 +742,35 @@ func (e *Engine) EvaluatePositions(ctx context.Context, rawScope, asOfDate strin
 	}
 
 	// Persist/update active valuation snapshot cleanly so invalidation & fast reads are auditable.
-	_ = e.saveSnapshot(ctx, summary)
+	_ = e.saveSnapshot(ctx, valued, summary)
 
 	return valued, summary, nil
 }
 
-func (e *Engine) saveSnapshot(ctx context.Context, s SummaryResponse) error {
-	payload, err := json.Marshal(s)
+type snapshotPayload struct {
+	Positions []ValuedPosition `json:"positions"`
+	Summary   SummaryResponse  `json:"summary"`
+}
+
+func (e *Engine) loadSnapshot(ctx context.Context, scopeKey, asOfDate string) ([]ValuedPosition, SummaryResponse, bool) {
+	var raw string
+	err := e.store.ReadDB().QueryRowContext(ctx, `
+		SELECT payload_json FROM valuation_snapshots
+		WHERE scope_key = ? AND as_of_date = ? AND method_version = ? AND valid = 1
+		LIMIT 1
+	`, scopeKey, asOfDate, MethodVersion).Scan(&raw)
+	if err != nil || raw == "" {
+		return nil, SummaryResponse{}, false
+	}
+	var snap snapshotPayload
+	if err := json.Unmarshal([]byte(raw), &snap); err != nil || snap.Summary.AsOf == "" {
+		return nil, SummaryResponse{}, false
+	}
+	return snap.Positions, snap.Summary, true
+}
+
+func (e *Engine) saveSnapshot(ctx context.Context, positions []ValuedPosition, s SummaryResponse) error {
+	payload, err := json.Marshal(snapshotPayload{Positions: positions, Summary: s})
 	if err != nil {
 		return err
 	}
@@ -1040,24 +1067,144 @@ func (e *Engine) GetPerformance(ctx context.Context, rawScope, fromDate, toDate 
 		return PerformanceResponse{}, err
 	}
 
+	// Single chronological pass over ledger legs up to toDate (O(N) instead of O(|dates| * N)) with zero DB writes.
+	instruments, err := e.accounts.ListInstruments(ctx)
+	if err != nil {
+		return PerformanceResponse{}, err
+	}
+	instByID := make(map[string]account.Instrument, len(instruments))
+	for _, inst := range instruments {
+		instByID[inst.ID] = inst
+	}
+
+	// Pre-scan transfer groups up to toDate so internal transfers inside scope are identified accurately on every date.
+	transferGroups := map[string]map[string]struct{}{}
+	tgRows, err := e.store.ReadDB().QueryContext(ctx, `
+		SELECT e.transfer_group_id, l.account_id
+		FROM ledger_legs l
+		JOIN ledger_events e ON e.id = l.event_id
+		WHERE e.trade_date <= ? AND e.transfer_group_id IS NOT NULL AND e.transfer_group_id != '' AND l.leg_role = 'CASH'
+	`, toDate)
+	if err != nil {
+		return PerformanceResponse{}, err
+	}
+	for tgRows.Next() {
+		var gid, acctID string
+		if err := tgRows.Scan(&gid, &acctID); err == nil {
+			if _, ok := transferGroups[gid]; !ok {
+				transferGroups[gid] = map[string]struct{}{}
+			}
+			transferGroups[gid][acctID] = struct{}{}
+		}
+	}
+	tgRows.Close()
+
+	legRows, err := e.store.ReadDB().QueryContext(ctx, `
+		SELECT e.event_type, e.trade_date, e.status, e.transfer_group_id,
+		       l.account_id, l.instrument_id, l.leg_role, l.quantity, l.amount, l.currency
+		FROM ledger_legs l
+		JOIN ledger_events e ON e.id = l.event_id
+		WHERE e.trade_date <= ? AND l.leg_role IN ('POSITION', 'CASH')
+		ORDER BY e.trade_date ASC, e.created_at ASC, e.id ASC
+	`, toDate)
+	if err != nil {
+		return PerformanceResponse{}, err
+	}
+	defer legRows.Close()
+
+	type posKey struct{ accountID, instrumentID string }
+	qtyByPos := map[posKey]money.Decimal{}
+	cashByAcctCcy := map[string]map[string]money.Decimal{}
+	investedRunning := money.Zero()
+
 	days := make([]ValuationDayInput, 0, len(dates))
 	var xirrFlows []XIRRCashflow
 	var initialInvested money.Decimal
 	var lastValidNet *money.Decimal
 
-	for i, d := range dates {
-		_, summary, err := e.EvaluatePositions(ctx, sf.key, d)
-		if err != nil {
-			return PerformanceResponse{}, err
+	evalDate := func(i int, d string) error {
+		positiveCashEUR := money.Zero()
+		liabilitiesEUR := money.Zero()
+		for _, acct := range sf.accounts {
+			for ccy, bal := range cashByAcctCcy[acct.ID] {
+				if bal.IsZero() {
+					continue
+				}
+				balEUR := bal
+				if ccy != "EUR" {
+					fx, conv, _, _, _, ok, err := e.marketdata.ResolveFX(ctx, ccy, d)
+					if err != nil {
+						return err
+					}
+					if !ok {
+						continue
+					}
+					balEUR, err = money.ConvertToEUR(bal, fx, conv, money.ScaleAmount)
+					if err != nil {
+						return err
+					}
+				}
+				if acct.AccountType == account.AccountTypeCreditFacility {
+					if balEUR.IsNegative() {
+						liabilitiesEUR, _ = liabilitiesEUR.Add(balEUR.Abs())
+					}
+				} else if balEUR.IsPositive() {
+					positiveCashEUR, _ = positiveCashEUR.Add(balEUR)
+				} else if balEUR.IsNegative() {
+					liabilitiesEUR, _ = liabilitiesEUR.Add(balEUR.Abs())
+				}
+			}
 		}
+
+		assetsEUR := money.Zero()
+		openCount := 0
+		missingCount := 0
+		for k, qty := range qtyByPos {
+			if qty.IsZero() {
+				continue
+			}
+			inst, ok := instByID[k.instrumentID]
+			if !ok {
+				continue
+			}
+			openCount++
+			qResolved, err := e.marketdata.ResolveEURPrice(ctx, inst.ID, string(inst.AssetClass), d)
+			if err != nil {
+				return err
+			}
+			if qResolved.Quality == marketdata.QualityMissing || qResolved.PriceEUR == nil {
+				missingCount++
+				continue
+			}
+			mv, err := qty.Mul(*qResolved.PriceEUR)
+			if err != nil {
+				return err
+			}
+			mv, err = mv.Quantize(money.ScaleSettlement)
+			if err != nil {
+				return err
+			}
+			assetsEUR, _ = assetsEUR.Add(mv)
+		}
+
+		grossEUR, _ := assetsEUR.Add(positiveCashEUR)
+		netEUR, _ := grossEUR.Sub(liabilitiesEUR)
+
+		valStatus := "COMPLETE"
+		if openCount > 0 && missingCount == openCount && positiveCashEUR.IsZero() {
+			valStatus = "MISSING"
+		} else if missingCount > 0 {
+			valStatus = "PARTIAL"
+		}
+
 		var netPtr *money.Decimal
-		if summary.Status != "MISSING" {
-			nd, _ := money.Parse(summary.NetEUR)
+		if valStatus != "MISSING" {
+			nd := netEUR
 			netPtr = &nd
 			lastValidNet = &nd
 		}
 		if i == 0 {
-			initialInvested, _ = money.Parse(summary.InvestedEUR)
+			initialInvested = investedRunning
 			if netPtr != nil && netPtr.IsPositive() {
 				xirrFlows = append(xirrFlows, XIRRCashflow{Date: d, AmountEUR: netPtr.Neg()})
 			}
@@ -1066,7 +1213,6 @@ func (e *Engine) GetPerformance(ctx context.Context, rawScope, fromDate, toDate 
 		inflow := inflowsByDate[d]
 		outflow := outflowsByDate[d]
 		if i == 0 {
-			// Flows on the first evaluation day are already reflected in initialInvested / starting valuation.
 			inflow = money.Zero()
 			outflow = money.Zero()
 		} else {
@@ -1084,6 +1230,83 @@ func (e *Engine) GetPerformance(ctx context.Context, rawScope, fromDate, toDate 
 			ExternalInflow:  inflow,
 			ExternalOutflow: outflow,
 		})
+		return nil
+	}
+
+	dateIdx := 0
+	for legRows.Next() {
+		var evTypeStr, tradeDate, statusStr, acctID, legRoleStr, amtStr, ccy string
+		var groupID, instID, qtyStr sql.NullString
+		if err := legRows.Scan(&evTypeStr, &tradeDate, &statusStr, &groupID, &acctID, &instID, &legRoleStr, &qtyStr, &amtStr, &ccy); err != nil {
+			return PerformanceResponse{}, err
+		}
+		for dateIdx < len(dates) && tradeDate > dates[dateIdx] {
+			if err := evalDate(dateIdx, dates[dateIdx]); err != nil {
+				return PerformanceResponse{}, err
+			}
+			dateIdx++
+		}
+		if _, inScope := sf.accountSet[acctID]; !inScope {
+			continue
+		}
+		switch ledger.LegRole(legRoleStr) {
+		case ledger.LegPosition:
+			if instID.Valid && qtyStr.Valid {
+				q, err := money.Parse(qtyStr.String)
+				if err != nil {
+					return PerformanceResponse{}, err
+				}
+				k := posKey{acctID, instID.String}
+				cur, ok := qtyByPos[k]
+				if !ok {
+					cur = money.Zero()
+				}
+				qtyByPos[k], err = cur.Add(q)
+				if err != nil {
+					return PerformanceResponse{}, err
+				}
+			}
+		case ledger.LegCash:
+			amt, err := money.Parse(amtStr)
+			if err != nil {
+				return PerformanceResponse{}, err
+			}
+			if _, ok := cashByAcctCcy[acctID]; !ok {
+				cashByAcctCcy[acctID] = map[string]money.Decimal{}
+			}
+			cur, ok := cashByAcctCcy[acctID][ccy]
+			if !ok {
+				cur = money.Zero()
+			}
+			cashByAcctCcy[acctID][ccy], err = cur.Add(amt)
+			if err != nil {
+				return PerformanceResponse{}, err
+			}
+			if statusStr == "POSTED" && ccy == "EUR" {
+				evType := ledger.EventType(evTypeStr)
+				switch evType {
+				case ledger.EventDeposit, ledger.EventWithdrawal:
+					investedRunning, _ = investedRunning.Add(amt)
+				case ledger.EventTransfer, ledger.EventTransferIn, ledger.EventTransferOut:
+					gid := ""
+					if groupID.Valid {
+						gid = groupID.String
+					}
+					if gid == "" || !isInternalTransfer(transferGroups[gid], sf.accountSet) {
+						investedRunning, _ = investedRunning.Add(amt)
+					}
+				}
+			}
+		}
+	}
+	if err := legRows.Err(); err != nil {
+		return PerformanceResponse{}, err
+	}
+	for dateIdx < len(dates) {
+		if err := evalDate(dateIdx, dates[dateIdx]); err != nil {
+			return PerformanceResponse{}, err
+		}
+		dateIdx++
 	}
 	if lastValidNet != nil && lastValidNet.IsPositive() {
 		xirrFlows = append(xirrFlows, XIRRCashflow{Date: dates[len(dates)-1], AmountEUR: *lastValidNet})

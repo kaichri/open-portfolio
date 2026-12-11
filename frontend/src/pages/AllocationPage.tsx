@@ -80,14 +80,20 @@ export function AllocationPage({ scope }: { scope: PortfolioScope }) {
           },
           upperLabel: {
             show: true,
-            height: 24,
+            height: 26,
+            padding: [0, 6],
             color: isDark ? '#E9EFF7' : '#172334',
             fontSize: 12,
             fontWeight: 600,
           },
           levels: [
-            { itemStyle: { borderColor: isDark ? '#10161F' : '#F3F6FA', borderWidth: 3, gapWidth: 3 } },
-            { itemStyle: { borderColor: isDark ? '#10161F' : '#F3F6FA', borderWidth: 2, gapWidth: 2 } },
+            {
+              upperLabel: { show: false },
+              itemStyle: { borderColor: isDark ? '#10161F' : '#F3F6FA', borderWidth: 3, gapWidth: 3 },
+            },
+            {
+              itemStyle: { borderColor: isDark ? '#10161F' : '#F3F6FA', borderWidth: 2, gapWidth: 2 },
+            },
           ],
           data,
         },

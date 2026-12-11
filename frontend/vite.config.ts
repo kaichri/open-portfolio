@@ -31,6 +31,9 @@ export default defineConfig({
       },
       workbox: {
         // Strictly cache ONLY static app-shell assets — NEVER financial API responses!
+        skipWaiting: true,
+        clientsClaim: true,
+        cleanupOutdatedCaches: true,
         globPatterns: ['**/*.{js,css,html,svg,woff2}'],
         navigateFallback: '/index.html',
         navigateFallbackDenylist: [/^\/api\//, /^\/mcp/, /^\/healthz/],

@@ -172,7 +172,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":       "ok",
 		"service":      "openportfolio",
-		"milestone":    "M1",
+		"milestone":    "M2",
 		"pdfExtractor": s.extractor.BackendName(),
 		"timezone":     s.cfg.Timezone,
 		"timestampUtc": time.Now().UTC().Format(time.RFC3339),

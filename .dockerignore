@@ -1,0 +1,13 @@
+.git
+.gitignore
+data/
+docs/
+frontend/node_modules
+frontend/test-results
+frontend/playwright-report
+frontend/tsconfig.tsbuildinfo
+web/dist
+*.exe
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
