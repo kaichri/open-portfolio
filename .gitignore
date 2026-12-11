@@ -9,6 +9,8 @@ data/
 *.sqlite-shm
 openportfolio
 openportfolio.exe
+frontend/test-results/
+frontend/playwright-report/
 
 # Local private data and secrets (NEVER commit)
 .env

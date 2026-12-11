@@ -1,0 +1,157 @@
+import {
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Navigate,
+  Outlet,
+  useNavigate,
+  useSearch,
+} from '@tanstack/react-router';
+import type { PortfolioScope } from '@/data/syntheticPortfolio';
+import { AppShell } from '@/components/layout/AppShell';
+import { OverviewPage } from '@/pages/OverviewPage';
+import { PositionsPage } from '@/pages/PositionsPage';
+import { PositionDetailPage } from '@/pages/PositionDetailPage';
+import { AllocationPage } from '@/pages/AllocationPage';
+import { ActivityPage } from '@/pages/ActivityPage';
+import { IncomePage } from '@/pages/IncomePage';
+import { ImportsPage } from '@/pages/ImportsPage';
+import { FinancingPage } from '@/pages/FinancingPage';
+
+interface GlobalSearch {
+  scope: PortfolioScope;
+  assetClass?: string;
+}
+
+function validateScope(raw: unknown): PortfolioScope {
+  if (raw === 'flatex' || raw === 'coinbase' || raw === 'all') return raw;
+  return 'all';
+}
+
+const rootRoute = createRootRoute({
+  validateSearch: (search: Record<string, unknown>): GlobalSearch => ({
+    scope: validateScope(search.scope),
+    assetClass: typeof search.assetClass === 'string' ? search.assetClass : undefined,
+  }),
+  component: RootLayout,
+});
+
+function RootLayout() {
+  const { scope } = useSearch({ from: rootRoute.id });
+  const navigate = useNavigate();
+
+  const onScopeChange = (next: PortfolioScope) => {
+    void navigate({
+      to: '.',
+      search: (prev) => ({ ...prev, scope: next }),
+    });
+  };
+
+  return (
+    <AppShell scope={scope} onScopeChange={onScopeChange}>
+      <Outlet />
+    </AppShell>
+  );
+}
+
+const indexRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/',
+  component: () => <Navigate to="/overview" search={{ scope: 'all' }} replace />,
+});
+
+const overviewRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/overview',
+  component: function OverviewRouteComponent() {
+    const { scope } = useSearch({ from: rootRoute.id });
+    return <OverviewPage scope={scope} />;
+  },
+});
+
+const positionsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/positions',
+  component: function PositionsRouteComponent() {
+    const { scope, assetClass } = useSearch({ from: rootRoute.id });
+    return <PositionsPage scope={scope} initialAssetClass={assetClass} />;
+  },
+});
+
+const positionDetailRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/positions/$instrumentId',
+  component: function PositionDetailRouteComponent() {
+    const { scope } = useSearch({ from: rootRoute.id });
+    const { instrumentId } = positionDetailRoute.useParams();
+    return <PositionDetailPage instrumentId={instrumentId} scope={scope} />;
+  },
+});
+
+const allocationRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/allocation',
+  component: function AllocationRouteComponent() {
+    const { scope } = useSearch({ from: rootRoute.id });
+    return <AllocationPage scope={scope} />;
+  },
+});
+
+const activityRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/activity',
+  component: function ActivityRouteComponent() {
+    const { scope } = useSearch({ from: rootRoute.id });
+    return <ActivityPage scope={scope} />;
+  },
+});
+
+const incomeRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/income',
+  component: function IncomeRouteComponent() {
+    const { scope } = useSearch({ from: rootRoute.id });
+    return <IncomePage scope={scope} />;
+  },
+});
+
+const importsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/imports',
+  component: function ImportsRouteComponent() {
+    const { scope } = useSearch({ from: rootRoute.id });
+    return <ImportsPage scope={scope} />;
+  },
+});
+
+const financingRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/financing',
+  component: function FinancingRouteComponent() {
+    const { scope } = useSearch({ from: rootRoute.id });
+    return <FinancingPage scope={scope} />;
+  },
+});
+
+const routeTree = rootRoute.addChildren([
+  indexRoute,
+  overviewRoute,
+  positionsRoute,
+  positionDetailRoute,
+  allocationRoute,
+  activityRoute,
+  incomeRoute,
+  importsRoute,
+  financingRoute,
+]);
+
+export const router = createRouter({
+  routeTree,
+  defaultPreload: 'intent',
+});
+
+declare module '@tanstack/react-router' {
+  interface Register {
+    router: typeof router;
+  }
+}

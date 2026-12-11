@@ -1,0 +1,157 @@
+import { useMemo } from 'react';
+import { useNavigate } from '@tanstack/react-router';
+import type { EChartsCoreOption } from 'echarts/core';
+import {
+  SCOPE_SUMMARIES,
+  SYNTHETIC_HOLDINGS,
+  type PortfolioScope,
+} from '@/data/syntheticPortfolio';
+import { formatEUR, formatPercent } from '@/lib/format';
+import { useTheme } from '@/lib/theme';
+import { Panel, PanelHeader, StatusBadge } from '@/components/ui/primitives';
+import { EChartBox } from '@/components/charts/EChartBox';
+
+export function AllocationPage({ scope }: { scope: PortfolioScope }) {
+  const { resolved } = useTheme();
+  const navigate = useNavigate();
+  const summary = SCOPE_SUMMARIES[scope];
+  const isDark = resolved === 'dark';
+
+  const valuedHoldings = useMemo(
+    () =>
+      SYNTHETIC_HOLDINGS.filter(
+        (h) => h.status === 'OPEN' && h.marketValueEUR !== null && (scope === 'all' || h.scope === scope),
+      ),
+    [scope],
+  );
+
+  const treemapOption: EChartsCoreOption = useMemo(() => {
+    const palette: Record<string, string> = isDark
+      ? { ETF: '#304D8C', Aktie: '#1E6B52', Krypto: '#8A5A19', Cash: '#3D4E66' }
+      : { ETF: '#244DB3', Aktie: '#116344', Krypto: '#8A4F15', Cash: '#4F6075' };
+
+    const grouped = new Map<string, { name: string; value: number; id?: string; assetClass: string }[]>();
+    for (const h of valuedHoldings) {
+      const list = grouped.get(h.assetClass) ?? [];
+      list.push({ name: h.shortTicker, value: h.marketValueEUR ?? 0, id: h.id, assetClass: h.assetClass });
+      grouped.set(h.assetClass, list);
+    }
+    if (summary.cashEUR > 0) {
+      grouped.set('Cash', [{ name: 'EUR Cash', value: summary.cashEUR, assetClass: 'Cash' }]);
+    }
+
+    const data = Array.from(grouped.entries()).map(([cls, children]) => ({
+      name: cls,
+      itemStyle: { color: palette[cls] ?? '#4F6075' },
+      children: children.map((c) => ({
+        name: c.name,
+        value: c.value,
+        instrumentId: c.id,
+        itemStyle: { color: palette[cls] ?? '#4F6075', borderColor: isDark ? '#10161F' : '#F3F6FA', borderWidth: 2 },
+      })),
+    }));
+
+    return {
+      backgroundColor: 'transparent',
+      tooltip: {
+        backgroundColor: isDark ? '#18222F' : '#FFFFFF',
+        borderColor: isDark ? '#34475F' : '#D4DEEA',
+        textStyle: { color: isDark ? '#E9EFF7' : '#172334', fontSize: 12 },
+        formatter: (info: unknown) => {
+          const item = info as { name?: string; value?: number };
+          const val = item.value ?? 0;
+          const pct = summary.grossEUR > 0 ? (val / summary.grossEUR) * 100 : 0;
+          return `<strong>${item.name ?? ''}</strong><br/>Wert: ${formatEUR(val)}<br/>Anteil Brutto: ${formatPercent(pct)}`;
+        },
+      },
+      series: [
+        {
+          type: 'treemap',
+          roam: false,
+          nodeClick: false,
+          breadcrumb: { show: false },
+          label: {
+            show: true,
+            formatter: (params: { name: string; value: number }) =>
+              `${params.name}\n${formatEUR(params.value)}`,
+            color: '#FFFFFF',
+            fontSize: 12,
+            fontWeight: 600,
+          },
+          upperLabel: {
+            show: true,
+            height: 22,
+            color: '#E9EFF7',
+            fontSize: 11,
+            fontWeight: 600,
+          },
+          levels: [
+            { itemStyle: { borderColor: isDark ? '#10161F' : '#F3F6FA', borderWidth: 3, gapWidth: 3 } },
+            { itemStyle: { borderColor: isDark ? '#10161F' : '#F3F6FA', borderWidth: 2, gapWidth: 2 } },
+          ],
+          data,
+        },
+      ],
+    };
+  }, [valuedHoldings, summary.cashEUR, summary.grossEUR, isDark]);
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <h1 className="text-[22px] font-bold tracking-[-0.02em]">Allokation &amp; Treemap</h1>
+        <p className="text-[13px] text-[var(--op-muted)]">
+          Brutto-Exposure auf Basis bekannter Bewertungen ({formatEUR(summary.grossEUR)}) · Verbindlichkeiten separat ausgewiesen
+        </p>
+      </div>
+
+      <Panel>
+        <PanelHeader
+          title="Vermögens-Treemap"
+          subtitle="Klick auf ein Instrument öffnet das Wertpapierdetail · 1 unbewertete Position ausgeschlossen"
+          action={summary.missingCount > 0 ? <StatusBadge variant="warning" showIcon>{summary.missingCount} Position ohne Kurs</StatusBadge> : undefined}
+        />
+        <div className="p-3 sm:p-4">
+          <EChartBox
+            option={treemapOption}
+            height={360}
+            ariaLabel="Allokations-Treemap nach Anlageklasse und Instrument"
+            onPointClick={(params) => {
+              const p = params as { data?: { instrumentId?: string } };
+              if (p.data?.instrumentId) {
+                void navigate({
+                  to: '/positions/$instrumentId',
+                  params: { instrumentId: p.data.instrumentId },
+                  search: { scope },
+                });
+              }
+            }}
+          />
+        </div>
+      </Panel>
+
+      <Panel>
+        <PanelHeader title="Überleitung Brutto → Netto" subtitle="Transparente Trennung von positiven Anlagen, Cash und Kreditverbindlichkeiten" />
+        <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-4 sm:p-5">
+          <div>
+            <div className="text-[12px] text-[var(--op-muted)]">Bewertete Anlagen</div>
+            <div className="mt-0.5 text-[18px] font-semibold tabular-nums">{formatEUR(summary.assetsEUR)}</div>
+          </div>
+          <div>
+            <div className="text-[12px] text-[var(--op-muted)]">+ Positives Cash</div>
+            <div className="mt-0.5 text-[18px] font-semibold tabular-nums">{formatEUR(summary.cashEUR)}</div>
+          </div>
+          <div>
+            <div className="text-[12px] text-[var(--op-muted)]">− Verbindlichkeiten</div>
+            <div className="mt-0.5 text-[18px] font-semibold tabular-nums text-[var(--op-negative)]">
+              {formatEUR(-summary.liabilitiesEUR)}
+            </div>
+          </div>
+          <div>
+            <div className="text-[12px] text-[var(--op-muted)]">= Nettovermögen</div>
+            <div className="mt-0.5 text-[18px] font-bold tabular-nums">{formatEUR(summary.netEUR)}</div>
+          </div>
+        </div>
+      </Panel>
+    </div>
+  );
+}

@@ -24,7 +24,8 @@ import (
 )
 
 type Config struct {
-	AuthToken   string // Optional single-user bearer token; when set, all /api/v1/* calls require Authorization: Bearer <token>
+	Environment string // "production" (default, fail-closed) or "development"
+	AuthToken   string // Required in production; when set, all /api/v1/* calls require Authorization: Bearer <token>
 	BackupDir   string
 	ReceiptsDir string
 	Timezone    string
@@ -42,6 +43,14 @@ type Server struct {
 }
 
 func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) (*Server, error) {
+	env := strings.ToLower(strings.TrimSpace(cfg.Environment))
+	if env == "" {
+		env = "production"
+	}
+	if env != "development" && strings.TrimSpace(cfg.AuthToken) == "" {
+		return nil, errors.New("refusing to start in non-development mode without OPENPORTFOLIO_AUTH_TOKEN configured")
+	}
+	cfg.Environment = env
 	if extractor == nil {
 		extractor = imports.NewAutoPdfExtractor()
 	}

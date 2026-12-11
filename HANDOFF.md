@@ -6,7 +6,12 @@ Stand: 2026-12-11
 
 - **Phase 1 & 1.5:** Abgeschlossen und als lokaler Git-Checkpoint mit Tag `phase-1.5-complete` (`923dd2f`) gesichert.
 - **M0 · Belege und Verträge:** Abgeschlossen (`efd7032`) und nach Architekturreview konsistent auf **Go + SQLite** aktualisiert. Vorhanden sind `ADR-0001`–`ADR-0006`, Import-/Buchungsverträge ([m0-import-and-ledger-contracts.md](docs/contracts/m0-import-and-ledger-contracts.md)), 10 maschinenlesbare synthetische Golden Cases ([m0-golden-cases.json](docs/contracts/m0-golden-cases.json)) und offene Integrationsnachweise ([m0-open-integration-proofs.md](docs/contracts/m0-open-integration-proofs.md)).
-- **M1 · Ledger und Flatex (Go + SQLite Single-Container):** Vollständig implementiert, getestet und per Docker-Lauf gemessen:
+- **M1 · Ledger und Flatex (Go + SQLite Single-Container):** Abgenommen und mit Tag `m1-complete` (`281e01f`) gesichert. Vorbereitende Härtung umgesetzt: `go.mod` auf `go 1.25.0` vereinheitlicht (passend zu `golang:1.25-alpine`), Fail-Closed-Auth-Guard für Produktionsbetrieb (`OPENPORTFOLIO_ENV=production` ohne `OPENPORTFOLIO_AUTH_TOKEN` verweigert Start, per Test verifiziert).
+- **M2a · Premium UI Foundation (2026-12-11, bereit zur visuellen Abnahme):**
+  - Vollständiges React-/TypeScript-/Vite-Frontend unter `frontend/` mit Tailwind CSS, shadcn/ui-Bausteinen, Motion (`prefers-reduced-motion`), Apache ECharts (Linien-/Balken-/Treemap-Diagramme ohne stille Lücken-Interpolation), TanStack Table/Query/Router, Lucide Icons, lokal gebündeltem `Instrument Sans` + `JetBrains Mono` und PWA-Service-Worker (strikt nur statische Assets, `navigateFallbackDenylist` für `/api/`, `/mcp`, `/healthz`).
+  - Direktes Build-Ziel `web/dist` für `go:embed` (12,81 MB Einzel-Binary ohne Node-Laufzeitprozess; Multi-Stage-`Dockerfile` um `node:22-alpine`-Build-Stage ergänzt).
+  - Alle M2a-Ansichten umgesetzt: Dashboard (Vermögensbilanz, Flatex-Kreditpuffer-Vorschau, Zeitraumwahl, Dual-Chart-Grid ab 1536 px, Tabellenalternative), Scope-Umschaltung (Gesamt / Flatex AT / Coinbase), Positionstabelle (Sortierung + `aria-sort`, Spaltenauswahl persistiert, mobile Karten), Wertpapierdetail, Allokation & Treemap, Aktivitäten (Monatsgruppen + Expander), Dividendenmatrix (Netto/Brutto, Monat/Quartal), Importvorschau (Konflikt-Gate) und Kredit-/Stressvorschau (M4).
+  - Playwright-Abnahme: **11 / 11 Tests bestanden** für `2560`, `1920`, `1440`, `768` und `390` px in Dark & Light Mode, 0 Konsolen-/Seitenfehler, 0 horizontale Überläufe, 0 kritische/ernste `axe-core`-Verstöße.
   - Go-Backend (`cmd/openportfolio`, `internal/{money,domain,db,account,costbasis,ledger,imports,backup,api}`) mit `modernc.org/sqlite` (WAL, `STRICT`, verbindungsbezogene PRAGMAs, `BEGIN IMMEDIATE`, kontrolliertes `WAL`-Checkpointing, versionierte eingebettete SQL-Migrationen mit Prüfsummenkontrolle).
   - Exakte Dezimalarithmetik via `cockroachdb/apd/v3` (`Precision=34`, `RoundHalfUp`), kanonische Dezimal-`TEXT`-Speicherung ohne Floating-Point- oder SQLite-`SUM()`-Konvertierung, keine lexikografische Sortierung numerischer Werte.
   - Konten, Portfolios, deduplizierte Ansichten, Instrumente und Flatex-Kreditfazilitäten mit doppelter Sicherheiten-Isolation (**Domain-Service + SQLite `CHECK`-Constraints + `BEFORE INSERT/UPDATE`-Trigger** schließen Coinbase-Bestände und Coinbase-Cash zwingend aus Flatex-Sicherheiten aus).
@@ -75,15 +80,13 @@ Vollständige Checkliste in [docs/contracts/m0-open-integration-proofs.md](docs/
 | TD-01 | Single-User-Authentifizierung aktuell als optionaler Bearer-Token-Guard (`OPENPORTFOLIO_AUTH_TOKEN`); vollständige Cookie-Session (`Secure`, `HttpOnly`, `SameSite=Strict`) + CSRF-Schutz folgt in M5 vor Tailnet-Betrieb | M5 |
 | TD-02 | Windows-lokale `-race`-Ausführung erfordert `gcc`; Linux-`-race` läuft reproduzierbar per `scripts/verify-docker-m1.ps1` | Dokumentiert |
 
-## Konkreter Plan für den nächsten Meilenstein (M2 · Bewertete Oberfläche)
+## Konkreter Plan für die nächsten Teilmeilensteine (M2b – M2d)
 
-1. **M2.1 · Kurs-/FX-Schicht & Bewertungsengine (Go + SQLite):**
-   - Migration `0002_market_data_and_valuation.sql`: `price_quotes`, `fx_quotes`, `valuation_snapshots` (alle Werte kanonische Dezimal-`TEXT`-Strings in `STRICT`-Tabellen).
-   - Marktdaten-Adapter-Interface (inkl. synthetischem deterministischem Testfeed + EZB-FX-/Market-Monitor-Adapter nach Klärung `IN-06`), Handelskalender- und Stale-Status-Logik (inkl. Wochenende für Krypto).
-   - Historische EUR-Bewertung (`GET /api/v1/summary`, `/api/v1/positions`, `/api/v1/positions/{instrumentId}`, `/api/v1/performance`, `/api/v1/allocation`, `/api/v1/income`) mit exakter `apd/v3`-Berechnung von Brutto/Cash/Schulden/Netto, TWR, XIRR/IZF und Drawdown (mit Qualitätsstatus bei Datenlücken).
-2. **M2.2 · Premium-Frontend-Scaffold (`frontend/` → `web/dist` via `go:embed`):**
-   - React + TypeScript + Vite + Tailwind CSS + shadcn/ui + Motion (`prefers-reduced-motion`) + Apache ECharts + TanStack Table/Query/Router + Lucide Icons + PWA-Hülle (Service Worker cacht strikt nur statische Assets).
-   - Design-Tokens aus [design-tokens.json](docs/design/design-tokens.json), Light/Dark/System-Themes, responsive Layouts für 390 / 768 / 1.440 / 1.920 / 2.560 px.
-3. **M2.3 · Zentrale Ansichten & visuelle Abnahme:**
-   - Routen `/overview`, `/positions`, `/positions/{instrumentId}`, `/activity`, `/performance`, `/allocation`, `/income`, `/costs`, `/imports`, `/settings` gemäß [component-catalog.md](docs/design/component-catalog.md) und [interaction-spec.md](docs/design/interaction-spec.md).
-   - Aktive visuelle Prüfung im integrierten Browser + reproduzierbare Playwright-Tests (`UI01`–`UI13`) für Desktop, Tablet, Smartphone, Light Mode und Dark Mode sowie Benchmark-Check mit 20.000 synthetischen Buchungen.
+1. **M2b · Bewertungs- und Marktdaten-Engine (nach visueller M2a-Abnahme):**
+   - Versionierte SQLite-Migration `0002_market_data_and_valuation.sql` (`price_quotes`, `fx_quotes`, `valuation_snapshots`, Provenienz, Handelsplatz, Währung, Zeitstempel).
+   - Deterministische EUR-Bewertung, TWR, XIRR/IZF und Drawdown in `cockroachdb/apd/v3` mit unabhängig berechneten Referenzfällen, expliziter Kennzeichnung fehlender/veralteter Kurse (niemals stillschweigend `0`) und zuverlässiger Invalidierung bei historischen Korrekturen.
+   - Prüfung des bestehenden OpenClaw Market Monitors (nur lesend, keine produktiven Änderungen) bei voller Eigenständigkeit von OpenPortfolio.
+2. **M2c · Backend-Frontend-Integration:**
+   - Anbindung aller M2a-Views an echte `/api/v1/*`-Endpunkte über TanStack Query (0 Mock-Werte als echt ausgegeben; alle Finanzkennzahlen deterministisch serverseitig).
+3. **M2d · Qualität, 20k-Benchmark & Docker-Abnahme:**
+   - Vollständige UI01–UI13-Playwright-Abnahme gegen echtes Go-Backend + 20.000 Buchungen / 10 Jahre synthetische Historie, Bundle-Größenmessung, Docker-Rebuild und erneute RAM-/CPU-/I/O-/Latenzmessung inkl. Prüfung der WAL-Checkpoint-I/O-Auswirkungen.

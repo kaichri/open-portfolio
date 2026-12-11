@@ -16,6 +16,7 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
     environment:
+      OPENPORTFOLIO_ENV: "${OPENPORTFOLIO_ENV:-development}"
       OPENPORTFOLIO_LISTEN_ADDR: ":8080"
       OPENPORTFOLIO_DATA_DIR: "/data"
       OPENPORTFOLIO_TIMEZONE: "${OPENPORTFOLIO_TIMEZONE:-Europe/Vienna}"

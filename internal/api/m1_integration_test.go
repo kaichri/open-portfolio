@@ -35,6 +35,7 @@ func openTestEnv(t *testing.T, authToken string) (*db.Store, *api.Server, *httpt
 	t.Cleanup(func() { _ = store.Close() })
 
 	srv, err := api.NewServer(store, api.Config{
+		Environment: "development",
 		AuthToken:   authToken,
 		BackupDir:   filepath.Join(dir, "backups"),
 		ReceiptsDir: filepath.Join(dir, "receipts"),
@@ -900,5 +901,23 @@ func TestHTTPAPIHeadersAuthEmbeddedSPAAndMultipartImport(t *testing.T) {
 	rCommit.Body.Close()
 	if rCommit.StatusCode != http.StatusOK || len(commitRes.CommittedEventIDs) != 1 {
 		t.Fatalf("expected 200 OK commit, got status=%d res=%+v", rCommit.StatusCode, commitRes)
+	}
+}
+
+func TestProductionModeRefusesUnprotectedEndpoints(t *testing.T) {
+	store, _, _, dir := openTestEnv(t, "")
+	if _, err := api.NewServer(store, api.Config{
+		Environment: "production",
+		AuthToken:   "",
+		BackupDir:   filepath.Join(dir, "backups"),
+	}, imports.NewAutoPdfExtractor()); err == nil {
+		t.Fatal("production mode must refuse to start without AuthToken")
+	}
+	if _, err := api.NewServer(store, api.Config{
+		Environment: "", // default is production
+		AuthToken:   "",
+		BackupDir:   filepath.Join(dir, "backups"),
+	}, imports.NewAutoPdfExtractor()); err == nil {
+		t.Fatal("default environment (production) must refuse to start without AuthToken")
 	}
 }
