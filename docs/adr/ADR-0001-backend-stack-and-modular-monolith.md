@@ -1,23 +1,30 @@
-# ADR-0001: Backend-Stack, modularer Monolith und lokale Entwicklungslaufzeit
+# ADR-0001: Backend-Stack, Single-Container-Architektur und Ressourcenbudgets
 
-- **Status:** Angenommen
+- **Status:** Angenommen (revidiert nach Architekturreview am 2026-12-11; ersetzt den ursprünglichen Java-/Spring-Boot-/PostgreSQL-Vorschlag vor M1-Implementierung)
 - **Datum:** 2026-12-11
 - **Meilenstein:** M0 / M1
 
 ## Kontext
 
-OpenPortfolio ist eine selbst gehostete persönliche Single-User-Anwendung für eine Synology DS423+ mit begrenztem Ressourcenbudget. Die Spezifikation verlangt Java, Spring Boot, PostgreSQL, Flyway und Docker Compose sowie deterministische Facharithmetik und Container-Integrationstests. Auf der Entwicklungsmaschine ist JDK 25.0.2 LTS mit Apache Maven 3.9.12 installiert; Open-Source-Support für Spring Boot 3.5 endete im Juni 2026.
+OpenPortfolio ist eine selbst gehostete persönliche Single-User-PWA auf einer gemeinsam genutzten Synology DS423+ (18 GB RAM), auf der bereits weitere selbst gehostete Dienste und künftig ein eigener Worker MCP für hybride lokale/cloudbasierte KI-Orchestrierung laufen. Das Architekturreview verglich `Go + SQLite`, `Go + PostgreSQL`, `TypeScript + Fastify + SQLite`, `TypeScript + Fastify + PostgreSQL` und `Java + Spring Boot + PostgreSQL`.
 
 ## Entscheidung
 
-1. **Laufzeit und Framework:** Das Backend wird mit **Java 25 LTS**, **Spring Boot 4.x** (Maven) und **PostgreSQL 17** umgesetzt.
-2. **Modularer Monolith ohne unnötige Infrastruktur:** Ein einzelner Spring-Boot-Dienst mit klar getrennten Paketgrenzen (`account`, `ledger`, `costbasis`, `imports`, `credit`, `shared`) teilt eine PostgreSQL-Datenbank. Es werden kein Message Broker, keine Microservices und kein mandantenfähiges Mehrbenutzermodell eingeführt.
-3. **Schema-Versionierung:** Sämtliche Datenbanktabellen, Constraints und Indizes werden ausschließlich über versionierte **Flyway**-SQL-Migrationen (`db/migration/V*.sql`) verwaltet. Hibernate `ddl-auto` bleibt auf `validate`.
-4. **Persistenz:** Spring Data JPA / JDBC gegen PostgreSQL mit expliziten `numeric`-Spalten und Datenbank-Constraints als letzte Sicherheitsinstanz (Unique-Indizes, Foreign Keys, Check-Constraints).
-5. **Lokale Laufzeit:** Eine zentrale `docker-compose.yml` stellt das lokale Entwicklungsprofil (`postgres` im internen Netz bzw. lokal gebunden auf `127.0.0.1` für Entwicklung, optional App-Container) bereit. Integrationstests nutzen **Testcontainers** mit echtem PostgreSQL.
+1. **Backend-Stack:** Modularer **Go**-Monolith mit eingebetteter **SQLite**-Datenbank (`modernc.org/sqlite`, reines Go ohne CGO) und exakter Dezimalarithmetik via **`cockroachdb/apd/v3`**.
+2. **Frontend & Auslieferung (`go:embed`):** Das Premium-Frontend (React, TypeScript, Vite, Tailwind CSS, shadcn/ui, Motion, Apache ECharts, TanStack Table/Query/Router, Lucide Icons, PWA, Playwright) wird zu statischen Assets gebaut und per `go:embed` direkt über das Go-Binary auf derselben Origin ausgeliefert.
+3. **Single-Container-Deployment:** Ein einziger schlanker Non-Root-Docker-Container mit schreibgeschütztem Root-Dateisystem (`read_only: true`, beschreibbare Volumes nur für `/data` und temporäres `tmpfs` `/tmp`), 1 dauerhaft laufender Prozess, kein separater DB-Server-Daemon und kein permanenter Hintergrund-Polling-Verkehr.
+4. **Lokale PDF-Extraktion:** Gekapseltes Interface `PdfTextExtractor` mit On-Demand **`pdftotext -layout`** (`poppler-utils`) ohne Shell-Aufruf, mit striktem Timeout, Dateigrößenlimit und Prozessbeendigung unmittelbar nach Extraktion (0 MB Idle-RAM).
+5. **Standardisierte Integration & strikte KI-Unabhängigkeit:**
+   - `/api/v1/*` (REST) und `/mcp` (lesendes Streamable-HTTP MCP in M6, eigene technische Identität) teilen dieselben deterministischen Abfrage-Services.
+   - Keine enge Kopplung an OpenClaw oder Worker MCP. OpenPortfolio bleibt jederzeit ohne KI-Dienste vollständig funktionsfähig. Sämtliche Finanzberechnungen erfolgen deterministisch ohne LLM.
+6. **Ziel-Performancebudgets (auf der DS423+ reproduzierbar zu validieren):**
+   - Idle-RAM: **< 100 MB** (angestrebt ~20–50 MB)
+   - Normalbetrieb-RAM: **< 200 MB**
+   - Idle-CPU: **nahe 0 %**, keine Hintergrund-Polling-Loops oder Leerlauf-Disk-I/O
+   - Lokale Standard-API-Abfragen: **p95 < 100 ms**
+   - Schneller Container-Start (< 1 s)
 
 ## Konsequenzen
 
-- **Positiv:** Aktive LTS-Plattform (Java 25 + Spring Boot 4), geringer Speicher- und Betriebsaufwand für die DS423+, volle Transaktionskonsistenz über Modulgrenzen hinweg.
-- **Negativ / Risiko:** Spring Boot 4 nutzt modulare Starter (`spring-boot-starter-webmvc`, `spring-boot-starter-flyway`, `spring-boot-starter-webmvc-test`), die explizit gepflegt werden müssen.
-- **Prüfpunkt:** Speicherverbrauch unter Last auf der DS423+ wird in M5 gemessen.
+- **Positiv:** Minimaler RAM-, CPU-, I/O- und Image-Fußabdruck auf der gemeinsam genutzten NAS; keine DB-Major-Upgrades; minimale Abhängigkeiten und Angriffsfläche; maximale Leistungsreserve für andere NAS-Dienste.
+- **Negativ / zu beachten:** SQLite erfordert disziplinierte Dezimalspeicherung (`TEXT` + `apd/v3`, kein SQLite-`REAL`/`NUMERIC`/`SUM`), verbindungsbezogene PRAGMAs, kontrolliertes WAL-Checkpointing und atomare `VACUUM INTO`-Backups — verbindlich geregelt in [ADR-0006](ADR-0006-sqlite-financial-integrity-wal-and-atomic-backup.md).

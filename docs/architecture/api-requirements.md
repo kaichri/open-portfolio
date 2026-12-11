@@ -2,7 +2,7 @@
 
 ## Anwendungsgrenzen
 
-React, TypeScript und Vite liefern eine PWA. Tailwind und shadcn/ui bilden die UI, ECharts die Visualisierung, TanStack Table und Query Tabellenzustand und Datenabrufe. Spring Boot stellt REST unter `/api/v1` und einen separaten MCP-Endpunkt bereit. PostgreSQL speichert Domäne, Import- und Bewertungsrevisionen. Flyway versioniert das Datenbankschema. Docker Compose bündelt die Laufzeit. Same-Origin HTTPS für UI und REST über Tailscale, serverseitige Single-User-Anmeldung, Cookie mit Secure, HttpOnly und SameSite sowie CSRF-Schutz für Browser-Schreiboperationen. Eingehende UI- und MCP-Zugänge werden getrennt autorisiert.
+React, TypeScript und Vite liefern eine Premium-PWA. Tailwind CSS, shadcn/ui, Motion und Lucide Icons bilden die UI, Apache ECharts die Visualisierung, TanStack Table, Query und Router Tabellenzustand, Datenabrufe und Navigation. Ein schlankes **Go**-Backend liefert das gebaute Frontend via `go:embed`, stellt REST unter `/api/v1` und einen separaten lesenden MCP-Endpunkt unter `/mcp` bereit. Eingebettetes **SQLite** (WAL, `STRICT`, versionierte SQL-Migrationen, kanonische Dezimalstrings) speichert Domäne, Import- und Bewertungsrevisionen auf dem lokalen Dateisystem. Docker Compose bündelt den Non-Root-Single-Container. Same-Origin HTTPS für UI und REST über Tailscale, serverseitige Single-User-Anmeldung trotz privatem Tailnet, Cookie mit Secure, HttpOnly und SameSite sowie CSRF-Schutz für Browser-Schreiboperationen. Eingehende UI- und MCP-Zugänge werden getrennt autorisiert; OpenPortfolio bleibt vollständig unabhängig von OpenClaw oder Worker MCP.
 
 ## REST-Verträge
 

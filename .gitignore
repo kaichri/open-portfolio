@@ -1,8 +1,14 @@
-# Build outputs
+# Build outputs & local runtime data
 target/
 build/
 dist/
 node_modules/
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+openportfolio
+openportfolio.exe
 
 # Local private data and secrets (NEVER commit)
 .env

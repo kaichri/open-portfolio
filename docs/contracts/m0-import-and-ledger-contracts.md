@@ -4,17 +4,17 @@ Stand: 2026-12-11 · Meilenstein M0 (synthetische Referenzspezifikation)
 
 > **Wichtiger Hinweis zu ungeprüften Fremdformaten:** Weder reale österreichische Flatex-PDF-Vorlagen noch ein realer Parqet-CSV/JSON-Export liegen im Repository vor. Die untenstehenden Parser-Profile `flatex-at-synthetic-v1` und `parqet-synthetic-example-v0` sind ausdrücklich als **synthetische Referenzformate** für deterministische Entwicklung und Integrationstests gekennzeichnet (siehe [ADR-0005](../adr/ADR-0005-unverified-external-formats-and-synthetic-adapters.md)).
 
-## 1. Gemeinsames Buchungsmodell & BigDecimal-Regeln
+## 1. Gemeinsames Buchungsmodell & exakte Dezimalregeln
 
-Alle Rechenoperationen im Backend verwenden `java.math.BigDecimal` ohne Gleitkomma-Zwischenschritte (`double`/`float` sind im Fachkern verboten). Details stehen in [ADR-0002](../adr/ADR-0002-immutable-multi-leg-ledger-and-bigdecimal.md).
+Alle Rechenoperationen im Backend verwenden `cockroachdb/apd/v3` mit explizitem Rundungs-`Context` (`Precision: 34`, `Rounding: apd.RoundHalfUp`) ohne binäre Gleitkomma-Zwischenschritte (`float32`/`float64` sind im Finanzkern verboten). Details stehen in [ADR-0002](../adr/ADR-0002-immutable-multi-leg-ledger-and-bigdecimal.md) und [ADR-0006](../adr/ADR-0006-sqlite-financial-integrity-wal-and-atomic-backup.md).
 
-| Werttyp | DB-Typ (PostgreSQL) | Rechenskala | Rundung | REST-Format |
+| Werttyp | DB-Typ (SQLite `STRICT`) | Kanonische Skala | Rundung | REST-Format |
 | --- | --- | --- | --- | --- |
-| Menge (`quantity`) | `NUMERIC(28, 12)` | bis 12 Stellen | keine Kürzung | Dezimalstring (z. B. `"10.000000000000"` oder normalisiert `"10"`) |
-| Stückpreis (`unit_price`) | `NUMERIC(20, 8)` | bis 8 Stellen | `HALF_UP` | Dezimalstring |
-| FX-Kurs (`fx_rate`) | `NUMERIC(20, 10)` | bis 10 Stellen | `HALF_UP` | Dezimalstring, Konvention explizit (`EUR_PER_QUOTE` oder `QUOTE_PER_EUR`) |
-| Geldbetrag (`amount`) | `NUMERIC(20, 4)` | Skala 2 auf Abrechnung, 4 in Speicher | `HALF_UP` | Dezimalstring + ISO-4217-Währung |
-| Rendite / Quote | `NUMERIC(20, 8)` | bis 8 Stellen | `HALF_UP` | Dezimalstring + Einheit (`ratio` / `percentagePoints`) |
+| Menge (`quantity`) | `TEXT` (kanonischer Dezimalstring) | bis 12 Stellen | keine Kürzung | Dezimalstring (z. B. `"10.000000000000"`) |
+| Stückpreis (`unit_price`) | `TEXT` (kanonischer Dezimalstring) | 8 Stellen | `HALF_UP` | Dezimalstring |
+| FX-Kurs (`fx_rate`) | `TEXT` (kanonischer Dezimalstring) | 10 Stellen | `HALF_UP` | Dezimalstring, Konvention explizit (`EUR_PER_QUOTE` oder `QUOTE_PER_EUR`) |
+| Geldbetrag (`amount`) | `TEXT` (kanonischer Dezimalstring) | Skala 2 auf Abrechnung, 4 in Speicher | `HALF_UP` | Dezimalstring + ISO-4217-Währung |
+| Rendite / Quote | `TEXT` (kanonischer Dezimalstring) | 8 Stellen | `HALF_UP` | Dezimalstring + Einheit (`ratio` / `percentagePoints`) |
 
 ### FX-Umrechnungskonvention (Abrechnung)
 - Wird ein FX-Kurs als **Fremdwährung je 1 EUR** (`QUOTE_PER_EUR`, z. B. `1.1000 USD/EUR`) angegeben, gilt: `amountEur = amountForeign.divide(fxRate, 2, RoundingMode.HALF_UP)`.
@@ -51,7 +51,7 @@ Alle Rechenoperationen im Backend verwenden `java.math.BigDecimal` ohne Gleitkom
 
 > **Status:** `SYNTHETIC_REFERENCE_ONLY` — reale österreichische Flatex-Belege sind vor produktiver Aktivierung abzugleichen.
 
-Der lokale PDFBox-Parser erkennt strukturierte Textzeilen im synthetischen Referenzformat:
+Der lokale PDF-Parser (gekapselt hinter `PdfTextExtractor` mit On-Demand `pdftotext -layout` im Container) erkennt strukturierte Textzeilen im synthetischen Referenzformat:
 - Kopfzeile enthält `FLATEX-AT-SYNTHETIC-V1` sowie Belegtyp `WERTPAPIERABRECHNUNG KAUF`, `WERTPAPIERABRECHNUNG VERKAUF` oder `ERTRAGSMITTEILUNG DIVIDENDE`.
 - Pflichtfelder für Kauf/Verkauf: `Belegnummer`, `Handelstag` (`YYYY-MM-DD`), `Valutatag` (`YYYY-MM-DD`), `ISIN`, `Bezeichnung`, `Menge`, `Kurs`, `Handelswaehrung`, optional `Devisenkurs` (`QUOTE_PER_EUR`), `Kurswert`, `Provision`, `Fremdspesen`, `Steuer`, `Endbetrag`, `Abrechnungswaehrung`.
 - Pflichtfelder für Dividende: `Belegnummer`, `Ex-Tag`, `Zahltag`, `ISIN`, `Bezeichnung`, `Bestand`, `Ausschüttung je Stück`, `Bruttobetrag`, `Originalwaehrung`, optional `Devisenkurs` (`QUOTE_PER_EUR`), `Quellensteuer`, `KESt`, `Gebuehren`, `Endbetrag`, `Abrechnungswaehrung`.
@@ -73,4 +73,4 @@ Zweck in M0/M1: Vollständiger technischer Nachweis der historischen Import-Pipe
 
 ## 5. Maschinenlesbare Golden Cases
 
-Alle verbindlichen Referenzfälle inklusive Eingaben, erwarteter Ledger-Legs, FIFO-Ergebnissen und Fehler-/Konfliktstatus liegen in [m0-golden-cases.json](m0-golden-cases.json) und werden in M1 direkt durch automatisierte Java-Tests verifiziert.
+Alle verbindlichen Referenzfälle inklusive Eingaben, erwarteter Ledger-Legs, FIFO-Ergebnissen und Fehler-/Konfliktstatus liegen in [m0-golden-cases.json](m0-golden-cases.json) und werden in M1 direkt durch automatisierte Go-Tests verifiziert.

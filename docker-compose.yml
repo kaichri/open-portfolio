@@ -1,0 +1,36 @@
+name: openportfolio
+
+services:
+  openportfolio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: openportfolio:local-m1
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    environment:
+      OPENPORTFOLIO_LISTEN_ADDR: ":8080"
+      OPENPORTFOLIO_DATA_DIR: "/data"
+      OPENPORTFOLIO_TIMEZONE: "${OPENPORTFOLIO_TIMEZONE:-Europe/Vienna}"
+      OPENPORTFOLIO_AUTH_TOKEN: "${OPENPORTFOLIO_AUTH_TOKEN:-}"
+    ports:
+      # Localhost-only binding for local development; behind Tailscale Serve on Synology DS423+
+      - "127.0.0.1:${OPENPORTFOLIO_PORT:-8080}:8080"
+    volumes:
+      # MUST reside on a local NAS/host filesystem (Btrfs/ext4) — NEVER over SMB or NFS!
+      - openportfolio_data:/data
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "1.0"
+
+volumes:
+  openportfolio_data:
