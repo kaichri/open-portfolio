@@ -1,0 +1,26 @@
+# Build outputs
+target/
+build/
+dist/
+node_modules/
+
+# Local private data and secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+private/
+secrets/
+*.pem
+*.key
+*.p12
+*.jks
+local-receipts/
+local-exports/
+
+# IDE & OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+*.log

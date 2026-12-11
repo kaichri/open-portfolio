@@ -1,0 +1,251 @@
+{
+  "schemaVersion": "1.0.0",
+  "milestone": "M0",
+  "syntheticDataOnly": true,
+  "description": "Synthetische Golden Cases für Ledger, BigDecimal-Arithmetik, FIFO-Kostenbasis, Dublettenprüfung, Korrekturen, Transfers, Kredit-Isolation und Fehlerfälle.",
+  "cases": [
+    {
+      "id": "GC-01",
+      "name": "Flatex EUR ETF Kauf mit Gebühren",
+      "sourceType": "FLATEX_PDF",
+      "parserProfile": "flatex-at-synthetic-v1",
+      "externalReference": "FLX-SYN-2026-0001",
+      "tradeDate": "2026-01-15",
+      "valueDate": "2026-01-17",
+      "instrument": {
+        "isin": "IE00B4L5Y983",
+        "name": "Synthetic World UCITS ETF",
+        "assetClass": "ETF"
+      },
+      "input": {
+        "eventType": "BUY",
+        "quantity": "10.000000000000",
+        "unitPrice": "100.00000000",
+        "tradeCurrency": "EUR",
+        "grossAmount": "1000.00",
+        "feeAmount": "5.90",
+        "taxAmount": "0.00",
+        "netCashAmount": "-1005.90",
+        "cashCurrency": "EUR"
+      },
+      "expected": {
+        "status": "READY",
+        "legs": [
+          { "role": "POSITION", "quantity": "10.000000000000", "amount": "1000.00", "currency": "EUR" },
+          { "role": "FEE", "amount": "5.90", "currency": "EUR" },
+          { "role": "CASH", "amount": "-1005.90", "currency": "EUR" }
+        ],
+        "fifoLotAfter": {
+          "remainingQty": "10.000000000000",
+          "totalCostEur": "1005.90",
+          "unitCostEur": "100.59000000"
+        }
+      }
+    },
+    {
+      "id": "GC-02",
+      "name": "Flatex Teilverkauf mit FIFO-Kostenbasis und Veräußerungskosten",
+      "sourceType": "FLATEX_PDF",
+      "parserProfile": "flatex-at-synthetic-v1",
+      "prerequisiteCaseIds": ["GC-01"],
+      "externalReference": "FLX-SYN-2026-0002",
+      "tradeDate": "2026-03-10",
+      "valueDate": "2026-03-12",
+      "instrument": {
+        "isin": "IE00B4L5Y983",
+        "name": "Synthetic World UCITS ETF",
+        "assetClass": "ETF"
+      },
+      "input": {
+        "eventType": "SELL",
+        "quantity": "4.000000000000",
+        "unitPrice": "120.00000000",
+        "tradeCurrency": "EUR",
+        "grossAmount": "480.00",
+        "feeAmount": "5.90",
+        "taxAmount": "0.00",
+        "netCashAmount": "474.10",
+        "cashCurrency": "EUR"
+      },
+      "expected": {
+        "status": "READY",
+        "legs": [
+          { "role": "POSITION", "quantity": "-4.000000000000", "amount": "480.00", "currency": "EUR" },
+          { "role": "FEE", "amount": "5.90", "currency": "EUR" },
+          { "role": "CASH", "amount": "474.10", "currency": "EUR" }
+        ],
+        "fifoResult": {
+          "consumedCostBasisEur": "402.36",
+          "netProceedsEur": "474.10",
+          "realizedPnlEur": "71.74",
+          "remainingQty": "6.000000000000",
+          "remainingCostBasisEur": "603.54"
+        }
+      }
+    },
+    {
+      "id": "GC-03",
+      "name": "Flatex USD-Dividende mit FX-Umrechnung, Quellensteuer und KESt",
+      "sourceType": "FLATEX_PDF",
+      "parserProfile": "flatex-at-synthetic-v1",
+      "externalReference": "FLX-SYN-2026-0003",
+      "tradeDate": "2026-04-02",
+      "valueDate": "2026-04-04",
+      "instrument": {
+        "isin": "US0000000001",
+        "name": "Synthetic US Corp",
+        "assetClass": "EQUITY"
+      },
+      "input": {
+        "eventType": "DIVIDEND",
+        "grossOriginalAmount": "110.00",
+        "originalCurrency": "USD",
+        "fxRateQuotePerEur": "1.1000000000",
+        "grossEurAmount": "100.00",
+        "withholdingTaxEur": "15.00",
+        "domesticTaxEur": "12.50",
+        "feeAmount": "0.00",
+        "netCashAmount": "72.50",
+        "cashCurrency": "EUR"
+      },
+      "expected": {
+        "status": "READY",
+        "legs": [
+          { "role": "GROSS_INCOME", "amount": "100.00", "currency": "EUR", "originalAmount": "110.00", "originalCurrency": "USD", "fxRate": "1.1000000000" },
+          { "role": "TAX", "amount": "15.00", "currency": "EUR", "taxSubtype": "WITHHOLDING" },
+          { "role": "TAX", "amount": "12.50", "currency": "EUR", "taxSubtype": "KEST" },
+          { "role": "CASH", "amount": "72.50", "currency": "EUR" }
+        ]
+      }
+    },
+    {
+      "id": "GC-04",
+      "name": "Dublettenprüfung (identische Datei, gleiche Referenz, quellenübergreifende Überlappung)",
+      "scenarios": [
+        {
+          "subId": "GC-04a",
+          "description": "Erneuter Upload derselben PDF-Datei nach erfolgreichem Commit",
+          "expectedItemStatus": "DUPLICATE_EXACT",
+          "expectedNewLedgerEvents": 0
+        },
+        {
+          "subId": "GC-04b",
+          "description": "Neuer Import mit anderer Datei aber identischer Belegnummer FLX-SYN-2026-0001",
+          "expectedItemStatus": "DUPLICATE_EXACT",
+          "expectedNewLedgerEvents": 0
+        },
+        {
+          "subId": "GC-04c",
+          "description": "Synthetischer historischer Parqet-Export mit gleicher Buchung wie Flatex-PDF aber anderer externer ID",
+          "expectedItemStatus": "CONFLICT_REVIEW",
+          "expectedResolutionIfSkipped": { "newLedgerEvents": 0 }
+        }
+      ]
+    },
+    {
+      "id": "GC-05",
+      "name": "Gebühren- und Steuerüberleitung ohne Doppelzählung",
+      "prerequisiteCaseIds": ["GC-01", "GC-02", "GC-03"],
+      "expected": {
+        "totalFeesEur": "11.80",
+        "totalTaxesEur": "27.50",
+        "netCashDeltaEur": "-459.30"
+      }
+    },
+    {
+      "id": "GC-06",
+      "name": "Korrektur per Storno und Ersatz (Reversal + Replacement)",
+      "description": "Stornierung von GC-01 (10 Stk @ 100 EUR, Gebühr 5.90 EUR) und Ersatz durch korrigierten Kauf (10 Stk @ 99.50 EUR, Gebühr 5.90 EUR)",
+      "expected": {
+        "originalEventStatus": "REVERSED",
+        "reversalEventType": "REVERSAL",
+        "replacementRevisionNumber": 2,
+        "effectivePositionQty": "10.000000000000",
+        "effectiveCashDeltaEur": "-1000.90",
+        "effectiveFifoCostBasisEur": "1000.90"
+      }
+    },
+    {
+      "id": "GC-07",
+      "name": "Interner Transfer zwischen Flatex Cash und Coinbase Cash",
+      "input": {
+        "amount": "2500.00",
+        "currency": "EUR",
+        "fromAccountProvider": "FLATEX",
+        "toAccountProvider": "COINBASE"
+      },
+      "expected": {
+        "flatexCashDeltaEur": "-2500.00",
+        "coinbaseCashDeltaEur": "2500.00",
+        "consolidatedExternalCashflowEur": "0.00"
+      }
+    },
+    {
+      "id": "GC-08",
+      "name": "Wertpapierkredit-Inanspruchnahme und Ausschluss von Coinbase aus Flatex-Sicherheiten",
+      "input": {
+        "flatexDepotValueEur": "100000.00",
+        "flatexCashInitialEur": "10000.00",
+        "creditDrawEur": "30000.00",
+        "coinbaseCryptoValueEur": "25000.00",
+        "coinbaseCashEur": "5000.00"
+      },
+      "expected": {
+        "netWorthDeltaOnCreditDrawEur": "0.00",
+        "coinbaseCollateralEligible": false,
+        "flatexCollateralAssignmentOfCoinbaseRejected": true
+      }
+    },
+    {
+      "id": "GC-09",
+      "name": "Fremdwährungs-Kauf (USD-Aktie abgerechnet in EUR)",
+      "sourceType": "FLATEX_PDF",
+      "parserProfile": "flatex-at-synthetic-v1",
+      "externalReference": "FLX-SYN-2026-0009",
+      "tradeDate": "2026-02-05",
+      "valueDate": "2026-02-07",
+      "input": {
+        "eventType": "BUY",
+        "quantity": "5.000000000000",
+        "unitPrice": "220.00000000",
+        "tradeCurrency": "USD",
+        "grossOriginalAmount": "1100.00",
+        "fxRateQuotePerEur": "1.1000000000",
+        "grossEurAmount": "1000.00",
+        "feeAmount": "15.90",
+        "taxAmount": "0.00",
+        "netCashAmount": "-1015.90",
+        "cashCurrency": "EUR"
+      },
+      "expected": {
+        "status": "READY",
+        "cashLegEur": "-1015.90",
+        "fifoCostBasisEur": "1015.90"
+      }
+    },
+    {
+      "id": "GC-10",
+      "name": "Fehlerhafte und unbekannte Dateiformate",
+      "scenarios": [
+        {
+          "subId": "GC-10a",
+          "description": "Unlesbare bzw. beschädigte Datei als PDF hochgeladen",
+          "expectedItemStatus": "PARSE_FAILED",
+          "expectedReasonCode": "PDF_UNREADABLE"
+        },
+        {
+          "subId": "GC-10b",
+          "description": "Gültiges PDF mit unbekanntem Layout",
+          "expectedItemStatus": "UNSUPPORTED_FORMAT",
+          "expectedReasonCode": "UNKNOWN_FLATEX_LAYOUT"
+        },
+        {
+          "subId": "GC-10c",
+          "description": "Unbekannte CSV-Datei ohne bestätigtes Parqet-Format",
+          "expectedItemStatus": "UNSUPPORTED_FORMAT",
+          "expectedReasonCode": "UNVERIFIED_PARQET_EXPORT_FORMAT"
+        }
+      ]
+    }
+  ]
+}

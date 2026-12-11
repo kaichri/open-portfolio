@@ -2,7 +2,7 @@
 
 ## Arbeitsstand
 
-Phase 1 und 1.5 sind als Dokumentationsphasen abgeschlossen. Die Parqet-Referenzerhebung fand im angemeldeten Basistarif statt. Bewusste Auswahländerungen waren auf lesende Ansichtszustände wie Sortierung, Zeitraum oder Legendentoggle begrenzt. Der Browser wurde auf das Dashboard im normalen Desktop-Viewport zurückgeführt. Der Workspace enthält Dokumentation und vier synthetische SVG-Referenzen. Eine tatsächliche Anwendung, ein lokaler Teststack, ein produktives Deployment und eine Migration privater Daten sind noch nicht vorhanden. Das Verzeichnis war bei der Prüfung kein Git-Repository.
+Phase 1 und 1.5 sind als Dokumentationsphasen abgeschlossen und im lokalen Git-Repository mit dem Tag `phase-1.5-complete` (`923dd2f`) gesichert. Meilenstein **M0 · Belege und Verträge** ist auf synthetischer Basis abgeschlossen: Architekturentscheidungen (`docs/adr/ADR-0001`–`ADR-0005`), Import- und Buchungsverträge (`docs/contracts/m0-import-and-ledger-contracts.md`), zehn maschinenlesbare synthetische Golden Cases (`docs/contracts/m0-golden-cases.json`) sowie die Checkliste offener Integrationsnachweise (`docs/contracts/m0-open-integration-proofs.md`) liegen vor. Reale Belege, produktive Zugangsdaten und unbestätigte Parqet-Exporte wurden nicht erfunden oder eingebunden. Als Nächstes folgt M1 als lokaler vertikaler Schnitt.
 
 ## Dateien und Einstieg
 
