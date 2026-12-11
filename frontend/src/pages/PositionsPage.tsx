@@ -10,13 +10,22 @@ import {
   useReactTable,
 } from '@tanstack/react-table';
 import { ArrowDown, ArrowUp, ArrowUpDown, Columns3, RotateCcw, Search } from 'lucide-react';
-import { SYNTHETIC_HOLDINGS, type Holding, type PortfolioScope } from '@/data/syntheticPortfolio';
+import { dec, usePositions, type PortfolioScope, type ValuedPositionDTO } from '@/lib/api';
 import { formatEUR, formatPercent, formatQuantity } from '@/lib/format';
 import { cn } from '@/lib/utils';
-import { Panel, StatusBadge } from '@/components/ui/primitives';
+import { Panel, QueryErrorPanel, Skeleton, StatusBadge } from '@/components/ui/primitives';
 
 const COL_STORAGE_KEY = 'openportfolio-holdings-cols-v1';
-const colHelper = createColumnHelper<Holding>();
+const colHelper = createColumnHelper<ValuedPositionDTO>();
+
+function cmpNullableNum(a: string | null, b: string | null): number {
+  const na = dec(a);
+  const nb = dec(b);
+  if (na === null && nb === null) return 0;
+  if (na === null) return -1;
+  if (nb === null) return 1;
+  return na - nb;
+}
 
 export function PositionsPage({
   scope,
@@ -25,10 +34,11 @@ export function PositionsPage({
   scope: PortfolioScope;
   initialAssetClass?: string;
 }) {
+  const posQ = usePositions(scope);
   const [searchText, setSearchText] = useState('');
   const [statusFilter, setStatusFilter] = useState<'OPEN' | 'CLOSED' | 'ALL'>('OPEN');
   const [assetFilter, setAssetFilter] = useState<string>(initialAssetClass ?? 'ALL');
-  const [sorting, setSorting] = useState<SortingState>([{ id: 'marketValueEUR', desc: true }]);
+  const [sorting, setSorting] = useState<SortingState>([{ id: 'marketValueEur', desc: true }]);
   const [colMenuOpen, setColMenuOpen] = useState(false);
 
   const [columnVisibility, setColumnVisibility] = useState<VisibilityState>(() => {
@@ -39,12 +49,12 @@ export function PositionsPage({
       // ignore
     }
     return {
-      account: true,
+      accountName: true,
       quantity: true,
-      priceEUR: true,
-      marketValueEUR: true,
-      costBasisEUR: true,
-      unrealizedPnlEUR: true,
+      priceEur: true,
+      marketValueEur: true,
+      costBasisEur: true,
+      unrealizedPnlEur: true,
       unrealizedPnlPct: true,
       weightPct: true,
     };
@@ -63,9 +73,9 @@ export function PositionsPage({
   }, [initialAssetClass]);
 
   const filtered = useMemo(() => {
+    const items = posQ.data?.items ?? [];
     const q = searchText.trim().toLowerCase();
-    return SYNTHETIC_HOLDINGS.filter((h) => {
-      if (scope !== 'all' && h.scope !== scope) return false;
+    return items.filter((h) => {
       if (statusFilter !== 'ALL' && h.status !== statusFilter) return false;
       if (assetFilter !== 'ALL' && h.assetClass !== assetFilter) return false;
       if (q) {
@@ -74,20 +84,20 @@ export function PositionsPage({
       }
       return true;
     });
-  }, [scope, statusFilter, assetFilter, searchText]);
+  }, [posQ.data, statusFilter, assetFilter, searchText]);
 
   const columns = useMemo(
     () => [
       colHelper.accessor('name', {
         header: 'Instrument',
-        enableHiding: false, // Name column is always visible (UI06)
+        enableHiding: false,
         cell: (info) => {
           const h = info.row.original;
           return (
             <div className="min-w-[170px] max-w-[260px]">
               <Link
                 to="/positions/$instrumentId"
-                params={{ instrumentId: h.id }}
+                params={{ instrumentId: h.instrumentId }}
                 search={{ scope }}
                 className="font-medium text-[var(--op-text)] hover:text-[var(--op-accent)] hover:underline"
               >
@@ -97,56 +107,65 @@ export function PositionsPage({
                 <span className="font-mono-data">{h.isin ?? h.cryptoId}</span>
                 <span>·</span>
                 <span>{h.assetClass}</span>
+                {h.venue && (
+                  <>
+                    <span>·</span>
+                    <span>{h.venue}</span>
+                  </>
+                )}
                 {h.status === 'CLOSED' && <StatusBadge variant="neutral">Geschlossen</StatusBadge>}
               </div>
             </div>
           );
         },
       }),
-      colHelper.accessor('account', {
+      colHelper.accessor('accountName', {
         header: 'Konto',
         cell: (info) => <span className="text-[12.5px] text-[var(--op-muted)] whitespace-nowrap">{info.getValue()}</span>,
       }),
       colHelper.accessor('quantity', {
         header: 'Menge',
-        sortingFn: (a, b) => Number(a.original.quantity) - Number(b.original.quantity),
+        sortingFn: (a, b) => (dec(a.original.quantity) ?? 0) - (dec(b.original.quantity) ?? 0),
         cell: (info) => {
           const h = info.row.original;
-          return <span className="tabular-nums whitespace-nowrap">{formatQuantity(h.quantity, h.quantityDecimals)} {h.unitLabel}</span>;
+          const unit = h.provider === 'COINBASE' ? h.shortTicker : 'Stk.';
+          return <span className="tabular-nums whitespace-nowrap">{formatQuantity(h.quantity, h.quantityScale)} {unit}</span>;
         },
       }),
-      colHelper.accessor('priceEUR', {
+      colHelper.accessor('priceEur', {
         header: 'Kurs (EUR)',
+        sortingFn: (a, b) => cmpNullableNum(a.original.priceEur, b.original.priceEur),
         cell: (info) => {
           const h = info.row.original;
-          return h.priceEUR === null ? (
+          return h.priceEur === null ? (
             <StatusBadge variant="warning">Fehlt</StatusBadge>
           ) : (
-            <span className="tabular-nums whitespace-nowrap">{formatEUR(h.priceEUR)}</span>
+            <span className="tabular-nums whitespace-nowrap">{formatEUR(dec(h.priceEur))}</span>
           );
         },
       }),
-      colHelper.accessor('marketValueEUR', {
+      colHelper.accessor('marketValueEur', {
         header: 'Marktwert',
-        sortUndefined: 'last',
+        sortingFn: (a, b) => cmpNullableNum(a.original.marketValueEur, b.original.marketValueEur),
         cell: (info) => {
           const v = info.getValue();
           return v === null ? (
             <StatusBadge variant="warning">Unbewertet</StatusBadge>
           ) : (
-            <span className="font-semibold tabular-nums whitespace-nowrap">{formatEUR(v)}</span>
+            <span className="font-semibold tabular-nums whitespace-nowrap">{formatEUR(dec(v))}</span>
           );
         },
       }),
-      colHelper.accessor('costBasisEUR', {
+      colHelper.accessor('costBasisEur', {
         header: 'Einstand (FIFO)',
-        cell: (info) => <span className="tabular-nums whitespace-nowrap">{formatEUR(info.getValue())}</span>,
+        sortingFn: (a, b) => (dec(a.original.costBasisEur) ?? 0) - (dec(b.original.costBasisEur) ?? 0),
+        cell: (info) => <span className="tabular-nums whitespace-nowrap">{formatEUR(dec(info.getValue()))}</span>,
       }),
-      colHelper.accessor('unrealizedPnlEUR', {
+      colHelper.accessor('unrealizedPnlEur', {
         header: 'Gewinn (€)',
-        sortUndefined: 'last',
+        sortingFn: (a, b) => cmpNullableNum(a.original.unrealizedPnlEur, b.original.unrealizedPnlEur),
         cell: (info) => {
-          const v = info.getValue();
+          const v = dec(info.getValue());
           if (v === null) return <span className="text-[var(--op-muted)]">—</span>;
           return (
             <span className={cn('font-medium tabular-nums whitespace-nowrap', v >= 0 ? 'text-[var(--op-positive)]' : 'text-[var(--op-negative)]')}>
@@ -157,9 +176,9 @@ export function PositionsPage({
       }),
       colHelper.accessor('unrealizedPnlPct', {
         header: 'Gewinn (%)',
-        sortUndefined: 'last',
+        sortingFn: (a, b) => cmpNullableNum(a.original.unrealizedPnlPct, b.original.unrealizedPnlPct),
         cell: (info) => {
-          const v = info.getValue();
+          const v = dec(info.getValue());
           if (v === null) return <span className="text-[var(--op-muted)]">—</span>;
           return (
             <span className={cn('font-medium tabular-nums whitespace-nowrap', v >= 0 ? 'text-[var(--op-positive)]' : 'text-[var(--op-negative)]')}>
@@ -170,9 +189,9 @@ export function PositionsPage({
       }),
       colHelper.accessor('weightPct', {
         header: 'Gewicht',
-        sortUndefined: 'last',
+        sortingFn: (a, b) => cmpNullableNum(a.original.weightPct, b.original.weightPct),
         cell: (info) => {
-          const v = info.getValue();
+          const v = dec(info.getValue());
           return <span className="tabular-nums whitespace-nowrap text-[var(--op-muted)]">{v === null ? '—' : formatPercent(v)}</span>;
         },
       }),
@@ -183,6 +202,7 @@ export function PositionsPage({
   const table = useReactTable({
     data: filtered,
     columns,
+    enableSortingRemoval: false,
     state: { sorting, columnVisibility },
     onSortingChange: setSorting,
     onColumnVisibilityChange: setColumnVisibility,
@@ -190,12 +210,18 @@ export function PositionsPage({
     getSortedRowModel: getSortedRowModel(),
   });
 
+  if (posQ.isError) {
+    return <QueryErrorPanel title="Positionen konnten nicht geladen werden" error={posQ.error} onRetry={() => void posQ.refetch()} />;
+  }
+  if (posQ.isPending) {
+    return <Skeleton className="h-[420px]" />;
+  }
+
   const resetFilters = () => {
     setSearchText('');
     setStatusFilter('OPEN');
     setAssetFilter('ALL');
   };
-
   const hasActiveFilter = searchText !== '' || statusFilter !== 'OPEN' || assetFilter !== 'ALL';
 
   return (
@@ -204,11 +230,10 @@ export function PositionsPage({
         <div>
           <h1 className="text-[22px] font-bold tracking-[-0.02em]">Positionen &amp; Bestände</h1>
           <p className="text-[13px] text-[var(--op-muted)]">
-            {filtered.length} Positionen angezeigt · FIFO-Einstand und Datenstatus je Instrument
+            {filtered.length} Positionen angezeigt · FIFO-Einstand und Handelsplatz-Provenienz
           </p>
         </div>
 
-        {/* Column visibility chooser (UI06) */}
         <div className="relative hidden md:block">
           <button
             type="button"
@@ -251,7 +276,6 @@ export function PositionsPage({
         </div>
       </div>
 
-      {/* Filter Bar */}
       <Panel className="p-3 sm:p-4">
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="relative min-w-[200px] flex-1">
@@ -317,7 +341,6 @@ export function PositionsPage({
         </Panel>
       ) : (
         <>
-          {/* Desktop & Tablet Table (>= 768px) */}
           <Panel className="hidden md:block">
             <div className="op-scroll overflow-x-auto">
               <table className="w-full text-left text-[13.5px]">
@@ -327,7 +350,7 @@ export function PositionsPage({
                       {hg.headers.map((header) => {
                         const sorted = header.column.getIsSorted();
                         const ariaSort = sorted === 'asc' ? 'ascending' : sorted === 'desc' ? 'descending' : 'none';
-                        const isNumeric = header.id !== 'name' && header.id !== 'account';
+                        const isNumeric = header.id !== 'name' && header.id !== 'accountName';
                         return (
                           <th
                             key={header.id}
@@ -337,10 +360,7 @@ export function PositionsPage({
                             <button
                               type="button"
                               onClick={header.column.getToggleSortingHandler()}
-                              className={cn(
-                                'inline-flex items-center gap-1 hover:text-[var(--op-text)]',
-                                isNumeric && 'flex-row-reverse',
-                              )}
+                              className={cn('inline-flex items-center gap-1 hover:text-[var(--op-text)]', isNumeric && 'flex-row-reverse')}
                             >
                               {flexRender(header.column.columnDef.header, header.getContext())}
                               {sorted === 'asc' ? (
@@ -364,12 +384,9 @@ export function PositionsPage({
                       className="min-h-[48px] border-b border-[var(--op-divider)]/60 transition-colors hover:bg-[var(--op-surface-subtle)]/60"
                     >
                       {row.getVisibleCells().map((cell) => {
-                        const isNumeric = cell.column.id !== 'name' && cell.column.id !== 'account';
+                        const isNumeric = cell.column.id !== 'name' && cell.column.id !== 'accountName';
                         return (
-                          <td
-                            key={cell.id}
-                            className={cn('px-2 py-3 first:pl-4 last:pr-4', isNumeric && 'text-right')}
-                          >
+                          <td key={cell.id} className={cn('px-2 py-3 first:pl-4 last:pr-4', isNumeric && 'text-right')}>
                             {flexRender(cell.column.columnDef.cell, cell.getContext())}
                           </td>
                         );
@@ -381,42 +398,42 @@ export function PositionsPage({
             </div>
           </Panel>
 
-          {/* Mobile Stacked Cards (< 768px, preserving scope & links per UI06/R10) */}
           <div className="space-y-3 md:hidden">
             {table.getRowModel().rows.map((row) => {
               const h = row.original;
+              const pnlNum = dec(h.unrealizedPnlEur);
+              const pnlPct = dec(h.unrealizedPnlPct);
+              const unit = h.provider === 'COINBASE' ? h.shortTicker : 'Stk.';
               return (
-                <Panel key={h.id} className="p-3.5">
+                <Panel key={`${h.accountId}-${h.instrumentId}`} className="p-3.5">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <Link
                         to="/positions/$instrumentId"
-                        params={{ instrumentId: h.id }}
+                        params={{ instrumentId: h.instrumentId }}
                         search={{ scope }}
                         className="block text-[14.5px] font-semibold text-[var(--op-text)] hover:text-[var(--op-accent)]"
                       >
                         {h.name}
                       </Link>
                       <div className="mt-0.5 text-[11.5px] text-[var(--op-muted)]">
-                        <span className="font-mono-data">{h.isin ?? h.cryptoId}</span> · {h.account}
+                        <span className="font-mono-data">{h.isin ?? h.cryptoId}</span> · {h.accountName}
                       </div>
                     </div>
                     <div className="text-right shrink-0">
                       <div className="text-[15px] font-bold tabular-nums">
-                        {h.marketValueEUR === null ? <StatusBadge variant="warning">Kurs fehlt</StatusBadge> : formatEUR(h.marketValueEUR)}
+                        {h.marketValueEur === null ? <StatusBadge variant="warning">Kurs fehlt</StatusBadge> : formatEUR(dec(h.marketValueEur))}
                       </div>
-                      {h.unrealizedPnlEUR !== null && (
-                        <div className={cn('text-[12px] font-medium tabular-nums', h.unrealizedPnlEUR >= 0 ? 'text-[var(--op-positive)]' : 'text-[var(--op-negative)]')}>
-                          {formatEUR(h.unrealizedPnlEUR, { signed: true })} ({formatPercent(h.unrealizedPnlPct, { signed: true })})
+                      {pnlNum !== null && (
+                        <div className={cn('text-[12px] font-medium tabular-nums', pnlNum >= 0 ? 'text-[var(--op-positive)]' : 'text-[var(--op-negative)]')}>
+                          {formatEUR(pnlNum, { signed: true })} ({formatPercent(pnlPct, { signed: true })})
                         </div>
                       )}
                     </div>
                   </div>
                   <div className="mt-2.5 flex items-center justify-between border-t border-[var(--op-divider)] pt-2 text-[12px] text-[var(--op-muted)]">
-                    <span className="tabular-nums">
-                      {formatQuantity(h.quantity, h.quantityDecimals)} {h.unitLabel}
-                    </span>
-                    <span className="tabular-nums">Einstand {formatEUR(h.costBasisEUR)}</span>
+                    <span className="tabular-nums">{formatQuantity(h.quantity, h.quantityScale)} {unit}</span>
+                    <span className="tabular-nums">Einstand {formatEUR(dec(h.costBasisEur))}</span>
                   </div>
                 </Panel>
               );

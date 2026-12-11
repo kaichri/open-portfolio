@@ -18,7 +18,8 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useTheme, type ThemeMode } from '@/lib/theme';
-import { SCOPE_SUMMARIES, type PortfolioScope } from '@/data/syntheticPortfolio';
+import { DEFAULT_AS_OF, type PortfolioScope } from '@/lib/api';
+import { formatDateAT } from '@/lib/format';
 import { StatusBadge } from '@/components/ui/primitives';
 
 export interface NavItem {
@@ -92,7 +93,12 @@ export function AppShell({
     };
   }, [drawerOpen]);
 
-  const activeSummary = SCOPE_SUMMARIES[scope];
+  const scopeMeta: Record<PortfolioScope, { label: string; subtitle: string }> = {
+    all: { label: 'Gesamtvermögen', subtitle: 'Flatex AT + Coinbase konsolidiert' },
+    flatex: { label: 'Flatex AT', subtitle: 'Wertpapierdepot, Cash & Kreditrahmen' },
+    coinbase: { label: 'Coinbase', subtitle: 'Krypto-Bestände & EUR-Cash (keine Flatex-Sicherheit)' },
+  };
+  const activeSummary = scopeMeta[scope];
 
   return (
     <div className="min-h-screen bg-[var(--op-bg)] text-[var(--op-text)]">
@@ -309,8 +315,8 @@ export function AppShell({
               <span>{activeSummary.subtitle}</span>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <StatusBadge variant="accent">Synthetische Beispieldaten · M2a</StatusBadge>
-              <span className="tabular-nums">Stichtag 11.12.2026</span>
+              <StatusBadge variant="accent">Live Go-API · Synthetischer Testbestand</StatusBadge>
+              <span className="tabular-nums">Stichtag {formatDateAT(DEFAULT_AS_OF)}</span>
             </div>
           </div>
 

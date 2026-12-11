@@ -1,25 +1,33 @@
 import { useState } from 'react';
 import { AlertTriangle, Landmark, ShieldAlert, ShieldCheck, ShieldOff } from 'lucide-react';
-import { SCOPE_SUMMARIES, SYNTHETIC_HOLDINGS, type PortfolioScope } from '@/data/syntheticPortfolio';
+import { dec, useCredit, type PortfolioScope } from '@/lib/api';
 import { formatEUR, formatPercent } from '@/lib/format';
 import { cn } from '@/lib/utils';
-import { Panel, PanelHeader, StatusBadge } from '@/components/ui/primitives';
+import { Panel, PanelHeader, QueryErrorPanel, Skeleton, StatusBadge } from '@/components/ui/primitives';
 
 export function FinancingPage({ scope }: { scope: PortfolioScope }) {
-  const flatex = SCOPE_SUMMARIES.flatex;
-  const [priceShockPct, setPriceShockPct] = useState(0); // 0 to -40
-  const [lendingRatioPct, setLendingRatioPct] = useState(60); // 60 down to 30
+  const creditQ = useCredit(scope);
+  const [priceShockPct, setPriceShockPct] = useState(0);
+  const [lendingRatioPct, setLendingRatioPct] = useState(60);
 
-  const flatexCollateralHoldings = SYNTHETIC_HOLDINGS.filter(
-    (h) => h.scope === 'flatex' && h.status === 'OPEN' && h.collateralEligible && h.marketValueEUR !== null,
-  );
-  const excludedCoinbase = SYNTHETIC_HOLDINGS.filter((h) => h.scope === 'coinbase' && h.status === 'OPEN');
+  if (creditQ.isError) {
+    return <QueryErrorPanel title="Kreditübersicht konnte nicht geladen werden" error={creditQ.error} onRetry={() => void creditQ.refetch()} />;
+  }
+  if (creditQ.isPending || !creditQ.data) {
+    return <Skeleton className="h-[460px]" />;
+  }
 
-  const stressedAssets = flatex.assetsEUR * (1 + priceShockPct / 100);
+  const data = creditQ.data;
+  const s = data.summary;
+  const baseEligibleMarketVal = data.eligiblePositions.reduce((sum, p) => sum + (dec(p.marketValueEur) ?? 0), 0);
+  const creditLimit = dec(s.creditLimitEur) ?? 0;
+  const creditUsed = dec(s.creditUsedEur) ?? 0;
+
+  const stressedAssets = baseEligibleMarketVal * (1 + priceShockPct / 100);
   const stressedCollateral = stressedAssets * (lendingRatioPct / 100);
-  const stressedCoverage = Math.min(flatex.creditLimitEUR, stressedCollateral);
-  const stressedHeadroom = stressedCoverage - flatex.creditUsedEUR;
-  const stressedUtil = stressedCoverage > 0 ? (flatex.creditUsedEUR / stressedCoverage) * 100 : 100;
+  const stressedCoverage = Math.min(creditLimit, stressedCollateral);
+  const stressedHeadroom = stressedCoverage - creditUsed;
+  const stressedUtil = stressedCoverage > 0 ? (creditUsed / stressedCoverage) * 100 : 100;
 
   return (
     <div className="space-y-4">
@@ -30,7 +38,7 @@ export function FinancingPage({ scope }: { scope: PortfolioScope }) {
             <StatusBadge variant="warning" showIcon>Vorschau · M4</StatusBadge>
           </div>
           <p className="mt-0.5 text-[13px] text-[var(--op-muted)]">
-            Flatex-Wertpapierkredit mit synthetischem Regelstand · Vertragsgrenzen, Kappungen und Zinsregeln werden in M4 verifiziert
+            Flatex-Wertpapierkredit (Regelstand {s.ruleVersion}) · Vertragsgrenzen, Kappungen und Zinsregeln werden in M4 verifiziert
           </p>
         </div>
         {scope === 'coinbase' && (
@@ -38,40 +46,37 @@ export function FinancingPage({ scope }: { scope: PortfolioScope }) {
         )}
       </div>
 
-      {/* Explicit Coinbase Exclusion Banner */}
       <div className="flex items-start gap-2.5 rounded-[8px] border border-[var(--op-divider)] bg-[var(--op-surface)] px-4 py-3 text-[13px]">
         <ShieldAlert className="mt-0.5 h-4.5 w-4.5 shrink-0 text-[var(--op-accent)]" aria-hidden="true" />
         <div>
           <strong className="text-[var(--op-text)]">Strikte Sicherheiten-Isolation:</strong>{' '}
           <span className="text-[var(--op-muted)]">
-            Coinbase-Kryptobestände ({formatEUR(25000)}) und Coinbase-EUR-Cash ({formatEUR(5000)}) zählen zum konsolidierten Gesamtvermögen, bleiben aber sowohl fachlich als auch per SQLite-Constraint/Trigger vollständig außerhalb der Flatex-Kreditsicherheiten.
+            Coinbase-Kryptobestände und Coinbase-EUR-Cash zählen zum konsolidierten Gesamtvermögen, bleiben aber sowohl serverseitig als auch per SQLite-Constraint/Trigger vollständig außerhalb der Flatex-Kreditsicherheiten.
           </span>
         </div>
       </div>
 
-      {/* Base Credit KPIs (identical to Dashboard UI05!) */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <Panel className="p-4">
           <div className="text-[12px] text-[var(--op-muted)]">Verfügbarer Puffer (Basis)</div>
-          <div className="mt-1 text-[22px] font-bold tabular-nums text-[var(--op-positive)]">{formatEUR(flatex.creditHeadroomEUR)}</div>
+          <div className="mt-1 text-[22px] font-bold tabular-nums text-[var(--op-positive)]">{formatEUR(dec(s.creditHeadroomEur))}</div>
         </Panel>
         <Panel className="p-4">
           <div className="text-[12px] text-[var(--op-muted)]">Genutzter Kredit</div>
-          <div className="mt-1 text-[22px] font-bold tabular-nums text-[var(--op-negative)]">{formatEUR(flatex.creditUsedEUR)}</div>
+          <div className="mt-1 text-[22px] font-bold tabular-nums text-[var(--op-negative)]">{formatEUR(dec(s.creditUsedEur))}</div>
         </Panel>
         <Panel className="p-4">
           <div className="text-[12px] text-[var(--op-muted)]">Verfügbare Deckung</div>
-          <div className="mt-1 text-[22px] font-bold tabular-nums">{formatEUR(flatex.availableCoverageEUR)}</div>
+          <div className="mt-1 text-[22px] font-bold tabular-nums">{formatEUR(dec(s.availableCoverageEur))}</div>
         </Panel>
         <Panel className="p-4">
           <div className="text-[12px] text-[var(--op-muted)]">Kreditlimit / Auslastung</div>
           <div className="mt-1 text-[22px] font-bold tabular-nums">
-            {formatEUR(flatex.creditLimitEUR).replace(',00', '')} · {formatPercent(flatex.creditUtilizationPct)}
+            {formatEUR(dec(s.creditLimitEur)).replace(',00', '')} · {formatPercent(dec(s.creditUtilizationPct))}
           </div>
         </Panel>
       </div>
 
-      {/* Interactive Stress Preview (matches domain-model.md golden example: -25% price + 40% lending -> 0 EUR headroom!) */}
       <Panel>
         <PanelHeader
           title="Stress-Vorschau (ohne Ledger-Änderung)"
@@ -143,7 +148,7 @@ export function FinancingPage({ scope }: { scope: PortfolioScope }) {
               <span className="text-[13px] font-semibold">Simulierter Kreditpuffer</span>
               {stressedHeadroom < 0 ? (
                 <StatusBadge variant="negative" showIcon>Modellierte Unterdeckung</StatusBadge>
-              ) : stressedHeadroom === 0 ? (
+              ) : Math.abs(stressedHeadroom) < 0.01 ? (
                 <StatusBadge variant="warning" showIcon>Grenzwert (0,00 €)</StatusBadge>
               ) : (
                 <StatusBadge variant="positive" showIcon>Gedeckt</StatusBadge>
@@ -154,7 +159,7 @@ export function FinancingPage({ scope }: { scope: PortfolioScope }) {
                 'mt-2 text-[28px] font-bold tabular-nums',
                 stressedHeadroom < 0
                   ? 'text-[var(--op-negative)]'
-                  : stressedHeadroom === 0
+                  : Math.abs(stressedHeadroom) < 0.01
                     ? 'text-[var(--op-warning)]'
                     : 'text-[var(--op-positive)]',
               )}
@@ -183,7 +188,6 @@ export function FinancingPage({ scope }: { scope: PortfolioScope }) {
         </div>
       </Panel>
 
-      {/* Eligible Flatex vs. Excluded Coinbase Collateral */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Panel>
           <PanelHeader
@@ -192,18 +196,18 @@ export function FinancingPage({ scope }: { scope: PortfolioScope }) {
             action={<Landmark className="h-4 w-4 text-[var(--op-positive)]" aria-hidden="true" />}
           />
           <div className="divide-y divide-[var(--op-divider)]/60">
-            {flatexCollateralHoldings.map((h) => (
-              <div key={h.id} className="flex items-center justify-between gap-2 px-4 py-3 text-[13px]">
+            {data.eligiblePositions.map((h) => (
+              <div key={h.instrumentId} className="flex items-center justify-between gap-2 px-4 py-3 text-[13px]">
                 <div className="min-w-0">
                   <div className="truncate font-medium">{h.name}</div>
                   <div className="text-[11.5px] text-[var(--op-muted)]">
                     <ShieldCheck className="mr-1 inline h-3.5 w-3.5 text-[var(--op-positive)]" aria-hidden="true" />
-                    Beleihung {h.lendingRatioPct} %
+                    Beleihung {formatPercent(dec(h.lendingRatioPct))}
                   </div>
                 </div>
                 <div className="text-right tabular-nums shrink-0">
-                  <div className="font-semibold">{formatEUR((h.marketValueEUR ?? 0) * (h.lendingRatioPct / 100))}</div>
-                  <div className="text-[11.5px] text-[var(--op-muted)]">von {formatEUR(h.marketValueEUR)}</div>
+                  <div className="font-semibold">{formatEUR(dec(h.collateralValueEur))}</div>
+                  <div className="text-[11.5px] text-[var(--op-muted)]">von {formatEUR(dec(h.marketValueEur))}</div>
                 </div>
               </div>
             ))}
@@ -217,28 +221,18 @@ export function FinancingPage({ scope }: { scope: PortfolioScope }) {
             action={<ShieldOff className="h-4 w-4 text-[var(--op-muted)]" aria-hidden="true" />}
           />
           <div className="divide-y divide-[var(--op-divider)]/60">
-            {excludedCoinbase.map((h) => (
-              <div key={h.id} className="flex items-center justify-between gap-2 px-4 py-3 text-[13px]">
+            {data.excludedAssets.map((h) => (
+              <div key={h.name} className="flex items-center justify-between gap-2 px-4 py-3 text-[13px]">
                 <div>
                   <div className="font-medium">{h.name}</div>
-                  <div className="text-[11.5px] text-[var(--op-muted)]">Coinbase · Nicht beleihbar</div>
+                  <div className="text-[11.5px] text-[var(--op-muted)]">{h.reason}</div>
                 </div>
                 <div className="text-right tabular-nums">
                   <div className="font-semibold text-[var(--op-muted)]">0,00 €</div>
-                  <div className="text-[11.5px] text-[var(--op-muted)]">Marktwert {formatEUR(h.marketValueEUR)}</div>
+                  <div className="text-[11.5px] text-[var(--op-muted)]">Marktwert {formatEUR(dec(h.valueEur))}</div>
                 </div>
               </div>
             ))}
-            <div className="flex items-center justify-between gap-2 px-4 py-3 text-[13px]">
-              <div>
-                <div className="font-medium">Coinbase EUR Cash</div>
-                <div className="text-[11.5px] text-[var(--op-muted)]">Coinbase · Nicht beleihbar</div>
-              </div>
-              <div className="text-right tabular-nums">
-                <div className="font-semibold text-[var(--op-muted)]">0,00 €</div>
-                <div className="text-[11.5px] text-[var(--op-muted)]">Saldo {formatEUR(5000)}</div>
-              </div>
-            </div>
           </div>
         </Panel>
       </div>

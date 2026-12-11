@@ -90,6 +90,36 @@ export function Skeleton({ className }: { className?: string }) {
   );
 }
 
+export function QueryErrorPanel({
+  title = 'Daten konnten nicht geladen werden',
+  error,
+  onRetry,
+}: {
+  title?: string;
+  error: unknown;
+  onRetry: () => void;
+}) {
+  const detail = error instanceof Error ? error.message : 'Unbekannter Verbindungsfehler';
+  return (
+    <Panel className="p-6" role="alert">
+      <div className="flex items-start gap-3">
+        <XCircle className="mt-0.5 h-5 w-5 shrink-0 text-[var(--op-negative)]" aria-hidden="true" />
+        <div className="min-w-0 flex-1">
+          <h2 className="text-[15px] font-semibold text-[var(--op-text)]">{title}</h2>
+          <p className="mt-1 text-[13px] text-[var(--op-muted)]">{detail}</p>
+          <button
+            type="button"
+            onClick={onRetry}
+            className="mt-3 inline-flex min-h-[38px] items-center rounded-[6px] bg-[var(--op-accent)] px-4 text-[13px] font-medium text-white hover:opacity-90"
+          >
+            Erneut versuchen
+          </button>
+        </div>
+      </div>
+    </Panel>
+  );
+}
+
 // Smoothly animates KPI values on scope switches while honoring prefers-reduced-motion.
 export function AnimatedValue({
   value,

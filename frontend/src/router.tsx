@@ -7,7 +7,7 @@ import {
   useNavigate,
   useSearch,
 } from '@tanstack/react-router';
-import type { PortfolioScope } from '@/data/syntheticPortfolio';
+import type { PortfolioScope } from '@/lib/api';
 import { AppShell } from '@/components/layout/AppShell';
 import { OverviewPage } from '@/pages/OverviewPage';
 import { PositionsPage } from '@/pages/PositionsPage';

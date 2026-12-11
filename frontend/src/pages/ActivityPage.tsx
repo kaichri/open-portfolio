@@ -1,42 +1,88 @@
 import { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, RotateCcw, Search } from 'lucide-react';
-import {
-  SYNTHETIC_ACTIVITIES,
-  type ActivityEntry,
-  type PortfolioScope,
-} from '@/data/syntheticPortfolio';
-import { formatCurrency, formatDateAT, formatEUR } from '@/lib/format';
+import { dec, useActivities, type ActivityDTO, type PortfolioScope } from '@/lib/api';
+import { formatCurrency, formatDateAT, formatEUR, formatQuantity } from '@/lib/format';
 import { cn } from '@/lib/utils';
-import { Panel, StatusBadge } from '@/components/ui/primitives';
+import { Panel, QueryErrorPanel, Skeleton, StatusBadge } from '@/components/ui/primitives';
+
+const MONTH_NAMES = ['Jänner', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'];
+
+function monthLabel(isoDate: string): { key: string; label: string } {
+  const [y, m] = isoDate.split('-').map(Number);
+  if (!y || !m) return { key: isoDate, label: isoDate };
+  return { key: `${y}-${String(m).padStart(2, '0')}`, label: `${MONTH_NAMES[m - 1] ?? m} ${y}` };
+}
+
+function eventLabel(ev: ActivityDTO): string {
+  switch (ev.eventType) {
+    case 'BUY':
+      return ev.revisionNumber > 1 ? 'KORREKTUR (KAUF)' : 'KAUF';
+    case 'SELL':
+      return 'VERKAUF';
+    case 'DIVIDEND':
+      return 'DIVIDENDE';
+    case 'TRANSFER_IN':
+    case 'TRANSFER_OUT':
+    case 'TRANSFER':
+      return 'TRANSFER';
+    case 'CREDIT_DRAW':
+    case 'CREDIT_REPAY':
+      return 'KREDIT';
+    case 'REVERSAL':
+      return 'STORNO';
+    case 'DEPOSIT':
+      return 'EINZAHLUNG';
+    case 'WITHDRAWAL':
+      return 'AUSZAHLUNG';
+    default:
+      return ev.eventType;
+  }
+}
 
 export function ActivityPage({ scope }: { scope: PortfolioScope }) {
+  const actQ = useActivities(scope);
   const [typeFilter, setTypeFilter] = useState<string>('ALL');
   const [search, setSearch] = useState('');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
 
   const filtered = useMemo(() => {
+    const items = actQ.data?.items ?? [];
     const q = search.trim().toLowerCase();
-    return SYNTHETIC_ACTIVITIES.filter((a) => {
-      if (scope !== 'all' && a.scope !== scope) return false;
-      if (typeFilter !== 'ALL' && a.type !== typeFilter) return false;
+    return items.filter((a) => {
+      if (typeFilter !== 'ALL') {
+        if (typeFilter === 'TRANSFER' && !a.eventType.startsWith('TRANSFER')) return false;
+        else if (typeFilter === 'CREDIT' && !a.eventType.startsWith('CREDIT')) return false;
+        else if (typeFilter !== 'TRANSFER' && typeFilter !== 'CREDIT' && a.eventType !== typeFilter) return false;
+      }
       if (q) {
-        const hay = `${a.instrumentName} ${a.externalRef} ${a.source} ${a.type}`.toLowerCase();
+        const hay = `${a.instrumentName ?? ''} ${a.externalReference ?? ''} ${a.sourceType} ${a.eventType} ${a.accountName ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [scope, typeFilter, search]);
+  }, [actQ.data, typeFilter, search]);
 
   const groups = useMemo(() => {
-    const map = new Map<string, { label: string; items: ActivityEntry[]; netSum: number }>();
+    const map = new Map<string, { label: string; items: ActivityDTO[]; netSum: number }>();
     for (const item of filtered) {
-      const g = map.get(item.monthKey) ?? { label: item.monthLabel, items: [], netSum: 0 };
+      const { key, label } = monthLabel(item.tradeDate);
+      const g = map.get(key) ?? { label, items: [], netSum: 0 };
       g.items.push(item);
-      g.netSum += item.netCashEUR;
-      map.set(item.monthKey, g);
+      const cashLeg = item.legs.find((l) => l.legRole === 'CASH');
+      if (cashLeg && item.status === 'POSTED') {
+        g.netSum += dec(cashLeg.amount) ?? 0;
+      }
+      map.set(key, g);
     }
     return Array.from(map.entries());
   }, [filtered]);
+
+  if (actQ.isError) {
+    return <QueryErrorPanel title="Aktivitäten konnten nicht geladen werden" error={actQ.error} onRetry={() => void actQ.refetch()} />;
+  }
+  if (actQ.isPending) {
+    return <Skeleton className="h-[420px]" />;
+  }
 
   const toggleRow = (id: string) => setExpanded((prev) => ({ ...prev, [id]: !prev[id] }));
 
@@ -45,7 +91,7 @@ export function ActivityPage({ scope }: { scope: PortfolioScope }) {
       <div>
         <h1 className="text-[22px] font-bold tracking-[-0.02em]">Aktivitäten &amp; Ledger</h1>
         <p className="text-[13px] text-[var(--op-muted)]">
-          {filtered.length} Buchungen · Monatssummen beziehen sich auf die aktuelle Filterauswahl
+          {filtered.length} Buchungen aus SQLite · Monatssummen beziehen sich auf die aktuelle Filterauswahl
         </p>
       </div>
 
@@ -69,12 +115,13 @@ export function ActivityPage({ scope }: { scope: PortfolioScope }) {
             className="h-[38px] rounded-[6px] border border-[var(--op-divider)] bg-[var(--op-bg)] px-3 py-0 text-[13px]"
           >
             <option value="ALL">Alle Typen</option>
-            <option value="KAUF">Kauf</option>
-            <option value="VERKAUF">Verkauf</option>
-            <option value="DIVIDENDE">Dividende</option>
+            <option value="BUY">Kauf</option>
+            <option value="SELL">Verkauf</option>
+            <option value="DIVIDEND">Dividende</option>
             <option value="TRANSFER">Transfer</option>
-            <option value="KREDIT">Kredit</option>
-            <option value="KORREKTUR">Korrektur (Storno/Ersatz)</option>
+            <option value="CREDIT">Kredit</option>
+            <option value="REVERSAL">Storno</option>
+            <option value="DEPOSIT">Einzahlung</option>
           </select>
           {(typeFilter !== 'ALL' || search !== '') && (
             <button
@@ -104,13 +151,20 @@ export function ActivityPage({ scope }: { scope: PortfolioScope }) {
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--op-divider)] bg-[var(--op-surface-subtle)]/50 px-4 py-2.5">
                 <h2 className="text-[14px] font-semibold">{g.label}</h2>
                 <span className="text-[12.5px] text-[var(--op-muted)] tabular-nums">
-                  {g.items.length} Buchungen · Cash-Summe (gefiltert):{' '}
+                  {g.items.length} Buchungen · Cash-Summe (aktiv):{' '}
                   <strong className="text-[var(--op-text)]">{formatEUR(g.netSum, { signed: true })}</strong>
                 </span>
               </div>
               <div className="divide-y divide-[var(--op-divider)]/60">
                 {g.items.map((a) => {
                   const isOpen = !!expanded[a.id];
+                  const cashLeg = a.legs.find((l) => l.legRole === 'CASH');
+                  const posLeg = a.legs.find((l) => l.legRole === 'POSITION');
+                  const grossLeg = a.legs.find((l) => l.legRole === 'GROSS_INCOME') ?? posLeg;
+                  const feeSum = a.legs.filter((l) => l.legRole === 'FEE').reduce((s, l) => s + (dec(l.amount) ?? 0), 0);
+                  const taxSum = a.legs.filter((l) => l.legRole === 'TAX').reduce((s, l) => s + (dec(l.amount) ?? 0), 0);
+                  const cashAmt = cashLeg ? dec(cashLeg.amount) ?? 0 : 0;
+                  const title = a.instrumentName || `${eventLabel(a)} (${a.accountName || a.primaryAccountId})`;
                   return (
                     <div key={a.id} className="px-4 py-3">
                       <div className="flex items-start justify-between gap-3">
@@ -119,7 +173,7 @@ export function ActivityPage({ scope }: { scope: PortfolioScope }) {
                             type="button"
                             onClick={() => toggleRow(a.id)}
                             aria-expanded={isOpen}
-                            aria-label={`Buchungsdetails für ${a.instrumentName} ${isOpen ? 'schließen' : 'öffnen'}`}
+                            aria-label={`Buchungsdetails für ${title} ${isOpen ? 'schließen' : 'öffnen'}`}
                             className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] border border-[var(--op-divider)] hover:bg-[var(--op-surface-subtle)]"
                           >
                             {isOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
@@ -128,28 +182,33 @@ export function ActivityPage({ scope }: { scope: PortfolioScope }) {
                             <div className="flex flex-wrap items-center gap-2">
                               <StatusBadge
                                 variant={
-                                  a.type === 'DIVIDENDE' || a.type === 'VERKAUF'
+                                  a.eventType === 'DIVIDEND' || a.eventType === 'SELL'
                                     ? 'positive'
-                                    : a.type === 'KORREKTUR'
+                                    : a.eventType === 'REVERSAL' || a.revisionNumber > 1
                                       ? 'warning'
                                       : 'accent'
                                 }
                               >
-                                {a.type}
+                                {eventLabel(a)}
                               </StatusBadge>
-                              <span className="font-medium text-[var(--op-text)]">{a.instrumentName}</span>
+                              {a.status === 'REVERSED' && <StatusBadge variant="neutral">Storniert</StatusBadge>}
+                              <span className="font-medium text-[var(--op-text)]">{title}</span>
                             </div>
                             <div className="mt-0.5 text-[12px] text-[var(--op-muted)]">
-                              {formatDateAT(a.tradeDate)} · {a.account} · {a.source}
+                              {formatDateAT(a.tradeDate)} · {a.accountName || a.provider} · {a.sourceType}
                             </div>
                           </div>
                         </div>
 
                         <div className="text-right shrink-0 tabular-nums">
-                          <div className={cn('text-[14px] font-semibold', a.netCashEUR > 0 ? 'text-[var(--op-positive)]' : a.netCashEUR < 0 ? 'text-[var(--op-text)]' : 'text-[var(--op-muted)]')}>
-                            {formatEUR(a.netCashEUR, { signed: true })}
+                          <div className={cn('text-[14px] font-semibold', cashAmt > 0 ? 'text-[var(--op-positive)]' : cashAmt < 0 ? 'text-[var(--op-text)]' : 'text-[var(--op-muted)]')}>
+                            {formatEUR(cashAmt, { signed: true })}
                           </div>
-                          {a.quantity && <div className="text-[12px] text-[var(--op-muted)]">{a.quantity}</div>}
+                          {posLeg?.quantity && (
+                            <div className="text-[12px] text-[var(--op-muted)]">
+                              {formatQuantity(posLeg.quantity, a.provider === 'COINBASE' ? 8 : 4)} {a.provider === 'COINBASE' ? 'Units' : 'Stk.'}
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -158,36 +217,39 @@ export function ActivityPage({ scope }: { scope: PortfolioScope }) {
                           <dl className="grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-4">
                             <div>
                               <dt className="text-[var(--op-muted)]">Brutto (EUR)</dt>
-                              <dd className="font-medium tabular-nums">{formatEUR(a.grossEUR)}</dd>
+                              <dd className="font-medium tabular-nums">{grossLeg ? formatEUR(dec(grossLeg.amount)) : '—'}</dd>
                             </div>
                             <div>
                               <dt className="text-[var(--op-muted)]">Gebühren</dt>
-                              <dd className="font-medium tabular-nums">{formatEUR(a.feeEUR)}</dd>
+                              <dd className="font-medium tabular-nums">{formatEUR(feeSum)}</dd>
                             </div>
                             <div>
                               <dt className="text-[var(--op-muted)]">Steuern (QSt/KESt)</dt>
-                              <dd className="font-medium tabular-nums">{formatEUR(a.taxEUR)}</dd>
+                              <dd className="font-medium tabular-nums">{formatEUR(taxSum)}</dd>
                             </div>
                             <div>
-                              <dt className="text-[var(--op-muted)]">Valutatag</dt>
-                              <dd className="font-medium tabular-nums">{formatDateAT(a.valueDate)}</dd>
+                              <dt className="text-[var(--op-muted)]">Revision / Status</dt>
+                              <dd className="font-medium tabular-nums">Rev. {a.revisionNumber} · {a.status}</dd>
                             </div>
-                            {a.originalCurrency && a.originalAmount !== undefined && (
+                            {grossLeg?.originalCurrency && grossLeg?.originalAmount && (
                               <div>
                                 <dt className="text-[var(--op-muted)]">Originalbetrag / FX</dt>
                                 <dd className="font-medium tabular-nums">
-                                  {formatCurrency(a.originalAmount, a.originalCurrency)} · {a.fxRate}
+                                  {formatCurrency(dec(grossLeg.originalAmount), grossLeg.originalCurrency)}
+                                  {grossLeg.fxRate ? ` · FX ${grossLeg.fxRate}` : ''}
                                 </dd>
                               </div>
                             )}
-                            <div>
-                              <dt className="text-[var(--op-muted)]">Belegreferenz</dt>
-                              <dd className="font-mono-data">{a.externalRef}</dd>
-                            </div>
+                            {a.externalReference && (
+                              <div>
+                                <dt className="text-[var(--op-muted)]">Belegreferenz</dt>
+                                <dd className="font-mono-data">{a.externalReference}</dd>
+                              </div>
+                            )}
                           </dl>
-                          {a.revisionNote && (
+                          {a.notes && (
                             <p className="mt-2 rounded bg-[var(--op-warning-soft)] px-2.5 py-1.5 text-[12px] text-[var(--op-warning)]">
-                              Revisionsspur: {a.revisionNote}
+                              Hinweis / Revisionsspur: {a.notes}
                             </p>
                           )}
                         </div>

@@ -19,6 +19,8 @@ import (
 	"dev.openportfolio/app/internal/domain"
 	"dev.openportfolio/app/internal/imports"
 	"dev.openportfolio/app/internal/ledger"
+	"dev.openportfolio/app/internal/marketdata"
+	"dev.openportfolio/app/internal/valuation"
 	"dev.openportfolio/app/web"
 	"github.com/google/uuid"
 )
@@ -32,14 +34,16 @@ type Config struct {
 }
 
 type Server struct {
-	cfg       Config
-	store     *db.Store
-	accounts  *account.Service
-	ledger    *ledger.Service
-	costbasis *costbasis.Service
-	imports   *imports.Service
-	extractor imports.PdfTextExtractor
-	handler   http.Handler
+	cfg        Config
+	store      *db.Store
+	accounts   *account.Service
+	ledger     *ledger.Service
+	costbasis  *costbasis.Service
+	marketdata *marketdata.Service
+	valuation  *valuation.Engine
+	imports    *imports.Service
+	extractor  imports.PdfTextExtractor
+	handler    http.Handler
 }
 
 func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) (*Server, error) {
@@ -57,16 +61,20 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 	acctSvc := account.NewService(store)
 	ledgerSvc := ledger.NewService(store)
 	cbSvc := costbasis.NewService(store)
+	mdSvc := marketdata.NewService(store)
+	valEng := valuation.NewEngine(store, acctSvc, ledgerSvc, cbSvc, mdSvc)
 	impSvc := imports.NewService(store, acctSvc, ledgerSvc, extractor)
 
 	s := &Server{
-		cfg:       cfg,
-		store:     store,
-		accounts:  acctSvc,
-		ledger:    ledgerSvc,
-		costbasis: cbSvc,
-		imports:   impSvc,
-		extractor: extractor,
+		cfg:        cfg,
+		store:      store,
+		accounts:   acctSvc,
+		ledger:     ledgerSvc,
+		costbasis:  cbSvc,
+		marketdata: mdSvc,
+		valuation:  valEng,
+		imports:    impSvc,
+		extractor:  extractor,
 	}
 
 	mux := http.NewServeMux()
@@ -95,7 +103,16 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 	mux.HandleFunc("GET /api/v1/activities/{id}", s.handleGetActivity)
 	mux.HandleFunc("POST /api/v1/activities/{id}/revisions", s.handleReviseActivity)
 	mux.HandleFunc("POST /api/v1/transfers", s.handlePostTransfer)
+	// Valuation, Performance, Allocation, Income, Credit & Market Data (M2b/M2c)
+	mux.HandleFunc("GET /api/v1/summary", s.handleGetSummary)
 	mux.HandleFunc("GET /api/v1/positions", s.handleListPositions)
+	mux.HandleFunc("GET /api/v1/positions/{instrumentId}", s.handleGetPositionDetail)
+	mux.HandleFunc("GET /api/v1/performance", s.handleGetPerformance)
+	mux.HandleFunc("GET /api/v1/allocation", s.handleGetAllocation)
+	mux.HandleFunc("GET /api/v1/income", s.handleGetIncome)
+	mux.HandleFunc("GET /api/v1/credit", s.handleGetCredit)
+	mux.HandleFunc("POST /api/v1/market-data/prices", s.handleUpsertPrices)
+	mux.HandleFunc("POST /api/v1/market-data/fx", s.handleUpsertFX)
 	mux.HandleFunc("GET /api/v1/costs", s.handleGetCosts)
 
 	// Two-phase Imports (Preview -> Atomic Commit)
@@ -334,13 +351,57 @@ func (s *Server) handleAssignCollateral(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleListActivities(w http.ResponseWriter, r *http.Request) {
 	acctID := r.URL.Query().Get("accountId")
+	scope := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	items, err := s.ledger.ListActivities(r.Context(), acctID, limit)
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	accts, _ := s.accounts.ListAccounts(r.Context())
+	acctByID := map[string]account.Account{}
+	for _, a := range accts {
+		acctByID[a.ID] = a
+	}
+	insts, _ := s.accounts.ListInstruments(r.Context())
+	instByID := map[string]account.Instrument{}
+	for _, i := range insts {
+		instByID[i.ID] = i
+	}
+
+	type enrichedActivity struct {
+		ledger.Event
+		AccountName    string `json:"accountName"`
+		Provider       string `json:"provider"`
+		InstrumentID   string `json:"instrumentId,omitempty"`
+		InstrumentName string `json:"instrumentName,omitempty"`
+	}
+	out := make([]enrichedActivity, 0, len(items))
+	for _, ev := range items {
+		a := acctByID[ev.PrimaryAccountID]
+		if scope == "flatex" && a.Provider != account.ProviderFlatex {
+			continue
+		}
+		if scope == "coinbase" && a.Provider != account.ProviderCoinbase {
+			continue
+		}
+		ea := enrichedActivity{
+			Event:       ev,
+			AccountName: a.Name,
+			Provider:    string(a.Provider),
+		}
+		for _, l := range ev.Legs {
+			if l.InstrumentID != nil && *l.InstrumentID != "" {
+				if inst, ok := instByID[*l.InstrumentID]; ok {
+					ea.InstrumentID = inst.ID
+					ea.InstrumentName = inst.Name
+					break
+				}
+			}
+		}
+		out = append(out, ea)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": out})
 }
 
 func (s *Server) handlePostActivity(w http.ResponseWriter, r *http.Request) {
@@ -400,17 +461,172 @@ func (s *Server) handlePostTransfer(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, res)
 }
 
+func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
+	scope := r.URL.Query().Get("scope")
+	asOf := r.URL.Query().Get("asOf")
+	_, summary, err := s.valuation.EvaluatePositions(r.Context(), scope, asOf)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
 func (s *Server) handleListPositions(w http.ResponseWriter, r *http.Request) {
+	scope := r.URL.Query().Get("scope")
+	asOf := r.URL.Query().Get("asOf")
 	acctID := r.URL.Query().Get("accountId")
-	items, err := s.costbasis.ListPositions(r.Context(), acctID)
+	if acctID != "" && scope == "" {
+		items, err := s.costbasis.ListPositions(r.Context(), acctID)
+		if err != nil {
+			writeDomainError(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"methodVersion": costbasis.RuleVersionFIFO,
+			"items":         items,
+		})
+		return
+	}
+	items, summary, err := s.valuation.EvaluatePositions(r.Context(), scope, asOf)
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"methodVersion": costbasis.RuleVersionFIFO,
-		"items":         items,
+		"methodVersion":     valuation.MethodVersion,
+		"asOf":              summary.AsOf,
+		"valuationRevision": summary.ValuationRevision,
+		"status":            summary.Status,
+		"missingCount":      summary.MissingCount,
+		"items":             items,
 	})
+}
+
+func (s *Server) handleGetPositionDetail(w http.ResponseWriter, r *http.Request) {
+	scope := r.URL.Query().Get("scope")
+	asOf := r.URL.Query().Get("asOf")
+	instID := r.PathValue("instrumentId")
+
+	items, summary, err := s.valuation.EvaluatePositions(r.Context(), scope, asOf)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	var found *valuation.ValuedPosition
+	for i := range items {
+		if items[i].InstrumentID == instID {
+			found = &items[i]
+			break
+		}
+	}
+	if found == nil {
+		// Fall back across all scopes if user navigated directly by instrumentId
+		allItems, _, err := s.valuation.EvaluatePositions(r.Context(), "all", asOf)
+		if err == nil {
+			for i := range allItems {
+				if allItems[i].InstrumentID == instID {
+					found = &allItems[i]
+					break
+				}
+			}
+		}
+	}
+	if found == nil {
+		writeDomainError(w, r, domain.NotFoundError("POSITION_NOT_FOUND", "position not found"))
+		return
+	}
+	quotes, _ := s.marketdata.ListPriceSeries(r.Context(), instID, "2020-01-01", summary.AsOf)
+	acts, _ := s.ledger.ListActivities(r.Context(), "", 200)
+	var instActs []ledger.Event
+	for _, ev := range acts {
+		for _, l := range ev.Legs {
+			if l.InstrumentID != nil && *l.InstrumentID == instID {
+				instActs = append(instActs, ev)
+				break
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"position":   found,
+		"asOf":       summary.AsOf,
+		"quotes":     quotes,
+		"activities": instActs,
+	})
+}
+
+func (s *Server) handleGetPerformance(w http.ResponseWriter, r *http.Request) {
+	scope := r.URL.Query().Get("scope")
+	fromDate := r.URL.Query().Get("from")
+	toDate := r.URL.Query().Get("to")
+	res, err := s.valuation.GetPerformance(r.Context(), scope, fromDate, toDate)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleGetAllocation(w http.ResponseWriter, r *http.Request) {
+	scope := r.URL.Query().Get("scope")
+	asOf := r.URL.Query().Get("asOf")
+	res, err := s.valuation.GetAllocation(r.Context(), scope, asOf)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleGetIncome(w http.ResponseWriter, r *http.Request) {
+	scope := r.URL.Query().Get("scope")
+	res, err := s.valuation.GetIncome(r.Context(), scope)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleGetCredit(w http.ResponseWriter, r *http.Request) {
+	scope := r.URL.Query().Get("scope")
+	asOf := r.URL.Query().Get("asOf")
+	res, err := s.valuation.GetCreditDetail(r.Context(), scope, asOf)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleUpsertPrices(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Quotes []marketdata.PriceQuoteInput `json:"quotes"`
+	}
+	if err := decodeJSON(r, &in); err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	if err := s.marketdata.UpsertPriceQuotes(r.Context(), in.Quotes); err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"upserted": len(in.Quotes)})
+}
+
+func (s *Server) handleUpsertFX(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Quotes []marketdata.FXQuoteInput `json:"quotes"`
+	}
+	if err := decodeJSON(r, &in); err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	if err := s.marketdata.UpsertFXQuotes(r.Context(), in.Quotes); err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"upserted": len(in.Quotes)})
 }
 
 func (s *Server) handleGetCosts(w http.ResponseWriter, r *http.Request) {

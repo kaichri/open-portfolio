@@ -2,15 +2,11 @@ import { useMemo } from 'react';
 import { Link } from '@tanstack/react-router';
 import { ArrowLeft, ShieldCheck, ShieldOff } from 'lucide-react';
 import type { EChartsCoreOption } from 'echarts/core';
-import {
-  SYNTHETIC_ACTIVITIES,
-  SYNTHETIC_HOLDINGS,
-  type PortfolioScope,
-} from '@/data/syntheticPortfolio';
+import { dec, usePositionDetail, type PortfolioScope } from '@/lib/api';
 import { formatCurrency, formatDateAT, formatEUR, formatPercent, formatQuantity } from '@/lib/format';
 import { useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
-import { Panel, PanelHeader, StatusBadge } from '@/components/ui/primitives';
+import { Panel, PanelHeader, QueryErrorPanel, Skeleton, StatusBadge } from '@/components/ui/primitives';
 import { EChartBox } from '@/components/charts/EChartBox';
 
 export function PositionDetailPage({
@@ -21,57 +17,55 @@ export function PositionDetailPage({
   scope: PortfolioScope;
 }) {
   const { resolved } = useTheme();
-  const holding = SYNTHETIC_HOLDINGS.find((h) => h.id === instrumentId);
-
-  const activities = useMemo(
-    () => SYNTHETIC_ACTIVITIES.filter((a) => a.instrumentId === instrumentId),
-    [instrumentId],
-  );
-
+  const detailQ = usePositionDetail(instrumentId, scope);
   const isDark = resolved === 'dark';
-  const chartOption: EChartsCoreOption = useMemo(() => {
-    const base = holding?.priceEUR ?? holding?.avgEntryEUR ?? 100;
-    const pts = [0.89, 0.92, 0.91, 0.95, 0.98, 1.0].map((m) => Number((base * m).toFixed(2)));
-    const dates = ['01.07.2026', '01.08.2026', '01.09.2026', '01.10.2026', '01.11.2026', '11.12.2026'];
-    return {
+
+  const quotes = useMemo(() => detailQ.data?.quotes ?? [], [detailQ.data]);
+
+  const chartOption: EChartsCoreOption = useMemo(
+    () => ({
       backgroundColor: 'transparent',
       grid: { left: 12, right: 16, top: 18, bottom: 24, containLabel: true },
       tooltip: { trigger: 'axis' },
       xAxis: {
         type: 'category',
-        data: dates,
+        data: quotes.map((q) => formatDateAT(q.quoteDate)),
         axisLabel: { color: isDark ? '#A7B7C9' : '#4F6075', fontSize: 11 },
       },
       yAxis: {
         type: 'value',
+        scale: true,
         splitLine: { lineStyle: { color: isDark ? 'rgba(52,71,95,0.5)' : 'rgba(212,222,234,0.8)', type: 'dashed' } },
-        axisLabel: { color: isDark ? '#A7B7C9' : '#4F6075', fontSize: 11, formatter: (v: number) => formatEUR(v) },
+        axisLabel: { color: isDark ? '#A7B7C9' : '#4F6075', fontSize: 11 },
       },
       series: [
         {
-          name: 'Stückkurs (EUR)',
+          name: 'Historischer Kurs',
           type: 'line',
-          data: holding?.quoteQuality === 'MISSING' ? [base, base * 1.02, null, null, null, null] : pts,
+          data: quotes.map((q) => dec(q.price)),
           connectNulls: false,
           smooth: 0.15,
           lineStyle: { width: 2.25, color: isDark ? '#A2B8FF' : '#244DB3' },
           itemStyle: { color: isDark ? '#A2B8FF' : '#244DB3' },
         },
       ],
-    };
-  }, [holding, isDark]);
+    }),
+    [quotes, isDark],
+  );
 
-  if (!holding) {
-    return (
-      <Panel className="p-6">
-        <p className="text-[16px] font-semibold">Instrument nicht gefunden</p>
-        <Link to="/positions" search={{ scope }} className="mt-3 inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--op-accent)]">
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          Zurück zur Positionsliste
-        </Link>
-      </Panel>
-    );
+  if (detailQ.isError) {
+    return <QueryErrorPanel title="Wertpapierdetail nicht verfügbar" error={detailQ.error} onRetry={() => void detailQ.refetch()} />;
   }
+  if (detailQ.isPending || !detailQ.data) {
+    return <Skeleton className="h-[400px]" />;
+  }
+
+  const holding = detailQ.data.position;
+  const activities = detailQ.data.activities ?? [];
+  const pnlNum = dec(holding.unrealizedPnlEur);
+  const pnlPct = dec(holding.unrealizedPnlPct);
+  const realizedPlusDiv = (dec(holding.realizedPnlEur) ?? 0) + (dec(holding.dividendsNetEur) ?? 0);
+  const unit = holding.provider === 'COINBASE' ? holding.shortTicker : 'Stk.';
 
   return (
     <div className="space-y-4">
@@ -84,7 +78,6 @@ export function PositionDetailPage({
         Zurück zu Positionen
       </Link>
 
-      {/* Position Header (UI07 / R04) */}
       <Panel className="p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -93,11 +86,11 @@ export function PositionDetailPage({
                 {holding.isin ?? holding.cryptoId}
               </span>
               <StatusBadge variant="neutral">{holding.assetClass}</StatusBadge>
-              <StatusBadge variant="neutral">{holding.account}</StatusBadge>
+              <StatusBadge variant="neutral">{holding.accountName}</StatusBadge>
               {holding.collateralEligible ? (
                 <StatusBadge variant="positive">
                   <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                  Flatex-Sicherheit ({holding.lendingRatioPct} %)
+                  Flatex-Sicherheit ({formatPercent(dec(holding.lendingRatioPct))})
                 </StatusBadge>
               ) : (
                 <StatusBadge variant="neutral">
@@ -108,18 +101,18 @@ export function PositionDetailPage({
             </div>
             <h1 className="mt-2 text-[22px] font-bold tracking-[-0.02em]">{holding.name}</h1>
             <p className="mt-0.5 text-[12.5px] text-[var(--op-muted)]">
-              Kursquelle: {holding.quoteSource} · Stand: {holding.quoteObservedAt}
+              Kursquelle: {holding.quoteSource} · Stichtag: {holding.quoteDate ? formatDateAT(holding.quoteDate) : '—'}
             </p>
           </div>
 
           <div className="text-left sm:text-right">
             <div className="text-[12px] text-[var(--op-muted)]">Aktueller Positionswert</div>
             <div className="text-[28px] font-bold tabular-nums">
-              {holding.marketValueEUR === null ? <StatusBadge variant="warning" showIcon>Kein aktueller Kurs</StatusBadge> : formatEUR(holding.marketValueEUR)}
+              {holding.marketValueEur === null ? <StatusBadge variant="warning" showIcon>Kein aktueller Kurs</StatusBadge> : formatEUR(dec(holding.marketValueEur))}
             </div>
-            {holding.unrealizedPnlEUR !== null && (
-              <div className={cn('text-[13.5px] font-semibold tabular-nums', holding.unrealizedPnlEUR >= 0 ? 'text-[var(--op-positive)]' : 'text-[var(--op-negative)]')}>
-                {formatEUR(holding.unrealizedPnlEUR, { signed: true })} ({formatPercent(holding.unrealizedPnlPct, { signed: true })})
+            {pnlNum !== null && (
+              <div className={cn('text-[13.5px] font-semibold tabular-nums', pnlNum >= 0 ? 'text-[var(--op-positive)]' : 'text-[var(--op-negative)]')}>
+                {formatEUR(pnlNum, { signed: true })} ({formatPercent(pnlPct, { signed: true })})
               </div>
             )}
           </div>
@@ -129,43 +122,52 @@ export function PositionDetailPage({
           <div>
             <dt className="text-[12px] text-[var(--op-muted)]">Bestand</dt>
             <dd className="mt-0.5 text-[15px] font-semibold tabular-nums">
-              {formatQuantity(holding.quantity, holding.quantityDecimals)} {holding.unitLabel}
+              {formatQuantity(holding.quantity, holding.quantityScale)} {unit}
             </dd>
           </div>
           <div>
             <dt className="text-[12px] text-[var(--op-muted)]">Stückkurs ({holding.priceCurrency})</dt>
             <dd className="mt-0.5 text-[15px] font-semibold tabular-nums">
-              {holding.priceOriginal === null ? '—' : formatCurrency(holding.priceOriginal, holding.priceCurrency)}
+              {holding.priceOriginal === null ? '—' : formatCurrency(dec(holding.priceOriginal), holding.priceCurrency)}
             </dd>
           </div>
           <div>
             <dt className="text-[12px] text-[var(--op-muted)]">FIFO-Einstand gesamt</dt>
-            <dd className="mt-0.5 text-[15px] font-semibold tabular-nums">{formatEUR(holding.costBasisEUR)}</dd>
+            <dd className="mt-0.5 text-[15px] font-semibold tabular-nums">{formatEUR(dec(holding.costBasisEur))}</dd>
           </div>
           <div>
             <dt className="text-[12px] text-[var(--op-muted)]">Ø Einstand / Stück</dt>
-            <dd className="mt-0.5 text-[15px] font-semibold tabular-nums">{formatEUR(holding.avgEntryEUR)}</dd>
+            <dd className="mt-0.5 text-[15px] font-semibold tabular-nums">{formatEUR(dec(holding.averageUnitCostEur))}</dd>
           </div>
           <div>
-            <dt className="text-[12px] text-[var(--op-muted)]">Realisiert + Dividenden</dt>
+            <dt className="text-[12px] text-[var(--op-muted)]">Realisiert + Erträge</dt>
             <dd className="mt-0.5 text-[15px] font-semibold tabular-nums text-[var(--op-positive)]">
-              {formatEUR(holding.realizedPnlEUR + holding.dividendsEUR, { signed: true })}
+              {formatEUR(realizedPlusDiv, { signed: true })}
             </dd>
           </div>
         </dl>
       </Panel>
 
       <Panel>
-        <PanelHeader title="Kursverlauf (EUR)" subtitle="Synthetischer Verlauf · Datenlücken werden nicht interpoliert" />
+        <PanelHeader
+          title="Kurshistorie"
+          subtitle={quotes.length > 0 ? `${quotes.length} gespeicherte Kursbeobachtungen (${holding.venue || holding.priceCurrency})` : 'Keine Kursbeobachtungen in SQLite hinterlegt'}
+        />
         <div className="p-4">
-          <EChartBox option={chartOption} height={260} ariaLabel={`Kursverlauf für ${holding.name}`} />
+          {quotes.length === 0 ? (
+            <div className="rounded-[6px] bg-[var(--op-warning-soft)] p-4 text-[13px] text-[var(--op-warning)]">
+              Für dieses Instrument liegen keine Kursbeobachtungen vor — die Kurve bleibt bewusst leer ohne Ersatzwert.
+            </div>
+          ) : (
+            <EChartBox option={chartOption} height={260} ariaLabel={`Kursverlauf für ${holding.name}`} />
+          )}
         </div>
       </Panel>
 
       <Panel>
         <PanelHeader
           title="Zugehörige Buchungen"
-          subtitle="Direkte Verknüpfung zum unveränderlichen Ledger"
+          subtitle="Direkte Verknüpfung zum unveränderlichen SQLite-Ledger"
           action={
             <Link to="/activity" search={{ scope }} className="text-[12.5px] font-medium text-[var(--op-accent)] hover:underline">
               Alle Aktivitäten anzeigen
@@ -174,22 +176,35 @@ export function PositionDetailPage({
         />
         <div className="divide-y divide-[var(--op-divider)]/60">
           {activities.length === 0 ? (
-            <p className="p-4 text-[13px] text-[var(--op-muted)]">In der kompakten M2a-Beispielliste sind keine Einzelbuchungen für dieses Instrument hinterlegt.</p>
+            <p className="p-4 text-[13px] text-[var(--op-muted)]">Keine Buchungen für dieses Instrument vorhanden.</p>
           ) : (
-            activities.map((a) => (
-              <div key={a.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-[13px]">
-                <div>
-                  <span className="font-semibold">{a.type}</span> · {formatDateAT(a.tradeDate)}
-                  <div className="text-[12px] text-[var(--op-muted)]">
-                    {a.source} · Ref <span className="font-mono-data">{a.externalRef}</span>
+            activities.map((a) => {
+              const cashLeg = a.legs.find((l) => l.legRole === 'CASH');
+              const posLeg = a.legs.find((l) => l.legRole === 'POSITION');
+              return (
+                <div key={a.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-[13px]">
+                  <div>
+                    <span className="font-semibold">{a.eventType}</span>
+                    {a.status === 'REVERSED' && <StatusBadge variant="neutral" className="ml-2">Storniert</StatusBadge>}
+                    {' · '}
+                    {formatDateAT(a.tradeDate)}
+                    <div className="text-[12px] text-[var(--op-muted)]">
+                      {a.sourceType}
+                      {a.externalReference && (
+                        <>
+                          {' · Ref '}
+                          <span className="font-mono-data">{a.externalReference}</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <div className="text-right tabular-nums">
+                    {cashLeg && <div className="font-semibold">{formatEUR(dec(cashLeg.amount), { signed: true })}</div>}
+                    {posLeg?.quantity && <div className="text-[12px] text-[var(--op-muted)]">{formatQuantity(posLeg.quantity, holding.quantityScale)} {unit}</div>}
                   </div>
                 </div>
-                <div className="text-right tabular-nums">
-                  <div className="font-semibold">{formatEUR(a.netCashEUR, { signed: true })}</div>
-                  {a.quantity && <div className="text-[12px] text-[var(--op-muted)]">{a.quantity}</div>}
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </Panel>

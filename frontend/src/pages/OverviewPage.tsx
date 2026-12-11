@@ -13,51 +13,34 @@ import {
 } from 'lucide-react';
 import type { EChartsCoreOption } from 'echarts/core';
 import {
-  getTimeSeries,
-  SCOPE_SUMMARIES,
-  SYNTHETIC_HOLDINGS,
+  dec,
+  useAllocation,
+  usePerformance,
+  usePositions,
+  useSummary,
   type PortfolioScope,
   type TimeRange,
-} from '@/data/syntheticPortfolio';
+} from '@/lib/api';
 import { formatDateAT, formatEUR, formatPercent, formatQuantity } from '@/lib/format';
 import { useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
-import { AnimatedValue, Panel, PanelHeader, StatusBadge } from '@/components/ui/primitives';
+import { AnimatedValue, Panel, PanelHeader, QueryErrorPanel, Skeleton, StatusBadge } from '@/components/ui/primitives';
 import { EChartBox } from '@/components/charts/EChartBox';
 
 const RANGES: TimeRange[] = ['1M', '3M', 'YTD', '1J', 'MAX'];
 
 export function OverviewPage({ scope }: { scope: PortfolioScope }) {
   const { resolved } = useTheme();
-  const summary = SCOPE_SUMMARIES[scope];
   const [range, setRange] = useState<TimeRange>('1J');
   const [showValueSeries, setShowValueSeries] = useState(true);
   const [showInvestedSeries, setShowInvestedSeries] = useState(true);
   const [perfTab, setPerfTab] = useState<'twr' | 'drawdown'>('twr');
   const [showTableAlt, setShowTableAlt] = useState(false);
 
-  const series = useMemo(() => getTimeSeries(scope, range), [scope, range]);
-  const holdings = useMemo(
-    () => SYNTHETIC_HOLDINGS.filter((h) => h.status === 'OPEN' && (scope === 'all' || h.scope === scope)),
-    [scope],
-  );
-
-  // Compute gross allocation by asset class (known valued positions + positive cash)
-  const allocationGroups = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const h of holdings) {
-      if (h.marketValueEUR !== null) {
-        map.set(h.assetClass, (map.get(h.assetClass) ?? 0) + h.marketValueEUR);
-      }
-    }
-    if (summary.cashEUR > 0) {
-      map.set('Cash', summary.cashEUR);
-    }
-    const denom = summary.grossEUR;
-    return Array.from(map.entries())
-      .map(([name, value]) => ({ name, value, pct: denom > 0 ? (value / denom) * 100 : 0 }))
-      .sort((a, b) => b.value - a.value);
-  }, [holdings, summary.cashEUR, summary.grossEUR]);
+  const summaryQ = useSummary(scope);
+  const perfQ = usePerformance(scope, range);
+  const allocQ = useAllocation(scope);
+  const posQ = usePositions(scope);
 
   const isDark = resolved === 'dark';
   const axisLabelColor = isDark ? '#A7B7C9' : '#4F6075';
@@ -68,6 +51,8 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
   const tooltipBg = isDark ? '#18222F' : '#FFFFFF';
   const tooltipBorder = isDark ? '#34475F' : '#D4DEEA';
   const tooltipText = isDark ? '#E9EFF7' : '#172334';
+
+  const series = useMemo(() => perfQ.data?.series ?? [], [perfQ.data]);
 
   const valueChartOption: EChartsCoreOption = useMemo(
     () => ({
@@ -116,8 +101,8 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
               {
                 name: 'Nettovermögen (EUR)',
                 type: 'line',
-                data: series.map((p) => p.portfolioValueEUR),
-                connectNulls: false, // Never silently interpolate missing valuation points (UI08)!
+                data: series.map((p) => dec(p.portfolioValueEur)),
+                connectNulls: false,
                 smooth: 0.18,
                 symbol: 'circle',
                 symbolSize: 5,
@@ -144,7 +129,7 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
               {
                 name: 'Investiertes Kapital (EUR)',
                 type: 'line',
-                data: series.map((p) => p.investedCapitalEUR),
+                data: series.map((p) => dec(p.investedCapitalEur)),
                 smooth: 0.1,
                 symbol: 'none',
                 lineStyle: { width: 1.75, type: 'dashed', color: chart2 },
@@ -203,7 +188,7 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
         {
           name: perfTab === 'twr' ? 'TWR-Verlauf (Basis 100)' : 'Drawdown vom Höchststand',
           type: 'line',
-          data: series.map((p) => (perfTab === 'twr' ? p.twrIndex : p.drawdownPct)),
+          data: series.map((p) => (perfTab === 'twr' ? dec(p.twrIndex) : dec(p.drawdownPct))),
           connectNulls: false,
           smooth: 0.15,
           symbol: 'circle',
@@ -219,6 +204,48 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
     }),
     [series, perfTab, axisLabelColor, splitLineColor, chart2, negColor, tooltipBg, tooltipBorder, tooltipText, isDark],
   );
+
+  if (summaryQ.isError) {
+    return (
+      <QueryErrorPanel
+        title="Vermögensübersicht konnte nicht geladen werden"
+        error={summaryQ.error}
+        onRetry={() => {
+          void summaryQ.refetch();
+          void perfQ.refetch();
+          void allocQ.refetch();
+          void posQ.refetch();
+        }}
+      />
+    );
+  }
+
+  if (summaryQ.isPending || !summaryQ.data) {
+    return (
+      <div className="space-y-4" aria-busy="true" aria-label="Übersicht wird geladen">
+        <div className="grid grid-cols-1 gap-4 min-[1200px]:grid-cols-12">
+          <Skeleton className="h-[220px] min-[1200px]:col-span-8" />
+          <Skeleton className="h-[220px] min-[1200px]:col-span-4" />
+        </div>
+        <div className="grid grid-cols-1 gap-4 min-[1536px]:grid-cols-2">
+          <Skeleton className="h-[340px]" />
+          <Skeleton className="h-[340px]" />
+        </div>
+      </div>
+    );
+  }
+
+  const summary = summaryQ.data;
+  const openHoldings = (posQ.data?.items ?? []).filter((h) => h.status === 'OPEN');
+  const missingHolding = openHoldings.find((h) => h.quoteQuality === 'MISSING');
+  const allocationGroups = allocQ.data?.byAssetClass ?? [];
+  const netNum = dec(summary.netEur) ?? 0;
+  const unrealNum = dec(summary.unrealizedPnlEur) ?? 0;
+  const unrealPct = dec(summary.unrealizedPnlPct);
+  const liabNum = dec(summary.liabilitiesEur) ?? 0;
+  const creditHeadroomNum = dec(summary.credit.creditHeadroomEur) ?? 0;
+  const creditUtilNum = dec(summary.credit.creditUtilizationPct) ?? 0;
+  const feesAndTaxes = (dec(summary.feesEur) ?? 0) + (dec(summary.taxesEur) ?? 0);
 
   const toggleSeries = (which: 'value' | 'invested', solo: boolean) => {
     if (solo) {
@@ -249,19 +276,25 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
                 </div>
                 <div className="mt-1 flex flex-wrap items-baseline gap-3">
                   <AnimatedValue
-                    value={summary.netEUR}
+                    value={netNum}
                     formatter={(n) => formatEUR(n)}
                     className="text-[30px] font-bold tracking-[-0.025em] text-[var(--op-text)] sm:text-[36px]"
                   />
-                  <span className="inline-flex items-center gap-1 text-[14px] font-semibold tabular-nums text-[var(--op-positive)]">
-                    <TrendingUp className="h-4 w-4" aria-hidden="true" />
-                    {formatEUR(summary.unrealizedPnlEUR, { signed: true })} ({formatPercent(summary.unrealizedPnlPct, { signed: true })})
+                  <span
+                    className={cn(
+                      'inline-flex items-center gap-1 text-[14px] font-semibold tabular-nums',
+                      unrealNum >= 0 ? 'text-[var(--op-positive)]' : 'text-[var(--op-negative)]',
+                    )}
+                  >
+                    {unrealNum >= 0 ? <TrendingUp className="h-4 w-4" aria-hidden="true" /> : <TrendingDown className="h-4 w-4" aria-hidden="true" />}
+                    {formatEUR(unrealNum, { signed: true })}
+                    {unrealPct !== null ? ` (${formatPercent(unrealPct, { signed: true })})` : ''}
                   </span>
                 </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {summary.dataQuality === 'PARTIAL' ? (
+                {summary.status === 'PARTIAL' || summary.status === 'MISSING' ? (
                   <StatusBadge variant="warning" showIcon>
                     Teilbewertung · {summary.missingCount} Kurslücke
                   </StatusBadge>
@@ -273,15 +306,14 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
               </div>
             </div>
 
-            {/* Explicit Brutto - Schulden = Netto equation */}
             <div className="mt-4 grid grid-cols-2 gap-3 border-t border-[var(--op-divider)] pt-4 sm:grid-cols-4">
-              <BalanceMetric label="Anlagen (bewertet)" value={formatEUR(summary.assetsEUR)} />
-              <BalanceMetric label="Positives Cash" value={formatEUR(summary.cashEUR)} />
-              <BalanceMetric label="Bruttovermögen" value={formatEUR(summary.grossEUR)} subtle />
+              <BalanceMetric label="Anlagen (bewertet)" value={formatEUR(dec(summary.assetsEur))} />
+              <BalanceMetric label="Positives Cash" value={formatEUR(dec(summary.cashEur))} />
+              <BalanceMetric label="Bruttovermögen" value={formatEUR(dec(summary.grossEur))} subtle />
               <BalanceMetric
                 label="Verbindlichkeiten"
-                value={summary.liabilitiesEUR > 0 ? formatEUR(-summary.liabilitiesEUR) : formatEUR(0)}
-                tone={summary.liabilitiesEUR > 0 ? 'negative' : 'neutral'}
+                value={liabNum > 0 ? formatEUR(-liabNum) : formatEUR(0)}
+                tone={liabNum > 0 ? 'negative' : 'neutral'}
               />
             </div>
 
@@ -289,18 +321,29 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
               <div className="mt-3 flex items-start gap-2 rounded-[6px] bg-[var(--op-warning-soft)] px-3 py-2 text-[12px] text-[var(--op-warning)]">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                 <span>
-                  1 Position ({' '}
-                  <Link to="/positions/$instrumentId" params={{ instrumentId: 'inst-gold-missing' }} search={{ scope }} className="underline font-medium">
-                    Synthetic Physical Gold ETC
-                  </Link>{' '}
-                  ) hat am Stichtag keinen aktuellen Kurs und wird nicht stillschweigend mit 0 € in die Gesamtsumme eingerechnet.
+                  {summary.missingCount} Position{summary.missingCount > 1 ? 'en' : ''}{' '}
+                  {missingHolding && (
+                    <>
+                      (
+                      <Link
+                        to="/positions/$instrumentId"
+                        params={{ instrumentId: missingHolding.instrumentId }}
+                        search={{ scope }}
+                        className="underline font-medium"
+                      >
+                        {missingHolding.name}
+                      </Link>
+                      ){' '}
+                    </>
+                  )}
+                  hat am Stichtag keinen aktuellen Kurs und wird nicht stillschweigend mit 0 € in die Gesamtsumme eingerechnet.
                 </span>
               </div>
             )}
           </div>
         </Panel>
 
-        {/* Credit Headroom Card (explicitly labeled Preview M4, strictly Flatex collateral only) */}
+        {/* Credit Headroom Card */}
         <Panel className="flex flex-col justify-between min-[1200px]:col-span-4">
           <div className="p-4 sm:p-5">
             <div className="flex items-center justify-between gap-2">
@@ -311,43 +354,42 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
               <StatusBadge variant="warning">Vorschau · M4</StatusBadge>
             </div>
 
-            {summary.creditIncluded ? (
+            {summary.credit.creditIncluded ? (
               <>
                 <div className="mt-3 flex items-baseline justify-between gap-2">
                   <div>
                     <div className="text-[12px] text-[var(--op-muted)]">Verfügbarer Puffer</div>
                     <AnimatedValue
-                      value={summary.creditHeadroomEUR}
+                      value={creditHeadroomNum}
                       formatter={(n) => formatEUR(n)}
                       className="text-[24px] font-bold tracking-[-0.02em] text-[var(--op-positive)]"
                     />
                   </div>
                   <div className="text-right">
                     <div className="text-[12px] text-[var(--op-muted)]">Auslastung</div>
-                    <div className="text-[18px] font-semibold tabular-nums">{formatPercent(summary.creditUtilizationPct)}</div>
+                    <div className="text-[18px] font-semibold tabular-nums">{formatPercent(creditUtilNum)}</div>
                   </div>
                 </div>
 
-                {/* Utilization progress bar */}
                 <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-[var(--op-surface-subtle)]" aria-hidden="true">
                   <div
                     className="h-full rounded-full bg-[var(--op-accent)] transition-all"
-                    style={{ width: `${Math.min(100, summary.creditUtilizationPct)}%` }}
+                    style={{ width: `${Math.min(100, creditUtilNum)}%` }}
                   />
                 </div>
 
                 <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1.5 text-[12px]">
                   <div className="flex justify-between gap-2">
                     <dt className="text-[var(--op-muted)]">Genutzt</dt>
-                    <dd className="font-medium tabular-nums">{formatEUR(summary.creditUsedEUR)}</dd>
+                    <dd className="font-medium tabular-nums">{formatEUR(dec(summary.credit.creditUsedEur))}</dd>
                   </div>
                   <div className="flex justify-between gap-2">
                     <dt className="text-[var(--op-muted)]">Deckung</dt>
-                    <dd className="font-medium tabular-nums">{formatEUR(summary.availableCoverageEUR)}</dd>
+                    <dd className="font-medium tabular-nums">{formatEUR(dec(summary.credit.availableCoverageEur))}</dd>
                   </div>
                   <div className="flex justify-between gap-2">
                     <dt className="text-[var(--op-muted)]">Limit</dt>
-                    <dd className="font-medium tabular-nums">{formatEUR(summary.creditLimitEUR)}</dd>
+                    <dd className="font-medium tabular-nums">{formatEUR(dec(summary.credit.creditLimitEur))}</dd>
                   </div>
                   <div className="flex justify-between gap-2">
                     <dt className="text-[var(--op-muted)]">Beleihung</dt>
@@ -380,7 +422,7 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
         </Panel>
       </div>
 
-      {/* Time Range Bar + Dual Chart Panels (side-by-side on >= 1536px per R01) */}
+      {/* Time Range Bar + Dual Chart Panels */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div role="group" aria-label="Zeitraum wählen" className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--op-divider)] bg-[var(--op-surface)] p-1">
           {RANGES.map((r) => (
@@ -416,7 +458,7 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
         <Panel>
           <PanelHeader
             title="Vermögensentwicklung (EUR)"
-            subtitle="Nettovermögen vs. investiertes Kapital · Lücken ohne Interpolation"
+            subtitle="Deterministische Go-Bewertung · Lücken ohne Interpolation"
             action={
               <div className="flex items-center gap-1.5" role="group" aria-label="Diagrammreihen schalten">
                 <button
@@ -469,9 +511,9 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
                       <tr key={pt.date} className="border-b border-[var(--op-divider)]/60">
                         <td className="py-1.5 pr-3 tabular-nums">{formatDateAT(pt.date)}</td>
                         <td className="py-1.5 pr-3 text-right tabular-nums font-medium">
-                          {pt.portfolioValueEUR === null ? 'Keine Bewertung' : formatEUR(pt.portfolioValueEUR)}
+                          {pt.portfolioValueEur === null ? 'Keine Bewertung' : formatEUR(dec(pt.portfolioValueEur))}
                         </td>
-                        <td className="py-1.5 pr-3 text-right tabular-nums">{formatEUR(pt.investedCapitalEUR)}</td>
+                        <td className="py-1.5 pr-3 text-right tabular-nums">{formatEUR(dec(pt.investedCapitalEur))}</td>
                         <td className="py-1.5 text-right">
                           {pt.status === 'GAP' ? <StatusBadge variant="warning">Lücke</StatusBadge> : 'OK'}
                         </td>
@@ -525,24 +567,24 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
         </Panel>
       </div>
 
-      {/* Rendite-Überleitung & Allokation (2-col on >= 768px per responsive-layout.md) */}
+      {/* Rendite-Überleitung & Allokation */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <Panel>
-          <PanelHeader title="Rendite- & Kostenüberleitung" subtitle="Deterministische Kennzahlen (M2a synthetische Referenz)" />
+          <PanelHeader title="Rendite- & Kostenüberleitung" subtitle={`Serverseitig berechnet · Revision ${summary.valuationRevision}`} />
           <div className="grid grid-cols-2 gap-x-6 gap-y-3 p-4 sm:grid-cols-3 sm:p-5">
-            <KpiItem label="TWR (Zeitgewichtet)" value={formatPercent(summary.twrPct, { signed: true })} tone="positive" />
-            <KpiItem label="IZF (p.a.)" value={formatPercent(summary.izfPct, { signed: true })} tone="positive" />
-            <KpiItem label="Max. Drawdown" value={formatPercent(summary.maxDrawdownPct, { signed: true })} tone="negative" />
-            <KpiItem label="Realisiert (FIFO)" value={formatEUR(summary.realizedPnlEUR, { signed: true })} tone="positive" />
-            <KpiItem label="Dividenden netto" value={formatEUR(summary.dividendsNetEUR, { signed: true })} tone="positive" />
-            <KpiItem label="Gebühren & Steuern" value={formatEUR(-(summary.feesEUR + summary.taxesEUR))} tone="negative" />
+            <KpiItem label="TWR (Zeitgewichtet)" value={formatPercent(dec(perfQ.data?.twrPct), { signed: true })} tone="positive" />
+            <KpiItem label="IZF (p.a.)" value={formatPercent(dec(perfQ.data?.izfPct), { signed: true })} tone="positive" />
+            <KpiItem label="Max. Drawdown" value={formatPercent(dec(perfQ.data?.maxDrawdownPct), { signed: true })} tone="negative" />
+            <KpiItem label="Realisiert (FIFO)" value={formatEUR(dec(summary.realizedPnlEur), { signed: true })} tone="positive" />
+            <KpiItem label="Dividenden netto" value={formatEUR(dec(summary.dividendsNetEur), { signed: true })} tone="positive" />
+            <KpiItem label="Gebühren & Steuern" value={formatEUR(-feesAndTaxes)} tone="negative" />
           </div>
         </Panel>
 
         <Panel>
           <PanelHeader
             title="Brutto-Allokation nach Anlageklasse"
-            subtitle={`Nenner: Bruttovermögen ${formatEUR(summary.grossEUR)} (Schulden separat)`}
+            subtitle={`Nenner: Bruttovermögen ${formatEUR(dec(summary.grossEur))} (Schulden separat)`}
             action={
               <Link to="/allocation" search={{ scope }} className="inline-flex items-center gap-1 text-[12.5px] font-medium text-[var(--op-accent)] hover:underline">
                 Treemap
@@ -553,6 +595,7 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
           <div className="space-y-3 p-4 sm:p-5">
             {allocationGroups.map((g, idx) => {
               const barColors = ['bg-[var(--op-chart-1)]', 'bg-[var(--op-chart-2)]', 'bg-[var(--op-chart-3)]', 'bg-[var(--op-chart-4)]'];
+              const pct = dec(g.weightPct) ?? 0;
               return (
                 <Link
                   key={g.name}
@@ -563,11 +606,11 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
                   <div className="flex items-baseline justify-between gap-2 text-[13px]">
                     <span className="font-medium text-[var(--op-text)]">{g.name}</span>
                     <span className="tabular-nums text-[var(--op-muted)]">
-                      <strong className="text-[var(--op-text)]">{formatEUR(g.value)}</strong> · {formatPercent(g.pct)}
+                      <strong className="text-[var(--op-text)]">{formatEUR(dec(g.valueEur))}</strong> · {formatPercent(pct)}
                     </span>
                   </div>
                   <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-[var(--op-surface-subtle)]">
-                    <div className={cn('h-full rounded-full', barColors[idx % barColors.length])} style={{ width: `${Math.min(100, g.pct)}%` }} />
+                    <div className={cn('h-full rounded-full', barColors[idx % barColors.length])} style={{ width: `${Math.min(100, pct)}%` }} />
                   </div>
                 </Link>
               );
@@ -580,7 +623,7 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
       <Panel>
         <PanelHeader
           title="Offene Positionen"
-          subtitle={`${holdings.length} Positionen im aktiven Kontext`}
+          subtitle={`${openHoldings.length} Positionen im aktiven Kontext`}
           action={
             <Link to="/positions" search={{ scope }} className="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--op-accent)] hover:underline">
               Alle Positionen &amp; Spalten
@@ -601,45 +644,55 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
               </tr>
             </thead>
             <tbody>
-              {holdings.map((h) => (
-                <tr key={h.id} className="border-b border-[var(--op-divider)]/60 transition-colors hover:bg-[var(--op-surface-subtle)]/60">
-                  <td className="px-4 py-3">
-                    <Link
-                      to="/positions/$instrumentId"
-                      params={{ instrumentId: h.id }}
-                      search={{ scope }}
-                      className="font-medium text-[var(--op-text)] hover:text-[var(--op-accent)] hover:underline"
-                    >
-                      {h.name}
-                    </Link>
-                    <div className="mt-0.5 flex items-center gap-2 text-[11.5px] text-[var(--op-muted)]">
-                      <span className="font-mono-data">{h.isin ?? h.cryptoId}</span>
-                      <span>·</span>
-                      <span>{h.assetClass}</span>
-                    </div>
-                  </td>
-                  <td className="px-3 py-3 text-[12.5px] text-[var(--op-muted)] whitespace-nowrap">{h.account}</td>
-                  <td className="px-3 py-3 text-right tabular-nums whitespace-nowrap">
-                    {formatQuantity(h.quantity, h.quantityDecimals)} {h.unitLabel}
-                  </td>
-                  <td className="px-3 py-3 text-right font-medium tabular-nums whitespace-nowrap">
-                    {h.marketValueEUR === null ? <StatusBadge variant="warning">Kurs fehlt</StatusBadge> : formatEUR(h.marketValueEUR)}
-                  </td>
-                  <td className="px-3 py-3 text-right tabular-nums whitespace-nowrap">
-                    {h.unrealizedPnlEUR === null ? (
-                      <span className="text-[var(--op-muted)]">—</span>
-                    ) : (
-                      <span className={cn('inline-flex items-center gap-1 font-medium', h.unrealizedPnlEUR >= 0 ? 'text-[var(--op-positive)]' : 'text-[var(--op-negative)]')}>
-                        {h.unrealizedPnlEUR >= 0 ? <TrendingUp className="h-3.5 w-3.5" aria-hidden="true" /> : <TrendingDown className="h-3.5 w-3.5" aria-hidden="true" />}
-                        {formatEUR(h.unrealizedPnlEUR, { signed: true })} ({formatPercent(h.unrealizedPnlPct, { signed: true })})
-                      </span>
-                    )}
-                  </td>
-                  <td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-[var(--op-muted)]">
-                    {h.weightPct === null ? '—' : formatPercent(h.weightPct)}
-                  </td>
-                </tr>
-              ))}
+              {openHoldings.map((h) => {
+                const pnlNum = dec(h.unrealizedPnlEur);
+                const pnlPct = dec(h.unrealizedPnlPct);
+                return (
+                  <tr key={`${h.accountId}-${h.instrumentId}`} className="border-b border-[var(--op-divider)]/60 transition-colors hover:bg-[var(--op-surface-subtle)]/60">
+                    <td className="px-4 py-3">
+                      <Link
+                        to="/positions/$instrumentId"
+                        params={{ instrumentId: h.instrumentId }}
+                        search={{ scope }}
+                        className="font-medium text-[var(--op-text)] hover:text-[var(--op-accent)] hover:underline"
+                      >
+                        {h.name}
+                      </Link>
+                      <div className="mt-0.5 flex items-center gap-2 text-[11.5px] text-[var(--op-muted)]">
+                        <span className="font-mono-data">{h.isin ?? h.cryptoId}</span>
+                        <span>·</span>
+                        <span>{h.assetClass}</span>
+                        {h.venue && (
+                          <>
+                            <span>·</span>
+                            <span>{h.venue}</span>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-3 py-3 text-[12.5px] text-[var(--op-muted)] whitespace-nowrap">{h.accountName}</td>
+                    <td className="px-3 py-3 text-right tabular-nums whitespace-nowrap">
+                      {formatQuantity(h.quantity, h.quantityScale)} {h.provider === 'COINBASE' ? h.shortTicker : 'Stk.'}
+                    </td>
+                    <td className="px-3 py-3 text-right font-medium tabular-nums whitespace-nowrap">
+                      {h.marketValueEur === null ? <StatusBadge variant="warning">Kurs fehlt</StatusBadge> : formatEUR(dec(h.marketValueEur))}
+                    </td>
+                    <td className="px-3 py-3 text-right tabular-nums whitespace-nowrap">
+                      {pnlNum === null ? (
+                        <span className="text-[var(--op-muted)]">—</span>
+                      ) : (
+                        <span className={cn('inline-flex items-center gap-1 font-medium', pnlNum >= 0 ? 'text-[var(--op-positive)]' : 'text-[var(--op-negative)]')}>
+                          {pnlNum >= 0 ? <TrendingUp className="h-3.5 w-3.5" aria-hidden="true" /> : <TrendingDown className="h-3.5 w-3.5" aria-hidden="true" />}
+                          {formatEUR(pnlNum, { signed: true })} ({formatPercent(pnlPct, { signed: true })})
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-[var(--op-muted)]">
+                      {h.weightPct === null ? '—' : formatPercent(dec(h.weightPct))}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
