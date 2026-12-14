@@ -139,10 +139,11 @@ try {
 }
 finally {
     # K44 ownership guard: ONLY clean up our uniquely generated ephemeral verification project & image!
+    $ErrorActionPreference = "Continue"
     if ($project -match '^op-verify-m4-\d{14}-\d{4}$') {
         Write-Host "`n==> Cleaning up ONLY isolated verification project $project and image $imageTag..."
-        docker compose -p $project down -v --remove-orphans 2>$null | Out-Null
-        docker rmi -f $imageTag 2>$null | Out-Null
+        & docker compose -p $project down -v --remove-orphans 2>&1 | Out-Null
+        & docker rmi -f $imageTag 2>&1 | Out-Null
     } else {
         Write-Warning "Refusing cleanup: unexpected project name '$project'"
     }

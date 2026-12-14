@@ -147,6 +147,15 @@ func (s *Service) CreateAccount(ctx context.Context, in CreateAccountInput) (Acc
 		return Account{}, domain.ValidationError("ACCOUNT_TYPE_COLLATERAL_FORBIDDEN", "CRYPTO and CREDIT_FACILITY accounts cannot be collateral-eligible")
 	}
 
+	if in.OpenedOn != nil && strings.TrimSpace(*in.OpenedOn) != "" {
+		tOpened, err := domain.ParseISODate(*in.OpenedOn)
+		if err != nil {
+			return Account{}, err
+		}
+		normOpened := tOpened.Format("2006-01-02")
+		in.OpenedOn = &normOpened
+	}
+
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	acct := Account{
 		ID:                 uuid.NewString(),
@@ -168,6 +177,10 @@ func (s *Service) CreateAccount(ctx context.Context, in CreateAccountInput) (Acc
 			INSERT INTO accounts (id, name, provider, account_type, external_id, currency, collateral_eligible, opened_on, archived, version, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
 		`, acct.ID, acct.Name, string(acct.Provider), string(acct.AccountType), acct.ExternalID, acct.Currency, boolToInt(acct.CollateralEligible), acct.OpenedOn, acct.CreatedAt, acct.UpdatedAt)
+		if err != nil {
+			return err
+		}
+		_, err = db.BumpInputRevisionTx(ctx, tx)
 		return err
 	})
 	if err != nil {
@@ -258,7 +271,8 @@ func (s *Service) CreatePortfolio(ctx context.Context, in CreatePortfolioInput) 
 				return domain.ValidationError("INVALID_ACCOUNT_REFERENCE", "referenced account does not exist")
 			}
 		}
-		return nil
+		_, err := db.BumpInputRevisionTx(ctx, tx)
+		return err
 	})
 	if err != nil {
 		return Portfolio{}, err
@@ -375,6 +389,9 @@ func (s *Service) UpdatePortfolio(ctx context.Context, id string, expectedVersio
 			}
 			cur.AccountIDs = uniqueIDs
 		}
+		if _, err := db.BumpInputRevisionTx(ctx, tx); err != nil {
+			return err
+		}
 		updated = cur
 		return nil
 	})
@@ -428,7 +445,8 @@ func (s *Service) CreateSavedView(ctx context.Context, in CreateSavedViewInput) 
 				return domain.ValidationError("INVALID_ACCOUNT_REFERENCE", "referenced account does not exist")
 			}
 		}
-		return nil
+		_, err := db.BumpInputRevisionTx(ctx, tx)
+		return err
 	})
 	if err != nil {
 		return SavedView{}, err
@@ -486,6 +504,9 @@ type UpdateSavedViewInput struct {
 }
 
 func (s *Service) UpdateSavedView(ctx context.Context, id string, expectedVersion int64, in UpdateSavedViewInput) (SavedView, error) {
+	if expectedVersion < 0 {
+		return SavedView{}, domain.PreconditionError("MISSING_IF_MATCH", "If-Match header with current version is required")
+	}
 	var updated SavedView
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	err := s.store.WithWriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -499,7 +520,7 @@ func (s *Service) UpdateSavedView(ctx context.Context, id string, expectedVersio
 		if err != nil {
 			return err
 		}
-		if expectedVersion >= 0 && cur.Version != expectedVersion {
+		if cur.Version != expectedVersion {
 			return domain.PreconditionError("VERSION_MISMATCH", fmt.Sprintf("expected version %d, current version %d", expectedVersion, cur.Version))
 		}
 		if in.Name != nil {
@@ -514,11 +535,15 @@ func (s *Service) UpdateSavedView(ctx context.Context, id string, expectedVersio
 		}
 		cur.Version++
 		cur.UpdatedAt = now
-		if _, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			UPDATE saved_views SET name = ?, filter_json = ?, version = ?, updated_at = ?
-			WHERE id = ?
-		`, cur.Name, cur.FilterJSON, cur.Version, cur.UpdatedAt, cur.ID); err != nil {
+			WHERE id = ? AND version = ?
+		`, cur.Name, cur.FilterJSON, cur.Version, cur.UpdatedAt, cur.ID, expectedVersion)
+		if err != nil {
 			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return domain.PreconditionError("VERSION_MISMATCH", "saved view version changed concurrently")
 		}
 		if in.AccountIDs != nil {
 			uniqueIDs := dedupeStrings(in.AccountIDs)
@@ -535,8 +560,11 @@ func (s *Service) UpdateSavedView(ctx context.Context, id string, expectedVersio
 			}
 			cur.AccountIDs = uniqueIDs
 		}
-		// Invalidate any cached valuation snapshots for this custom view scope.
+		// Invalidate any cached valuation snapshots for this custom view scope and bump input revision.
 		_, _ = tx.ExecContext(ctx, `UPDATE valuation_snapshots SET valid = 0 WHERE scope_key = ? AND valid = 1`, "view:"+cur.ID)
+		if _, err := db.BumpInputRevisionTx(ctx, tx); err != nil {
+			return err
+		}
 		updated = cur
 		return nil
 	})
@@ -553,18 +581,33 @@ func (s *Service) UpdateSavedView(ctx context.Context, id string, expectedVersio
 	return updated, nil
 }
 
-func (s *Service) DeleteSavedView(ctx context.Context, id string) error {
+func (s *Service) DeleteSavedView(ctx context.Context, id string, expectedVersion int64) error {
+	if expectedVersion < 0 {
+		return domain.PreconditionError("MISSING_IF_MATCH", "If-Match header with current version is required")
+	}
 	return s.store.WithWriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM saved_views WHERE id = ?`, id)
+		var curVersion int64
+		err := tx.QueryRowContext(ctx, `SELECT version FROM saved_views WHERE id = ?`, id).Scan(&curVersion)
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.NotFoundError("VIEW_NOT_FOUND", "saved portfolio view not found")
+		}
+		if err != nil {
+			return err
+		}
+		if curVersion != expectedVersion {
+			return domain.PreconditionError("VERSION_MISMATCH", fmt.Sprintf("expected version %d, current version %d", expectedVersion, curVersion))
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM saved_views WHERE id = ? AND version = ?`, id, expectedVersion)
 		if err != nil {
 			return err
 		}
 		n, _ := res.RowsAffected()
 		if n == 0 {
-			return domain.NotFoundError("VIEW_NOT_FOUND", "saved portfolio view not found")
+			return domain.PreconditionError("VERSION_MISMATCH", "saved view version changed concurrently")
 		}
 		_, _ = tx.ExecContext(ctx, `UPDATE valuation_snapshots SET valid = 0 WHERE scope_key = ? AND valid = 1`, "view:"+id)
-		return nil
+		_, err = db.BumpInputRevisionTx(ctx, tx)
+		return err
 	})
 }
 
@@ -727,9 +770,9 @@ func (s *Service) CreateCreditFacility(ctx context.Context, in CreateCreditFacil
 	if name == "" {
 		return CreditFacility{}, domain.ValidationError("INVALID_FACILITY_NAME", "credit facility name is required")
 	}
-	limitDec, err := money.Parse(in.CreditLimit)
+	limitDec, err := money.ParseMaxScale(in.CreditLimit, 4)
 	if err != nil || limitDec.IsNegative() {
-		return CreditFacility{}, domain.ValidationError("INVALID_CREDIT_LIMIT", "creditLimit must be a non-negative decimal string")
+		return CreditFacility{}, domain.ValidationError("INVALID_CREDIT_LIMIT", "creditLimit must be a non-negative decimal string with at most 4 decimal places")
 	}
 	limitStr, err := limitDec.FormatAmount4()
 	if err != nil {
@@ -783,7 +826,8 @@ func (s *Service) CreateCreditFacility(ctx context.Context, in CreateCreditFacil
 				return err
 			}
 		}
-		return nil
+		_, err := db.BumpInputRevisionTx(ctx, tx)
+		return err
 	})
 	if err != nil {
 		return CreditFacility{}, err
@@ -801,7 +845,11 @@ func (s *Service) AssignCollateralAccount(ctx context.Context, facilityID, accou
 			}
 			return err
 		}
-		return assignCollateralAccountTx(ctx, tx, facilityID, accountID, now)
+		if err := assignCollateralAccountTx(ctx, tx, facilityID, accountID, now); err != nil {
+			return err
+		}
+		_, err := db.BumpInputRevisionTx(ctx, tx)
+		return err
 	})
 }
 

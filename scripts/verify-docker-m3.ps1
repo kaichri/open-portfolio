@@ -141,10 +141,11 @@ try {
     Write-Host "CONTAINER_POST_LOAD_STATS=$loadStats"
 }
 finally {
+    $ErrorActionPreference = "Continue"
     if ($project -match '^op-verify-m3-\d{14}-\d{4}$') {
         Write-Host "`n==> Cleaning up ONLY isolated verification project $project..."
-        docker compose -p $project down -v --remove-orphans 2>$null | Out-Null
-        docker rmi -f $imageTag 2>$null | Out-Null
+        & docker compose -p $project down -v --remove-orphans 2>&1 | Out-Null
+        & docker rmi -f $imageTag 2>&1 | Out-Null
     }
 }
 Write-Host "`nALL M3 DOCKER VERIFICATIONS PASSED!"

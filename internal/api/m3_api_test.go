@@ -106,13 +106,15 @@ func TestM3CustomViewsCoinbaseSyncAndParqetMigrationAPIs(t *testing.T) {
 		t.Fatalf("unexpected custom view summary: %+v", viewSum)
 	}
 
-	// Update custom view to Coinbase-only and verify activities endpoint supports scope=view:<id>
+	// Update custom view to Coinbase-only (with required If-Match per K28) and verify activities endpoint supports scope=view:<id>
 	updBody, _ := json.Marshal(map[string]any{
 		"name":       "Nur Coinbase Krypto & Cash",
 		"accountIds": []string{cbCryptoID, cbCashID},
 	})
 	rec = httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/views/"+createdView.ID, bytes.NewReader(updBody)))
+	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/views/"+createdView.ID, bytes.NewReader(updBody))
+	putReq.Header.Set("If-Match", `"0"`)
+	srv.Handler().ServeHTTP(rec, putReq)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT /views status %d: %s", rec.Code, rec.Body.String())
 	}
@@ -123,11 +125,13 @@ func TestM3CustomViewsCoinbaseSyncAndParqetMigrationAPIs(t *testing.T) {
 		t.Fatalf("GET /activities?scope=view status %d", rec.Code)
 	}
 
-	// Delete custom view
+	// Delete custom view with updated version If-Match: "1"
 	rec = httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/views/"+createdView.ID, nil))
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/views/"+createdView.ID, nil)
+	delReq.Header.Set("If-Match", `"1"`)
+	srv.Handler().ServeHTTP(rec, delReq)
 	if rec.Code != http.StatusNoContent {
-		t.Fatalf("DELETE /views status %d", rec.Code)
+		t.Fatalf("DELETE /views status %d: %s", rec.Code, rec.Body.String())
 	}
 
 	// 3. Coinbase Sync API (synthetic mode) + idempotent repeat!

@@ -78,6 +78,9 @@ func ParseCoinbaseCSV(raw []byte, filename string) ([]ExternalTransaction, error
 			break
 		}
 		rowNum++
+		if rowNum > 50000 {
+			return nil, domain.ValidationError("CSV_ROW_LIMIT_EXCEEDED", "Coinbase CSV exceeds maximum supported row limit (50,000)")
+		}
 		if err != nil {
 			return nil, domain.ValidationError("CSV_ROW_ERROR", fmt.Sprintf("invalid CSV syntax at row %d: %v", rowNum, err))
 		}
@@ -95,7 +98,10 @@ func ParseCoinbaseCSV(raw []byte, filename string) ([]ExternalTransaction, error
 
 		tradeDate := extractISODate(ts)
 		if tradeDate == "" {
-			return nil, domain.ValidationError("INVALID_TIMESTAMP", fmt.Sprintf("row %d: invalid timestamp %q", rowNum, ts))
+			return nil, domain.ValidationError("INVALID_TIMESTAMP", fmt.Sprintf("row %d: invalid timestamp", rowNum))
+		}
+		if _, err := domain.ParseISODate(tradeDate); err != nil {
+			return nil, domain.ValidationError("INVALID_TIMESTAMP", fmt.Sprintf("row %d: invalid calendar date in timestamp", rowNum))
 		}
 		observedAt := ts
 		if len(observedAt) == 10 {
@@ -110,15 +116,50 @@ func ParseCoinbaseCSV(raw []byte, filename string) ([]ExternalTransaction, error
 
 		qtyDec, err := parseCleanDecimal(qtyRaw)
 		if err != nil || qtyDec.IsZero() {
-			return nil, domain.ValidationError("INVALID_QUANTITY", fmt.Sprintf("row %d: invalid quantity %q", rowNum, qtyRaw))
+			return nil, domain.ValidationError("INVALID_QUANTITY", fmt.Sprintf("row %d: invalid quantity", rowNum))
 		}
 		qtyAbs := qtyDec.Abs()
 		qtyStr, _ := qtyAbs.FormatQuantity12()
 
-		spotDec := parseZeroableCleanDecimal(get(row, "spot price at transaction", "price at transaction"))
-		subDec := parseZeroableCleanDecimal(get(row, "subtotal")).Abs()
-		feeDec := parseZeroableCleanDecimal(get(row, "fees and/or spread", "fees")).Abs()
-		totalDec := parseZeroableCleanDecimal(get(row, "total (inclusive of fees and/or spread)", "total")).Abs()
+		spotRaw := get(row, "spot price at transaction", "price at transaction")
+		subRaw := get(row, "subtotal")
+		feeRaw := get(row, "fees and/or spread", "fees")
+		totRaw := get(row, "total (inclusive of fees and/or spread)", "total")
+
+		spotDec, err := parseOptionalCleanDecimal(spotRaw)
+		if err != nil || spotDec.IsNegative() {
+			return nil, domain.ValidationError("INVALID_SPOT_PRICE", fmt.Sprintf("row %d: invalid spot price", rowNum))
+		}
+		subDecRaw, err := parseOptionalCleanDecimal(subRaw)
+		if err != nil {
+			return nil, domain.ValidationError("INVALID_SUBTOTAL", fmt.Sprintf("row %d: invalid subtotal", rowNum))
+		}
+		subDec := subDecRaw.Abs()
+		feeDecRaw, err := parseOptionalCleanDecimal(feeRaw)
+		if err != nil {
+			return nil, domain.ValidationError("INVALID_FEE", fmt.Sprintf("row %d: invalid fee", rowNum))
+		}
+		feeDec := feeDecRaw.Abs()
+		totalDecRaw, err := parseOptionalCleanDecimal(totRaw)
+		if err != nil {
+			return nil, domain.ValidationError("INVALID_TOTAL", fmt.Sprintf("row %d: invalid total", rowNum))
+		}
+		totalDec := totalDecRaw.Abs()
+
+		// K31: When subtotal, fee, and total are all explicitly supplied for BUY/SELL, verify consistency.
+		if subRaw != "" && totRaw != "" && (kind == KindBuy || kind == KindRecurringBuy || kind == KindSell) {
+			var expectedTot money.Decimal
+			if kind == KindBuy || kind == KindRecurringBuy {
+				expectedTot, _ = subDec.Add(feeDec)
+			} else {
+				expectedTot, _ = subDec.Sub(feeDec)
+			}
+			diff, _ := expectedTot.Sub(totalDec)
+			if diff.Abs().Compare(money.MustParse("0.02")) > 0 {
+				return nil, domain.ValidationError("SETTLEMENT_MISMATCH",
+					fmt.Sprintf("row %d: subtotal/fee/total are inconsistent", rowNum))
+			}
+		}
 
 		// Derive missing subtotal or total deterministically in apd/v3.
 		if subDec.IsZero() && !spotDec.IsZero() {
@@ -157,9 +198,17 @@ func ParseCoinbaseCSV(raw []byte, filename string) ([]ExternalTransaction, error
 		}
 
 		notes := get(row, "notes")
-		status := TxStatusCompleted
-		if strings.EqualFold(get(row, "status"), "pending") {
+		statusRaw := strings.ToLower(strings.TrimSpace(get(row, "status")))
+		var status TxStatus
+		switch statusRaw {
+		case "", "completed", "complete", "filled", "settled":
+			status = TxStatusCompleted
+		case "pending", "processing", "waiting_for_clearing":
 			status = TxStatusPending
+		case "cancelled", "canceled", "failed", "expired", "rejected":
+			status = TxStatusCancelled
+		default:
+			return nil, domain.ValidationError("INVALID_COINBASE_STATUS", fmt.Sprintf("row %d: unsupported Coinbase status %q", rowNum, statusRaw))
 		}
 
 		tx := ExternalTransaction{
@@ -266,15 +315,11 @@ func parseCleanDecimal(s string) (money.Decimal, error) {
 	return money.ParseGermanOrISO(cleaned)
 }
 
-func parseZeroableCleanDecimal(s string) money.Decimal {
+func parseOptionalCleanDecimal(s string) (money.Decimal, error) {
 	if strings.TrimSpace(s) == "" {
-		return money.Zero()
+		return money.Zero(), nil
 	}
-	d, err := parseCleanDecimal(s)
-	if err != nil {
-		return money.Zero()
-	}
-	return d
+	return parseCleanDecimal(s)
 }
 
 func mustFormatAmount2(d money.Decimal) string {

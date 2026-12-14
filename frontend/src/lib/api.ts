@@ -519,9 +519,10 @@ export function useCreateSavedView() {
 export function useDeleteSavedView() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (id: string) =>
+    mutationFn: ({ id, version }: { id: string; version: number }) =>
       apiFetch<void>(`/api/v1/views/${encodeURIComponent(id)}`, {
         method: 'DELETE',
+        headers: { 'If-Match': `"${version}"` },
       }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['views'] });

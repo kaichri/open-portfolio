@@ -3,6 +3,8 @@ package imports
 import (
 	"context"
 	"database/sql"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -62,8 +64,8 @@ func (s *Service) UpsertCutoverPolicy(ctx context.Context, in UpsertCutoverPolic
 		return CutoverPolicy{}, domain.ValidationError("INVALID_POLICY_KEY", "policyKey is required")
 	}
 	cutover := strings.TrimSpace(in.CutoverDate)
-	if len(cutover) != 10 || cutover[4] != '-' || cutover[7] != '-' {
-		return CutoverPolicy{}, domain.ValidationError("INVALID_CUTOVER_DATE", "cutoverDate must be YYYY-MM-DD")
+	if _, err := domain.ParseISODate(cutover); err != nil {
+		return CutoverPolicy{}, domain.ValidationError("INVALID_CUTOVER_DATE", "cutoverDate must be a valid YYYY-MM-DD calendar date")
 	}
 	hist := strings.TrimSpace(in.HistoricalSource)
 	if hist == "" {
@@ -174,6 +176,13 @@ func (s *Service) GetMigrationPlan(ctx context.Context) (MigrationPlanResponse, 
 		conflictDetail = "Offene Überlappungskonflikte in der Importvorschau erfordern explizite Entscheidung (SKIP_AS_DUPLICATE oder IMPORT_AS_DISTINCT)."
 	}
 
+	backupStatus := "ACTION_REQUIRED"
+	backupDetail := "Noch kein verifiziertes VACUUM-INTO-Backup im konfigurierten Sicherungsverzeichnis gefunden. Vor einer Vollmigration muss zuerst ein Backup erstellt und verifiziert werden."
+	if s.hasVerifiedBackupBundle() {
+		backupStatus = "READY"
+		backupDetail = "Mindestens ein verifizierbares Backup-Bundle mit Manifest liegt im konfigurierten Sicherungsverzeichnis vor."
+	}
+
 	checklist := []MigrationChecklistItem{
 		{
 			ID:     "IN-02",
@@ -196,8 +205,8 @@ func (s *Service) GetMigrationPlan(ctx context.Context) (MigrationPlanResponse, 
 		{
 			ID:     "BACKUP",
 			Title:  "Atomares VACUUM-INTO-Backup vor Vollmigration verfügbar",
-			Status: "READY",
-			Detail: "Vor jeder historischen Übernahme steht ein verifizierter SQLite-Snapshot mit Integritäts-, FK- und SHA-256-Prüfung bereit.",
+			Status: backupStatus,
+			Detail: backupDetail,
 		},
 	}
 
@@ -209,4 +218,98 @@ func (s *Service) GetMigrationPlan(ctx context.Context) (MigrationPlanResponse, 
 		SourceCoverage:       coverage,
 		Checklist:            checklist,
 	}, nil
+}
+
+// resolveCutoverPolicyTx resolves the effective cutover date for (targetAccountID, historicalSource):
+// account-specific policy takes precedence over global (target_account_id IS NULL) policy (K25).
+// Conflicting policies at the same precedence level are rejected with AMBIGUOUS_CUTOVER_POLICY.
+func resolveCutoverPolicyTx(ctx context.Context, tx *sql.Tx, targetAccountID, historicalSource string) (string, error) {
+	// 1. Account-specific policies
+	specDates, err := listCutoverDatesTx(ctx, tx, `
+		SELECT DISTINCT cutover_date FROM source_cutover_policies
+		WHERE target_account_id = ? AND historical_source = ?
+	`, targetAccountID, historicalSource)
+	if err != nil {
+		return "", err
+	}
+	if len(specDates) > 1 {
+		return "", domain.ConflictError("AMBIGUOUS_CUTOVER_POLICY", "multiple conflicting account-specific cutover policies exist")
+	}
+	if len(specDates) == 1 {
+		return specDates[0], nil
+	}
+
+	// 2. Global (NULL target) policies scoped to the target account's provider (Flatex vs Coinbase) if known
+	var acctProvider string
+	_ = tx.QueryRowContext(ctx, `SELECT provider FROM accounts WHERE id = ?`, targetAccountID).Scan(&acctProvider)
+	var globalDates []string
+	if acctProvider == "FLATEX" {
+		globalDates, err = listCutoverDatesTx(ctx, tx, `
+			SELECT DISTINCT cutover_date FROM source_cutover_policies
+			WHERE target_account_id IS NULL AND historical_source = ? AND primary_source LIKE 'FLATEX%'
+		`, historicalSource)
+	} else if acctProvider == "COINBASE" {
+		globalDates, err = listCutoverDatesTx(ctx, tx, `
+			SELECT DISTINCT cutover_date FROM source_cutover_policies
+			WHERE target_account_id IS NULL AND historical_source = ? AND primary_source LIKE 'COINBASE%'
+		`, historicalSource)
+	}
+	if err != nil {
+		return "", err
+	}
+	if len(globalDates) == 0 {
+		globalDates, err = listCutoverDatesTx(ctx, tx, `
+			SELECT DISTINCT cutover_date FROM source_cutover_policies
+			WHERE target_account_id IS NULL AND historical_source = ?
+		`, historicalSource)
+		if err != nil {
+			return "", err
+		}
+	}
+	if len(globalDates) > 1 {
+		return "", domain.ConflictError("AMBIGUOUS_CUTOVER_POLICY", "multiple conflicting global cutover policies exist")
+	}
+	if len(globalDates) == 1 {
+		return globalDates[0], nil
+	}
+	return "", nil
+}
+
+func listCutoverDatesTx(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var d string
+		if err := rows.Scan(&d); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(d) != "" {
+			out = append(out, strings.TrimSpace(d))
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) hasVerifiedBackupBundle() bool {
+	if s.backupDir == "" {
+		return false
+	}
+	entries, err := os.ReadDir(s.backupDir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "openportfolio-backup-") {
+			continue
+		}
+		mPath := filepath.Join(s.backupDir, e.Name(), "manifest.json")
+		if st, err := os.Stat(mPath); err == nil && !st.IsDir() && st.Size() > 0 {
+			return true
+		}
+	}
+	return false
 }

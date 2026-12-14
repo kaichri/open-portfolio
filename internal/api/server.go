@@ -79,6 +79,7 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 	mdSvc := marketdata.NewService(store)
 	valEng := valuation.NewEngine(store, acctSvc, ledgerSvc, cbSvc, mdSvc)
 	impSvc := imports.NewService(store, acctSvc, ledgerSvc, extractor)
+	impSvc.SetBackupDir(cfg.BackupDir)
 	cbClient := cfg.CoinbaseClient
 	if cbClient == nil {
 		if env == "development" && cfg.SyntheticMode {
@@ -132,6 +133,7 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 	mux.HandleFunc("GET /api/v1/activities/{id}", s.handleGetActivity)
 	mux.HandleFunc("POST /api/v1/activities/{id}/revisions", s.handleReviseActivity)
 	mux.HandleFunc("POST /api/v1/transfers", s.handlePostTransfer)
+	mux.HandleFunc("POST /api/v1/transfers/{groupId}/revisions", s.handleReviseTransferGroup)
 	// Valuation, Performance, Allocation, Income, Credit & Market Data (M2b/M2c)
 	mux.HandleFunc("GET /api/v1/summary", s.handleGetSummary)
 	mux.HandleFunc("GET /api/v1/positions", s.handleListPositions)
@@ -313,34 +315,53 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, err)
 		return
 	}
+	w.Header().Set("ETag", `"`+strconv.FormatInt(v.Version, 10)+`"`)
 	writeJSON(w, http.StatusCreated, v)
 }
 
+func parseRequiredIfMatch(r *http.Request) (int64, error) {
+	raw := strings.TrimSpace(r.Header.Get("If-Match"))
+	if raw == "" {
+		return -1, domain.PreconditionError("MISSING_IF_MATCH", "If-Match header with current version is required")
+	}
+	if strings.HasPrefix(raw, "W/") {
+		raw = strings.TrimSpace(strings.TrimPrefix(raw, "W/"))
+	}
+	trimmed := strings.Trim(raw, `"`)
+	parsed, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil || parsed < 0 {
+		return -1, domain.PreconditionError("INVALID_IF_MATCH", "If-Match must contain a non-negative numeric version")
+	}
+	return parsed, nil
+}
+
 func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
+	expectedVer, err := parseRequiredIfMatch(r)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
 	var in account.UpdateSavedViewInput
 	if err := decodeJSON(r, &in); err != nil {
 		writeDomainError(w, r, err)
 		return
-	}
-	expectedVer := int64(-1)
-	if ifMatch := strings.Trim(strings.TrimSpace(r.Header.Get("If-Match")), `"`); ifMatch != "" {
-		parsed, err := strconv.ParseInt(ifMatch, 10, 64)
-		if err != nil {
-			writeDomainError(w, r, domain.ValidationError("INVALID_IF_MATCH", "If-Match must contain numeric version"))
-			return
-		}
-		expectedVer = parsed
 	}
 	v, err := s.accounts.UpdateSavedView(r.Context(), r.PathValue("id"), expectedVer, in)
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
 	}
+	w.Header().Set("ETag", `"`+strconv.FormatInt(v.Version, 10)+`"`)
 	writeJSON(w, http.StatusOK, v)
 }
 
 func (s *Server) handleDeleteView(w http.ResponseWriter, r *http.Request) {
-	if err := s.accounts.DeleteSavedView(r.Context(), r.PathValue("id")); err != nil {
+	expectedVer, err := parseRequiredIfMatch(r)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	if err := s.accounts.DeleteSavedView(r.Context(), r.PathValue("id"), expectedVer); err != nil {
 		writeDomainError(w, r, err)
 		return
 	}
@@ -446,23 +467,78 @@ func (s *Server) handleAssignCollateral(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleListActivities(w http.ResponseWriter, r *http.Request) {
-	acctID := r.URL.Query().Get("accountId")
-	rawScope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	q := r.URL.Query()
+	acctID := strings.TrimSpace(q.Get("accountId"))
+	instID := strings.TrimSpace(q.Get("instrumentId"))
+	fromDate := strings.TrimSpace(q.Get("from"))
+	toDate := strings.TrimSpace(q.Get("to"))
+	if fromDate != "" {
+		t, err := domain.ParseISODate(fromDate)
+		if err != nil {
+			writeDomainError(w, r, err)
+			return
+		}
+		fromDate = t.Format("2006-01-02")
+	}
+	if toDate != "" {
+		t, err := domain.ParseISODate(toDate)
+		if err != nil {
+			writeDomainError(w, r, err)
+			return
+		}
+		toDate = t.Format("2006-01-02")
+	}
+	if fromDate != "" && toDate != "" {
+		if _, _, err := domain.ValidateDateRange(fromDate, toDate); err != nil {
+			writeDomainError(w, r, err)
+			return
+		}
+	}
+
+	rawScope := strings.TrimSpace(q.Get("scope"))
 	scope := strings.ToLower(rawScope)
-	var viewAcctSet map[string]bool
-	if strings.HasPrefix(scope, "view:") {
+	filter := ledger.ActivityFilter{
+		AccountID:    acctID,
+		InstrumentID: instID,
+		From:         fromDate,
+		To:           toDate,
+	}
+	switch {
+	case scope == "flatex":
+		filter.Provider = string(account.ProviderFlatex)
+	case scope == "coinbase":
+		filter.Provider = string(account.ProviderCoinbase)
+	case strings.HasPrefix(scope, "view:"):
 		sv, err := s.accounts.GetSavedView(r.Context(), rawScope[5:])
 		if err != nil {
 			writeDomainError(w, r, err)
 			return
 		}
-		viewAcctSet = map[string]bool{}
-		for _, aid := range sv.AccountIDs {
-			viewAcctSet[aid] = true
+		if len(sv.AccountIDs) == 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+			return
 		}
+		filter.AccountIDs = sv.AccountIDs
 	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	items, err := s.ledger.ListActivities(r.Context(), acctID, limit)
+
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		v, err := strconv.Atoi(rawLimit)
+		if err != nil || v < 0 {
+			writeDomainError(w, r, domain.ValidationError("INVALID_LIMIT", "limit must be a non-negative integer"))
+			return
+		}
+		filter.Limit = v
+	}
+	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
+		v, err := strconv.Atoi(rawOffset)
+		if err != nil || v < 0 {
+			writeDomainError(w, r, domain.ValidationError("INVALID_OFFSET", "offset must be a non-negative integer"))
+			return
+		}
+		filter.Offset = v
+	}
+
+	items, err := s.ledger.ListActivitiesFiltered(r.Context(), filter)
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -488,15 +564,6 @@ func (s *Server) handleListActivities(w http.ResponseWriter, r *http.Request) {
 	out := make([]enrichedActivity, 0, len(items))
 	for _, ev := range items {
 		a := acctByID[ev.PrimaryAccountID]
-		if scope == "flatex" && a.Provider != account.ProviderFlatex {
-			continue
-		}
-		if scope == "coinbase" && a.Provider != account.ProviderCoinbase {
-			continue
-		}
-		if viewAcctSet != nil && !viewAcctSet[ev.PrimaryAccountID] {
-			continue
-		}
 		ea := enrichedActivity{
 			Event:       ev,
 			AccountName: a.Name,
@@ -565,17 +632,78 @@ func (s *Server) handlePostTransfer(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, err)
 		return
 	}
-	res, err := s.ledger.PostTransfer(r.Context(), in)
+	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	res, replayed, err := s.ledger.PostTransferWithIdempotency(r.Context(), in, idemKey)
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, res)
+	status := http.StatusCreated
+	if replayed {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, res)
+}
+
+func (s *Server) handleReviseTransferGroup(w http.ResponseWriter, r *http.Request) {
+	var in ledger.TransferGroupRevisionInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	res, _, err := s.ledger.ReverseOrReplaceTransferGroup(r.Context(), r.PathValue("groupId"), in, idemKey)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func validateOptionalAsOf(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	t, err := domain.ParseISODate(raw)
+	if err != nil {
+		return "", err
+	}
+	return t.Format("2006-01-02"), nil
+}
+
+func validateOptionalRange(rawFrom, rawTo string) (string, string, error) {
+	rawFrom = strings.TrimSpace(rawFrom)
+	rawTo = strings.TrimSpace(rawTo)
+	if rawFrom != "" {
+		t, err := domain.ParseISODate(rawFrom)
+		if err != nil {
+			return "", "", err
+		}
+		rawFrom = t.Format("2006-01-02")
+	}
+	if rawTo != "" {
+		t, err := domain.ParseISODate(rawTo)
+		if err != nil {
+			return "", "", err
+		}
+		rawTo = t.Format("2006-01-02")
+	}
+	if rawFrom != "" && rawTo != "" {
+		if _, _, err := domain.ValidateDateRange(rawFrom, rawTo); err != nil {
+			return "", "", err
+		}
+	}
+	return rawFrom, rawTo, nil
 }
 
 func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
 	scope := r.URL.Query().Get("scope")
-	asOf := r.URL.Query().Get("asOf")
+	asOf, err := validateOptionalAsOf(r.URL.Query().Get("asOf"))
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
 	_, summary, err := s.valuation.EvaluatePositions(r.Context(), scope, asOf)
 	if err != nil {
 		writeDomainError(w, r, err)
@@ -586,7 +714,11 @@ func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListPositions(w http.ResponseWriter, r *http.Request) {
 	scope := r.URL.Query().Get("scope")
-	asOf := r.URL.Query().Get("asOf")
+	asOf, err := validateOptionalAsOf(r.URL.Query().Get("asOf"))
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
 	acctID := r.URL.Query().Get("accountId")
 	if acctID != "" && scope == "" {
 		items, err := s.costbasis.ListPositions(r.Context(), acctID)
@@ -617,7 +749,11 @@ func (s *Server) handleListPositions(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetPositionDetail(w http.ResponseWriter, r *http.Request) {
 	scope := r.URL.Query().Get("scope")
-	asOf := r.URL.Query().Get("asOf")
+	asOf, err := validateOptionalAsOf(r.URL.Query().Get("asOf"))
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
 	instID := r.PathValue("instrumentId")
 
 	items, summary, err := s.valuation.EvaluatePositions(r.Context(), scope, asOf)
@@ -649,16 +785,10 @@ func (s *Server) handleGetPositionDetail(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	quotes, _ := s.marketdata.ListPriceSeries(r.Context(), instID, "2020-01-01", summary.AsOf)
-	acts, _ := s.ledger.ListActivities(r.Context(), "", 200)
-	var instActs []ledger.Event
-	for _, ev := range acts {
-		for _, l := range ev.Legs {
-			if l.InstrumentID != nil && *l.InstrumentID == instID {
-				instActs = append(instActs, ev)
-				break
-			}
-		}
-	}
+	instActs, _ := s.ledger.ListActivitiesFiltered(r.Context(), ledger.ActivityFilter{
+		InstrumentID: instID,
+		Limit:        200,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"position":   found,
 		"asOf":       summary.AsOf,
@@ -669,8 +799,11 @@ func (s *Server) handleGetPositionDetail(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleGetPerformance(w http.ResponseWriter, r *http.Request) {
 	scope := r.URL.Query().Get("scope")
-	fromDate := r.URL.Query().Get("from")
-	toDate := r.URL.Query().Get("to")
+	fromDate, toDate, err := validateOptionalRange(r.URL.Query().Get("from"), r.URL.Query().Get("to"))
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
 	res, err := s.valuation.GetPerformance(r.Context(), scope, fromDate, toDate)
 	if err != nil {
 		writeDomainError(w, r, err)
@@ -681,7 +814,11 @@ func (s *Server) handleGetPerformance(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetAllocation(w http.ResponseWriter, r *http.Request) {
 	scope := r.URL.Query().Get("scope")
-	asOf := r.URL.Query().Get("asOf")
+	asOf, err := validateOptionalAsOf(r.URL.Query().Get("asOf"))
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
 	res, err := s.valuation.GetAllocation(r.Context(), scope, asOf)
 	if err != nil {
 		writeDomainError(w, r, err)
@@ -702,7 +839,11 @@ func (s *Server) handleGetIncome(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetCredit(w http.ResponseWriter, r *http.Request) {
 	scope := r.URL.Query().Get("scope")
-	asOf := r.URL.Query().Get("asOf")
+	asOf, err := validateOptionalAsOf(r.URL.Query().Get("asOf"))
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
 	res, err := s.valuation.GetCreditDetail(r.Context(), scope, asOf)
 	if err != nil {
 		writeDomainError(w, r, err)

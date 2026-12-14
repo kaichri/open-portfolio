@@ -155,8 +155,8 @@ export function AppShell({
     onScopeChange(`view:${created.id}`);
   };
 
-  const handleDeleteView = async (id: string) => {
-    await deleteViewMut.mutateAsync(id);
+  const handleDeleteView = async (id: string, version: number) => {
+    await deleteViewMut.mutateAsync({ id, version });
     if (scope === `view:${id}`) {
       onScopeChange('all');
     }
@@ -245,7 +245,7 @@ export function AppShell({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleDeleteView(sv.id)}
+                      onClick={() => void handleDeleteView(sv.id, sv.version)}
                       aria-label={`Ansicht ${sv.name} löschen`}
                       className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-[var(--op-muted)] opacity-0 transition-opacity hover:bg-[var(--op-negative-soft)] hover:text-[var(--op-negative)] focus:opacity-100 group-hover:opacity-100"
                     >

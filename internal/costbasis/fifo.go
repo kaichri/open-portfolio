@@ -9,7 +9,6 @@ import (
 	"dev.openportfolio/app/internal/db"
 	"dev.openportfolio/app/internal/domain"
 	"dev.openportfolio/app/internal/money"
-	"github.com/google/uuid"
 )
 
 const RuleVersionFIFO = "FIFO_V1"
@@ -42,17 +41,17 @@ type RealizedPnL struct {
 }
 
 type PositionSummary struct {
-	AccountID         string `json:"accountId"`
-	InstrumentID      string `json:"instrumentId"`
-	InstrumentName    string `json:"instrumentName"`
-	ISIN              string `json:"isin,omitempty"`
-	AssetClass        string `json:"assetClass"`
-	Quantity          string `json:"quantity"`
-	CostBasisEUR      string `json:"costBasisEur"`
-	AverageUnitCost   string `json:"averageUnitCostEur"`
-	RealizedPnLEUR    string `json:"realizedPnlEur"`
-	RuleVersion       string `json:"ruleVersion"`
-	OpenLotCount      int    `json:"openLotCount"`
+	AccountID       string `json:"accountId"`
+	InstrumentID    string `json:"instrumentId"`
+	InstrumentName  string `json:"instrumentName"`
+	ISIN            string `json:"isin,omitempty"`
+	AssetClass      string `json:"assetClass"`
+	Quantity        string `json:"quantity"`
+	CostBasisEUR    string `json:"costBasisEur"`
+	AverageUnitCost string `json:"averageUnitCostEur"`
+	RealizedPnLEUR  string `json:"realizedPnlEur"`
+	RuleVersion     string `json:"ruleVersion"`
+	OpenLotCount    int    `json:"openLotCount"`
 }
 
 type Service struct {
@@ -75,31 +74,40 @@ type openLotState struct {
 }
 
 type activePositionEvent struct {
-	eventID   string
-	eventType string
-	tradeDate string
-	qty       money.Decimal
-	grossEUR  money.Decimal
-	feesEUR   money.Decimal
+	eventID         string
+	eventType       string
+	tradeDate       string
+	transferGroupID sql.NullString
+	legCurrency     string
+	qty             money.Decimal
+	grossEUR        money.Decimal
+	feesEUR         money.Decimal
+}
+
+type acctInstKey struct {
+	accountID    string
+	instrumentID string
 }
 
 // RebuildAccountInstrumentTx deterministically rebuilds FIFO_V1 cost_basis_lots and realized_pnl_entries
 // for the given (accountID, instrumentID) from all active POSTED ledger events inside the caller's transaction.
+// Paired depot-to-depot position transfers (TRANSFER_OUT -> TRANSFER_IN) preserve original lot acquisition dates
+// and exact FIFO cost basis via lot_transfer_carryovers and automatically rebuild downstream depots (K20 / R14).
 func RebuildAccountInstrumentTx(ctx context.Context, tx *sql.Tx, accountID, instrumentID string) error {
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM cost_basis_lots WHERE account_id = ? AND instrument_id = ? AND rule_version = ?
-	`, accountID, instrumentID, RuleVersionFIFO); err != nil {
-		return fmt.Errorf("clear cost_basis_lots: %w", err)
+	visited := map[acctInstKey]bool{}
+	return rebuildAccountInstrumentRecursive(ctx, tx, accountID, instrumentID, visited)
+}
+
+func rebuildAccountInstrumentRecursive(ctx context.Context, tx *sql.Tx, accountID, instrumentID string, visited map[acctInstKey]bool) error {
+	key := acctInstKey{accountID: accountID, instrumentID: instrumentID}
+	if visited[key] {
+		return nil
 	}
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM realized_pnl_entries WHERE account_id = ? AND instrument_id = ? AND rule_version = ?
-	`, accountID, instrumentID, RuleVersionFIFO); err != nil {
-		return fmt.Errorf("clear realized_pnl_entries: %w", err)
-	}
+	visited[key] = true
 
 	// Deterministic chronological order over active (non-reversed) position-affecting events.
 	rows, err := tx.QueryContext(ctx, `
-		SELECT e.id, e.event_type, e.trade_date, l.quantity, l.amount
+		SELECT e.id, e.event_type, e.trade_date, e.transfer_group_id, l.currency, l.quantity, l.amount
 		FROM ledger_events e
 		JOIN ledger_legs l ON l.event_id = e.id
 		WHERE e.status = 'POSTED'
@@ -107,7 +115,7 @@ func RebuildAccountInstrumentTx(ctx context.Context, tx *sql.Tx, accountID, inst
 		  AND l.leg_role = 'POSITION'
 		  AND l.account_id = ?
 		  AND l.instrument_id = ?
-		ORDER BY e.trade_date ASC, e.created_at ASC, e.id ASC
+		ORDER BY e.trade_date ASC, e.created_at ASC, e.id ASC, l.id ASC
 	`, accountID, instrumentID)
 	if err != nil {
 		return fmt.Errorf("query active position events: %w", err)
@@ -115,8 +123,9 @@ func RebuildAccountInstrumentTx(ctx context.Context, tx *sql.Tx, accountID, inst
 
 	var events []activePositionEvent
 	for rows.Next() {
-		var evID, evType, tradeDate, qtyStr, amtStr string
-		if err := rows.Scan(&evID, &evType, &tradeDate, &qtyStr, &amtStr); err != nil {
+		var evID, evType, tradeDate, legCcy, qtyStr, amtStr string
+		var tgID sql.NullString
+		if err := rows.Scan(&evID, &evType, &tradeDate, &tgID, &legCcy, &qtyStr, &amtStr); err != nil {
 			rows.Close()
 			return err
 		}
@@ -131,23 +140,71 @@ func RebuildAccountInstrumentTx(ctx context.Context, tx *sql.Tx, accountID, inst
 			return err
 		}
 		events = append(events, activePositionEvent{
-			eventID:   evID,
-			eventType: evType,
-			tradeDate: tradeDate,
-			qty:       qty,
-			grossEUR:  gross.Abs(),
-			feesEUR:   money.Zero(),
+			eventID:         evID,
+			eventType:       evType,
+			tradeDate:       tradeDate,
+			transferGroupID: tgID,
+			legCurrency:     legCcy,
+			qty:             qty,
+			grossEUR:        gross.Abs(),
+			feesEUR:         money.Zero(),
 		})
 	}
 	if err := rows.Close(); err != nil {
 		return err
 	}
 
-	// Fetch exact FEE legs for each event using Go Decimal arithmetic (never SQL SUM).
+	// K20: Before consuming any paired TRANSFER_IN, ensure upstream TRANSFER_OUT account has already
+	// populated lot_transfer_carryovers for this transfer group.
+	for _, ev := range events {
+		if ev.eventType == "TRANSFER_IN" && ev.transferGroupID.Valid && ev.transferGroupID.String != "" {
+			var fromAcctID string
+			err := tx.QueryRowContext(ctx, `
+				SELECT l.account_id
+				FROM ledger_events e
+				JOIN ledger_legs l ON l.event_id = e.id
+				WHERE e.status = 'POSTED'
+				  AND e.event_type = 'TRANSFER_OUT'
+				  AND e.transfer_group_id = ?
+				  AND l.leg_role = 'POSITION'
+				  AND l.instrument_id = ?
+				LIMIT 1
+			`, ev.transferGroupID.String, instrumentID).Scan(&fromAcctID)
+			if err == nil && fromAcctID != "" && fromAcctID != accountID {
+				upstreamKey := acctInstKey{accountID: fromAcctID, instrumentID: instrumentID}
+				if !visited[upstreamKey] {
+					if err := rebuildAccountInstrumentRecursive(ctx, tx, fromAcctID, instrumentID, visited); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM cost_basis_lots WHERE account_id = ? AND instrument_id = ? AND rule_version = ?
+	`, accountID, instrumentID, RuleVersionFIFO); err != nil {
+		return fmt.Errorf("clear cost_basis_lots: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM realized_pnl_entries WHERE account_id = ? AND instrument_id = ? AND rule_version = ?
+	`, accountID, instrumentID, RuleVersionFIFO); err != nil {
+		return fmt.Errorf("clear realized_pnl_entries: %w", err)
+	}
+	// Clear prior outbound transfer carryovers from this (account, instrument) before recomputing them.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM lot_transfer_carryovers WHERE from_account_id = ? AND instrument_id = ?
+	`, accountID, instrumentID); err != nil {
+		return fmt.Errorf("clear lot_transfer_carryovers: %w", err)
+	}
+
+	// Fetch exact FEE legs for each event scoped to matching currency (never leaking cross-currency fees, K20).
 	for i := range events {
 		feeRows, err := tx.QueryContext(ctx, `
-			SELECT amount FROM ledger_legs WHERE event_id = ? AND leg_role = 'FEE'
-		`, events[i].eventID)
+			SELECT amount FROM ledger_legs
+			WHERE event_id = ? AND leg_role = 'FEE' AND currency = ?
+			ORDER BY id ASC
+		`, events[i].eventID, events[i].legCurrency)
 		if err != nil {
 			return fmt.Errorf("query fee legs: %w", err)
 		}
@@ -176,7 +233,11 @@ func RebuildAccountInstrumentTx(ctx context.Context, tx *sql.Tx, accountID, inst
 	}
 
 	var lots []*openLotState
+	var downstreamRebuilds []acctInstKey
+	downstreamSeen := map[acctInstKey]bool{}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
+	lotSeq := 0
+	pnlSeq := 0
 
 	for _, ev := range events {
 		effective := ev.eventType
@@ -189,13 +250,106 @@ func RebuildAccountInstrumentTx(ctx context.Context, tx *sql.Tx, accountID, inst
 		}
 
 		switch effective {
-		case "BUY", "DIVIDEND", "SWAP_ACQUIRE", "TRANSFER_IN":
+		case "TRANSFER_IN":
 			if !ev.qty.IsPositive() {
 				return domain.ValidationError("INVALID_ACQUIRE_QTY", "acquiring position quantity must be positive")
 			}
-			// Acquisition cost:
-			// - BUY adds acquisition fees (M0 contract).
-			// - SWAP_ACQUIRE / DIVIDEND (staking reward) / TRANSFER_IN use exact fair/net EUR value without double-counting swap disposal fees.
+			// K20 / R14: If this TRANSFER_IN is paired with an internal TRANSFER_OUT, carry over exact original lots!
+			loadedCarryover := false
+			if ev.transferGroupID.Valid && ev.transferGroupID.String != "" {
+				cRows, err := tx.QueryContext(ctx, `
+					SELECT acquired_date, quantity, cost_eur, unit_cost_eur
+					FROM lot_transfer_carryovers
+					WHERE in_event_id = ?
+					ORDER BY seq_index ASC
+				`, ev.eventID)
+				if err != nil {
+					return fmt.Errorf("query lot_transfer_carryovers: %w", err)
+				}
+				var carriedQty money.Decimal = money.Zero()
+				var carried []*openLotState
+				for cRows.Next() {
+					var acqDate, qStr, cStr, uStr string
+					if err := cRows.Scan(&acqDate, &qStr, &cStr, &uStr); err != nil {
+						cRows.Close()
+						return err
+					}
+					qDec, err := money.Parse(qStr)
+					if err != nil {
+						cRows.Close()
+						return err
+					}
+					cDec, err := money.Parse(cStr)
+					if err != nil {
+						cRows.Close()
+						return err
+					}
+					uDec, err := money.Parse(uStr)
+					if err != nil {
+						cRows.Close()
+						return err
+					}
+					lotSeq++
+					carried = append(carried, &openLotState{
+						id:           fmt.Sprintf("%s:%s:%s:%06d", accountID, instrumentID, ev.eventID, lotSeq),
+						eventID:      ev.eventID,
+						acquiredDate: acqDate,
+						initialQty:   qDec,
+						remainingQty: qDec,
+						initialCost:  cDec,
+						remainingCst: cDec,
+						unitCost:     uDec,
+					})
+					carriedQty, err = carriedQty.Add(qDec)
+					if err != nil {
+						cRows.Close()
+						return err
+					}
+				}
+				if err := cRows.Close(); err != nil {
+					return err
+				}
+				if len(carried) > 0 {
+					if !carriedQty.Equal(ev.qty) {
+						return domain.ValidationError("TRANSFER_CARRYOVER_QTY_MISMATCH",
+							fmt.Sprintf("transferred lot quantity %s does not match TRANSFER_IN quantity %s",
+								carriedQty.CanonicalString(), ev.qty.CanonicalString()))
+					}
+					lots = append(lots, carried...)
+					loadedCarryover = true
+				}
+			}
+			if !loadedCarryover {
+				// External unlinked TRANSFER_IN (e.g. external Coinbase wallet deposit): use leg's fair cost basis.
+				totalCost, err := ev.grossEUR.Quantize(money.ScaleAmount)
+				if err != nil {
+					return err
+				}
+				unitCost, err := totalCost.Div(ev.qty)
+				if err != nil {
+					return err
+				}
+				unitCost, err = unitCost.Quantize(money.ScalePrice)
+				if err != nil {
+					return err
+				}
+				lotSeq++
+				lots = append(lots, &openLotState{
+					id:           fmt.Sprintf("%s:%s:%s:%06d", accountID, instrumentID, ev.eventID, lotSeq),
+					eventID:      ev.eventID,
+					acquiredDate: ev.tradeDate,
+					initialQty:   ev.qty,
+					remainingQty: ev.qty,
+					initialCost:  totalCost,
+					remainingCst: totalCost,
+					unitCost:     unitCost,
+				})
+			}
+
+		case "BUY", "DIVIDEND", "SWAP_ACQUIRE":
+			if !ev.qty.IsPositive() {
+				return domain.ValidationError("INVALID_ACQUIRE_QTY", "acquiring position quantity must be positive")
+			}
 			totalCost := ev.grossEUR
 			if effective == "BUY" {
 				var err error
@@ -216,8 +370,9 @@ func RebuildAccountInstrumentTx(ctx context.Context, tx *sql.Tx, accountID, inst
 			if err != nil {
 				return err
 			}
+			lotSeq++
 			lots = append(lots, &openLotState{
-				id:           uuid.NewString(),
+				id:           fmt.Sprintf("%s:%s:%s:%06d", accountID, instrumentID, ev.eventID, lotSeq),
 				eventID:      ev.eventID,
 				acquiredDate: ev.tradeDate,
 				initialQty:   ev.qty,
@@ -234,6 +389,14 @@ func RebuildAccountInstrumentTx(ctx context.Context, tx *sql.Tx, accountID, inst
 			}
 			toConsume := sellQty
 			consumedCost := money.Zero()
+
+			type transferSlice struct {
+				acquiredDate string
+				qty          money.Decimal
+				cost         money.Decimal
+				unitCost     money.Decimal
+			}
+			var slices []transferSlice
 
 			for _, lot := range lots {
 				if toConsume.IsZero() {
@@ -272,6 +435,22 @@ func RebuildAccountInstrumentTx(ctx context.Context, tx *sql.Tx, accountID, inst
 						return err
 					}
 				}
+				if effective == "TRANSFER_OUT" {
+					uCost := lot.unitCost
+					if takeQty.IsPositive() {
+						if uc, err := takeCost.Div(takeQty); err == nil {
+							if uq, err := uc.Quantize(money.ScalePrice); err == nil {
+								uCost = uq
+							}
+						}
+					}
+					slices = append(slices, transferSlice{
+						acquiredDate: lot.acquiredDate,
+						qty:          takeQty,
+						cost:         takeCost,
+						unitCost:     uCost,
+					})
+				}
 				consumedCost, err = consumedCost.Add(takeCost)
 				if err != nil {
 					return err
@@ -288,6 +467,54 @@ func RebuildAccountInstrumentTx(ctx context.Context, tx *sql.Tx, accountID, inst
 			}
 
 			if effective == "TRANSFER_OUT" {
+				// K20 / R14: Persist carried-over FIFO lot slices for paired TRANSFER_IN and schedule downstream rebuild!
+				if ev.transferGroupID.Valid && ev.transferGroupID.String != "" {
+					var inEventID, toAcctID string
+					err := tx.QueryRowContext(ctx, `
+						SELECT e.id, l.account_id
+						FROM ledger_events e
+						JOIN ledger_legs l ON l.event_id = e.id
+						WHERE e.status = 'POSTED'
+						  AND e.event_type = 'TRANSFER_IN'
+						  AND e.transfer_group_id = ?
+						  AND l.leg_role = 'POSITION'
+						  AND l.instrument_id = ?
+						LIMIT 1
+					`, ev.transferGroupID.String, instrumentID).Scan(&inEventID, &toAcctID)
+					if err == nil && inEventID != "" && toAcctID != "" {
+						for idx, sl := range slices {
+							qStr, err := sl.qty.FormatQuantity12()
+							if err != nil {
+								return err
+							}
+							cStr, err := sl.cost.FormatAmount4()
+							if err != nil {
+								return err
+							}
+							uStr, err := sl.unitCost.FormatPrice8()
+							if err != nil {
+								return err
+							}
+							coID := fmt.Sprintf("%s:%s:%06d", ev.eventID, inEventID, idx)
+							if _, err := tx.ExecContext(ctx, `
+								INSERT INTO lot_transfer_carryovers (
+									id, transfer_group_id, out_event_id, in_event_id,
+									from_account_id, to_account_id, instrument_id,
+									seq_index, acquired_date, quantity, cost_eur, unit_cost_eur, created_at
+								) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+							`, coID, ev.transferGroupID.String, ev.eventID, inEventID,
+								accountID, toAcctID, instrumentID,
+								idx, sl.acquiredDate, qStr, cStr, uStr, now); err != nil {
+								return fmt.Errorf("insert lot_transfer_carryovers: %w", err)
+							}
+						}
+						dk := acctInstKey{accountID: toAcctID, instrumentID: instrumentID}
+						if toAcctID != accountID && !downstreamSeen[dk] {
+							downstreamSeen[dk] = true
+							downstreamRebuilds = append(downstreamRebuilds, dk)
+						}
+					}
+				}
 				// Pure self-transfer reduces lots without creating a realized gain/loss entry.
 				continue
 			}
@@ -331,12 +558,14 @@ func RebuildAccountInstrumentTx(ctx context.Context, tx *sql.Tx, accountID, inst
 				return err
 			}
 
+			pnlSeq++
+			pnlID := fmt.Sprintf("%s:%s:%s:%06d", accountID, instrumentID, ev.eventID, pnlSeq)
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO realized_pnl_entries (
 					id, account_id, instrument_id, sell_event_id, rule_version,
 					trade_date, quantity_sold, net_proceeds_eur, cost_basis_eur, realized_pnl_eur, created_at
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			`, uuid.NewString(), accountID, instrumentID, ev.eventID, RuleVersionFIFO,
+			`, pnlID, accountID, instrumentID, ev.eventID, RuleVersionFIFO,
 				ev.tradeDate, qtyStr, procStr, costStr, pnlStr, now); err != nil {
 				return fmt.Errorf("insert realized_pnl_entries: %w", err)
 			}
@@ -375,6 +604,16 @@ func RebuildAccountInstrumentTx(ctx context.Context, tx *sql.Tx, accountID, inst
 			return fmt.Errorf("insert cost_basis_lots: %w", err)
 		}
 	}
+
+	// Propagate lot carryovers to downstream depots if this account had outbound position transfers!
+	for _, dk := range downstreamRebuilds {
+		// Allow re-visiting downstream if it was not yet rebuilt after our updated carryovers.
+		if !visited[dk] {
+			if err := rebuildAccountInstrumentRecursive(ctx, tx, dk.accountID, dk.instrumentID, visited); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -385,7 +624,7 @@ func (s *Service) ListLots(ctx context.Context, accountID, instrumentID string) 
 		       initial_cost_eur, remaining_cost_eur, unit_cost_eur
 		FROM cost_basis_lots
 		WHERE account_id = ? AND instrument_id = ?
-		ORDER BY acquired_date ASC, id ASC
+		ORDER BY acquired_date ASC, source_event_id ASC, id ASC
 	`, accountID, instrumentID)
 	if err != nil {
 		return nil, err
@@ -410,7 +649,7 @@ func (s *Service) ListRealizedPnL(ctx context.Context, accountID, instrumentID s
 		       trade_date, quantity_sold, net_proceeds_eur, cost_basis_eur, realized_pnl_eur
 		FROM realized_pnl_entries
 		WHERE account_id = ? AND instrument_id = ?
-		ORDER BY trade_date ASC, id ASC
+		ORDER BY trade_date ASC, sell_event_id ASC, id ASC
 	`, accountID, instrumentID)
 	if err != nil {
 		return nil, err
@@ -441,7 +680,7 @@ func (s *Service) ListPositions(ctx context.Context, accountID string) ([]Positi
 		query += " WHERE l.account_id = ?"
 		args = append(args, accountID)
 	}
-	query += " ORDER BY l.account_id ASC, l.instrument_id ASC, l.acquired_date ASC"
+	query += " ORDER BY l.account_id ASC, l.instrument_id ASC, l.acquired_date ASC, l.id ASC"
 
 	rows, err := s.store.ReadDB().QueryContext(ctx, query, args...)
 	if err != nil {

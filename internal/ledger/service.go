@@ -159,6 +159,28 @@ type TransferResult struct {
 	IncomingEvent   Event  `json:"incomingEvent"`
 }
 
+type TransferGroupRevisionInput struct {
+	Reason      string         `json:"reason"`
+	Replacement *TransferInput `json:"replacement,omitempty"`
+}
+
+type TransferGroupRevisionResult struct {
+	OriginalTransferGroupID string          `json:"originalTransferGroupId"`
+	ReversalEvents          []Event         `json:"reversalEvents"`
+	ReplacementTransfer     *TransferResult `json:"replacementTransfer,omitempty"`
+}
+
+type ActivityFilter struct {
+	AccountID    string
+	AccountIDs   []string
+	Provider     string
+	InstrumentID string
+	From         string
+	To           string
+	Limit        int
+	Offset       int
+}
+
 type RevisionInput struct {
 	Reason      string          `json:"reason"`
 	Replacement *PostEventInput `json:"replacement,omitempty"`
@@ -223,29 +245,63 @@ func (s *Service) PostEvent(ctx context.Context, in PostEventInput, idempotencyK
 
 // PostEventTx validates all accounting invariants, inserts event + legs, and rebuilds affected FIFO lots.
 func (s *Service) PostEventTx(ctx context.Context, tx *sql.Tx, in PostEventInput) (Event, error) {
-	return s.postEventTx(ctx, tx, in, true)
+	return s.postEventTx(ctx, tx, in, true, false)
 }
 
-func (s *Service) postEventTx(ctx context.Context, tx *sql.Tx, in PostEventInput, rebuildFIFO bool) (Event, error) {
+func (s *Service) postEventTx(ctx context.Context, tx *sql.Tx, in PostEventInput, rebuildFIFO bool, internalCall bool) (Event, error) {
 	if len(in.Legs) == 0 {
 		return Event{}, domain.ValidationError("EMPTY_LEGS", "ledger event requires at least one leg")
 	}
-	if strings.TrimSpace(in.TradeDate) == "" {
-		return Event{}, domain.ValidationError("MISSING_TRADE_DATE", "tradeDate is required")
+	if !isAllowedEventType(in.EventType) {
+		return Event{}, domain.ValidationError("INVALID_EVENT_TYPE", "unsupported or unknown ledger eventType")
 	}
-	if strings.TrimSpace(in.PrimaryAccountID) == "" {
-		return Event{}, domain.ValidationError("MISSING_ACCOUNT", "primaryAccountId is required")
+	if in.EventType == EventSplit {
+		return Event{}, domain.ValidationError("UNSUPPORTED_EVENT_TYPE", "SPLIT corporate actions are not yet supported in M4.1")
+	}
+	if in.EventType == EventReversal && !internalCall {
+		return Event{}, domain.ValidationError("INTERNAL_EVENT_TYPE", "REVERSAL events can only be created via revision endpoints")
+	}
+	if in.EventType == EventTransfer {
+		return Event{}, domain.ValidationError("INVALID_EVENT_TYPE", "use PostTransfer (paired TRANSFER_OUT/TRANSFER_IN) for internal transfers")
+	}
+	if !internalCall && in.ReversesEventID != nil {
+		return Event{}, domain.ValidationError("INTERNAL_FIELD_FORBIDDEN", "reversesEventId is managed internally by the ledger")
+	}
+
+	tradeDate := strings.TrimSpace(in.TradeDate)
+	if _, err := domain.ParseISODate(tradeDate); err != nil {
+		return Event{}, domain.ValidationError("INVALID_TRADE_DATE", "tradeDate must be a valid YYYY-MM-DD calendar date")
 	}
 	bookingDate := strings.TrimSpace(in.BookingDate)
 	if bookingDate == "" {
-		bookingDate = in.TradeDate
+		bookingDate = tradeDate
+	} else if _, err := domain.ParseISODate(bookingDate); err != nil {
+		return Event{}, domain.ValidationError("INVALID_BOOKING_DATE", "bookingDate must be a valid YYYY-MM-DD calendar date")
+	}
+	if in.ValueDate != nil && strings.TrimSpace(*in.ValueDate) != "" {
+		vd := strings.TrimSpace(*in.ValueDate)
+		if _, err := domain.ParseISODate(vd); err != nil {
+			return Event{}, domain.ValidationError("INVALID_VALUE_DATE", "valueDate must be a valid YYYY-MM-DD calendar date")
+		}
+		in.ValueDate = &vd
+	}
+	if strings.TrimSpace(in.PrimaryAccountID) == "" {
+		return Event{}, domain.ValidationError("MISSING_ACCOUNT", "primaryAccountId is required")
 	}
 	sourceType := strings.TrimSpace(in.SourceType)
 	if sourceType == "" {
 		sourceType = "MANUAL"
 	}
 
-	normalizedLegs, err := normalizeAndValidateLegs(in.EventType, in.Legs)
+	acctMeta, err := loadAccountsMetaTx(ctx, tx, in.PrimaryAccountID, in.Legs)
+	if err != nil {
+		return Event{}, err
+	}
+	if err := verifyInstrumentsExistTx(ctx, tx, in.Legs); err != nil {
+		return Event{}, err
+	}
+
+	normalizedLegs, err := normalizeAndValidateLegs(ctx, tx, in.EventType, in.Legs, acctMeta, internalCall)
 	if err != nil {
 		return Event{}, err
 	}
@@ -253,7 +309,7 @@ func (s *Service) postEventTx(ctx context.Context, tx *sql.Tx, in PostEventInput
 	// Build semantic fingerprint unless overridden (e.g. from import adapter).
 	fingerprint := in.FingerprintOverride
 	if fingerprint == "" {
-		fingerprint, err = computeEventFingerprint(ctx, tx, in.PrimaryAccountID, in.EventType, in.TradeDate, normalizedLegs)
+		fingerprint, err = computeEventFingerprint(ctx, tx, in.PrimaryAccountID, in.EventType, tradeDate, normalizedLegs)
 		if err != nil {
 			return Event{}, err
 		}
@@ -277,15 +333,12 @@ func (s *Service) postEventTx(ctx context.Context, tx *sql.Tx, in PostEventInput
 			primary_account_id, source_type, external_reference, semantic_fingerprint,
 			import_batch_id, import_item_id, notes, created_at
 		) VALUES (?, ?, ?, ?, ?, 'POSTED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, eventID, string(in.EventType), in.TradeDate, bookingDate, in.ValueDate,
+	`, eventID, string(in.EventType), tradeDate, bookingDate, in.ValueDate,
 		revNum, corrGroup, in.ReversesEventID, in.TransferGroupID,
 		in.PrimaryAccountID, sourceType, in.ExternalReference, fingerprint,
 		in.ImportBatchID, in.ImportItemID, in.Notes, now)
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "unique") {
-			return Event{}, domain.ConflictError("DUPLICATE_EXTERNAL_REFERENCE", "an active ledger event with the same source and external reference already exists")
-		}
-		return Event{}, fmt.Errorf("insert ledger_event: %w", err)
+		return Event{}, mapLedgerInsertError(err)
 	}
 
 	type acctInst struct{ accountID, instrumentID string }
@@ -337,15 +390,19 @@ func (s *Service) postEventTx(ctx context.Context, tx *sql.Tx, in PostEventInput
 		}
 	}
 
-	// Atomically invalidate cached valuation snapshots affected by this booking or historical correction.
-	if _, err := tx.ExecContext(ctx, `UPDATE valuation_snapshots SET valid = 0 WHERE as_of_date >= ? AND valid = 1`, in.TradeDate); err != nil {
+	// Atomically invalidate cached valuation snapshots affected by this booking or historical correction,
+	// and bump persistent monotonic domain input_revision (M4.1a).
+	if _, err := tx.ExecContext(ctx, `UPDATE valuation_snapshots SET valid = 0 WHERE as_of_date >= ? AND valid = 1`, tradeDate); err != nil {
 		return Event{}, fmt.Errorf("invalidate valuation_snapshots: %w", err)
+	}
+	if _, err := db.BumpInputRevisionTx(ctx, tx); err != nil {
+		return Event{}, err
 	}
 
 	return Event{
 		ID:                  eventID,
 		EventType:           in.EventType,
-		TradeDate:           in.TradeDate,
+		TradeDate:           tradeDate,
 		BookingDate:         bookingDate,
 		ValueDate:           in.ValueDate,
 		Status:              StatusPosted,
@@ -367,25 +424,76 @@ func (s *Service) postEventTx(ctx context.Context, tx *sql.Tx, in PostEventInput
 
 // PostTransfer creates paired outgoing and incoming transfer events sharing a transfer_group_id atomically.
 func (s *Service) PostTransfer(ctx context.Context, in TransferInput) (TransferResult, error) {
+	res, _, err := s.PostTransferWithIdempotency(ctx, in, "")
+	return res, err
+}
+
+// PostTransferWithIdempotency creates paired outgoing and incoming transfer events atomically with optional Idempotency-Key (K28).
+func (s *Service) PostTransferWithIdempotency(ctx context.Context, in TransferInput, idempotencyKey string) (TransferResult, bool, error) {
 	if in.FromAccountID == "" || in.ToAccountID == "" || in.FromAccountID == in.ToAccountID {
-		return TransferResult{}, domain.ValidationError("INVALID_TRANSFER_ACCOUNTS", "fromAccountId and toAccountId must be distinct valid accounts")
+		return TransferResult{}, false, domain.ValidationError("INVALID_TRANSFER_ACCOUNTS", "fromAccountId and toAccountId must be distinct valid accounts")
 	}
-	amt, err := money.Parse(in.Amount)
+	if _, err := domain.ParseISODate(in.TradeDate); err != nil {
+		return TransferResult{}, false, domain.ValidationError("INVALID_TRADE_DATE", "tradeDate must be a valid YYYY-MM-DD calendar date")
+	}
+	amt, err := money.ParseMaxScale(in.Amount, money.ScaleAmount)
 	if err != nil || !amt.IsPositive() {
-		return TransferResult{}, domain.ValidationError("INVALID_TRANSFER_AMOUNT", "transfer amount must be positive")
+		return TransferResult{}, false, domain.ValidationError("INVALID_TRANSFER_AMOUNT", "transfer amount must be positive canonical decimal (max 4 decimals)")
 	}
 	ccy := strings.ToUpper(strings.TrimSpace(in.Currency))
 	if len(ccy) != 3 {
-		return TransferResult{}, domain.ValidationError("INVALID_CURRENCY", "currency must be 3-letter ISO code")
+		return TransferResult{}, false, domain.ValidationError("INVALID_CURRENCY", "currency must be 3-letter ISO code")
 	}
 	posStr, err := amt.FormatAmount4()
 	if err != nil {
-		return TransferResult{}, err
+		return TransferResult{}, false, err
 	}
 	negStr, err := amt.Neg().FormatAmount4()
 	if err != nil {
-		return TransferResult{}, err
+		return TransferResult{}, false, err
 	}
+
+	reqBytes, _ := json.Marshal(in)
+	reqHash := domain.SHA256Hex(reqBytes)
+
+	var res TransferResult
+	var replayed bool
+	err = s.store.WithWriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if idempotencyKey != "" {
+			cached, hit, err := checkIdempotencyTx(ctx, tx, "ledger:transfer", idempotencyKey, reqHash)
+			if err != nil {
+				return err
+			}
+			if hit {
+				if err := json.Unmarshal([]byte(cached), &res); err != nil {
+					return err
+				}
+				replayed = true
+				return nil
+			}
+		}
+
+		tr, err := s.postTransferTx(ctx, tx, in, negStr, posStr, ccy)
+		if err != nil {
+			return err
+		}
+		res = tr
+
+		if idempotencyKey != "" {
+			respBytes, err := json.Marshal(res)
+			if err != nil {
+				return err
+			}
+			if err := saveIdempotencyTx(ctx, tx, "ledger:transfer", idempotencyKey, reqHash, 201, string(respBytes)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return res, replayed, err
+}
+
+func (s *Service) postTransferTx(ctx context.Context, tx *sql.Tx, in TransferInput, negStr, posStr, ccy string) (TransferResult, error) {
 	groupID := uuid.NewString()
 	var outRef, inRef *string
 	if in.ExternalRef != nil && strings.TrimSpace(*in.ExternalRef) != "" {
@@ -393,57 +501,219 @@ func (s *Service) PostTransfer(ctx context.Context, in TransferInput) (TransferR
 		i := strings.TrimSpace(*in.ExternalRef) + ":IN"
 		outRef, inRef = &o, &i
 	}
+	outEv, err := s.postEventTx(ctx, tx, PostEventInput{
+		EventType:         EventTransferOut,
+		TradeDate:         in.TradeDate,
+		BookingDate:       in.TradeDate,
+		ValueDate:         in.ValueDate,
+		PrimaryAccountID:  in.FromAccountID,
+		SourceType:        "MANUAL",
+		ExternalReference: outRef,
+		TransferGroupID:   &groupID,
+		Notes:             in.Notes,
+		Legs: []LegInput{{
+			AccountID: in.FromAccountID,
+			LegRole:   LegCash,
+			Amount:    negStr,
+			Currency:  ccy,
+		}},
+	}, true, true)
+	if err != nil {
+		return TransferResult{}, err
+	}
+	inEv, err := s.postEventTx(ctx, tx, PostEventInput{
+		EventType:         EventTransferIn,
+		TradeDate:         in.TradeDate,
+		BookingDate:       in.TradeDate,
+		ValueDate:         in.ValueDate,
+		PrimaryAccountID:  in.ToAccountID,
+		SourceType:        "MANUAL",
+		ExternalReference: inRef,
+		TransferGroupID:   &groupID,
+		Notes:             in.Notes,
+		Legs: []LegInput{{
+			AccountID: in.ToAccountID,
+			LegRole:   LegCash,
+			Amount:    posStr,
+			Currency:  ccy,
+		}},
+	}, true, true)
+	if err != nil {
+		return TransferResult{}, err
+	}
+	return TransferResult{
+		TransferGroupID: groupID,
+		OutgoingEvent:   outEv,
+		IncomingEvent:   inEv,
+	}, nil
+}
 
-	var res TransferResult
-	err = s.store.WithWriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		outEv, err := s.PostEventTx(ctx, tx, PostEventInput{
-			EventType:         EventTransferOut,
-			TradeDate:         in.TradeDate,
-			BookingDate:       in.TradeDate,
-			ValueDate:         in.ValueDate,
-			PrimaryAccountID:  in.FromAccountID,
-			SourceType:        "MANUAL",
-			ExternalReference: outRef,
-			TransferGroupID:   &groupID,
-			Notes:             in.Notes,
-			Legs: []LegInput{{
-				AccountID: in.FromAccountID,
-				LegRole:   LegCash,
-				Amount:    negStr,
-				Currency:  ccy,
-			}},
-		})
+// ReverseOrReplaceTransferGroup atomically reverses BOTH paired events of a transfer group (K02 / R2)
+// and optionally posts a complete replacement transfer pair in the same write transaction.
+func (s *Service) ReverseOrReplaceTransferGroup(ctx context.Context, transferGroupID string, in TransferGroupRevisionInput, idempotencyKey string) (TransferGroupRevisionResult, bool, error) {
+	tgID := strings.TrimSpace(transferGroupID)
+	if tgID == "" {
+		return TransferGroupRevisionResult{}, false, domain.ValidationError("INVALID_TRANSFER_GROUP", "transferGroupId is required")
+	}
+	reqBytes, _ := json.Marshal(struct {
+		GroupID string
+		Input   TransferGroupRevisionInput
+	}{tgID, in})
+	reqHash := domain.SHA256Hex(reqBytes)
+
+	var res TransferGroupRevisionResult
+	var replayed bool
+
+	err := s.store.WithWriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if idempotencyKey != "" {
+			cached, hit, err := checkIdempotencyTx(ctx, tx, "ledger:transfer-revision:"+tgID, idempotencyKey, reqHash)
+			if err != nil {
+				return err
+			}
+			if hit {
+				if err := json.Unmarshal([]byte(cached), &res); err != nil {
+					return err
+				}
+				replayed = true
+				return nil
+			}
+		}
+
+		// Load all non-reversal member events of this transfer group.
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id FROM ledger_events
+			WHERE transfer_group_id = ? AND event_type != 'REVERSAL'
+			ORDER BY CASE event_type WHEN 'TRANSFER_OUT' THEN 0 ELSE 1 END, created_at ASC, id ASC
+		`, tgID)
 		if err != nil {
 			return err
 		}
-		inEv, err := s.PostEventTx(ctx, tx, PostEventInput{
-			EventType:         EventTransferIn,
-			TradeDate:         in.TradeDate,
-			BookingDate:       in.TradeDate,
-			ValueDate:         in.ValueDate,
-			PrimaryAccountID:  in.ToAccountID,
-			SourceType:        "MANUAL",
-			ExternalReference: inRef,
-			TransferGroupID:   &groupID,
-			Notes:             in.Notes,
-			Legs: []LegInput{{
-				AccountID: in.ToAccountID,
-				LegRole:   LegCash,
-				Amount:    posStr,
-				Currency:  ccy,
-			}},
-		})
-		if err != nil {
+		var memberIDs []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			memberIDs = append(memberIDs, id)
+		}
+		if err := rows.Close(); err != nil {
 			return err
 		}
-		res = TransferResult{
-			TransferGroupID: groupID,
-			OutgoingEvent:   outEv,
-			IncomingEvent:   inEv,
+		if len(memberIDs) == 0 {
+			return domain.NotFoundError("TRANSFER_GROUP_NOT_FOUND", "transfer group not found")
+		}
+
+		members := make([]Event, 0, len(memberIDs))
+		for _, id := range memberIDs {
+			ev, err := getEventTx(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			if ev.Status == StatusReversed {
+				return domain.ConflictError("TRANSFER_GROUP_ALREADY_REVERSED", "transfer group has already been reversed")
+			}
+			members = append(members, ev)
+		}
+
+		reason := strings.TrimSpace(in.Reason)
+		if reason == "" {
+			reason = "Atomic transfer group reversal"
+		}
+		corrGroup := uuid.NewString()
+		type acctInst struct{ accountID, instrumentID string }
+		affectedFIFO := map[acctInst]struct{}{}
+		reversals := make([]Event, 0, len(members))
+
+		for _, orig := range members {
+			if _, err := tx.ExecContext(ctx, `UPDATE ledger_events SET status = 'REVERSED' WHERE id = ?`, orig.ID); err != nil {
+				return err
+			}
+			revLegs, err := buildNegatedLegs(orig.Legs)
+			if err != nil {
+				return err
+			}
+			for _, l := range orig.Legs {
+				if l.LegRole == LegPosition && l.InstrumentID != nil && *l.InstrumentID != "" {
+					affectedFIFO[acctInst{l.AccountID, *l.InstrumentID}] = struct{}{}
+				}
+			}
+			origIDCopy := orig.ID
+			revEv, err := s.postEventTx(ctx, tx, PostEventInput{
+				EventType:         EventReversal,
+				TradeDate:         orig.TradeDate,
+				BookingDate:       time.Now().UTC().Format("2006-01-02"),
+				ValueDate:         orig.ValueDate,
+				PrimaryAccountID:  orig.PrimaryAccountID,
+				SourceType:        orig.SourceType,
+				TransferGroupID:   orig.TransferGroupID,
+				Notes:             &reason,
+				Legs:              revLegs,
+				CorrectionGroupID: corrGroup,
+				RevisionNumber:    orig.RevisionNumber + 1,
+				ReversesEventID:   &origIDCopy,
+			}, false, true)
+			if err != nil {
+				return err
+			}
+			reversals = append(reversals, revEv)
+		}
+
+		var replRes *TransferResult
+		if in.Replacement != nil {
+			rIn := *in.Replacement
+			if rIn.FromAccountID == "" || rIn.ToAccountID == "" || rIn.FromAccountID == rIn.ToAccountID {
+				return domain.ValidationError("INVALID_TRANSFER_ACCOUNTS", "replacement transfer requires distinct accounts")
+			}
+			if _, err := domain.ParseISODate(rIn.TradeDate); err != nil {
+				return domain.ValidationError("INVALID_TRADE_DATE", "replacement tradeDate must be YYYY-MM-DD")
+			}
+			amt, err := money.ParseMaxScale(rIn.Amount, money.ScaleAmount)
+			if err != nil || !amt.IsPositive() {
+				return domain.ValidationError("INVALID_TRANSFER_AMOUNT", "replacement transfer amount must be positive")
+			}
+			ccy := strings.ToUpper(strings.TrimSpace(rIn.Currency))
+			if len(ccy) != 3 {
+				return domain.ValidationError("INVALID_CURRENCY", "currency must be 3-letter ISO code")
+			}
+			posStr, err := amt.FormatAmount4()
+			if err != nil {
+				return err
+			}
+			negStr, err := amt.Neg().FormatAmount4()
+			if err != nil {
+				return err
+			}
+			tr, err := s.postTransferTx(ctx, tx, rIn, negStr, posStr, ccy)
+			if err != nil {
+				return err
+			}
+			replRes = &tr
+		}
+
+		for k := range affectedFIFO {
+			if err := costbasis.RebuildAccountInstrumentTx(ctx, tx, k.accountID, k.instrumentID); err != nil {
+				return err
+			}
+		}
+
+		res = TransferGroupRevisionResult{
+			OriginalTransferGroupID: tgID,
+			ReversalEvents:          reversals,
+			ReplacementTransfer:     replRes,
+		}
+		if idempotencyKey != "" {
+			respBytes, err := json.Marshal(res)
+			if err != nil {
+				return err
+			}
+			if err := saveIdempotencyTx(ctx, tx, "ledger:transfer-revision:"+tgID, idempotencyKey, reqHash, 200, string(respBytes)); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
-	return res, err
+	return res, replayed, err
 }
 
 // ReverseAndReplace performs an append-only reversal (Storno) and optional replacement booking (Ersatz)
@@ -483,64 +753,33 @@ func (s *Service) ReverseAndReplace(ctx context.Context, originalEventID string,
 		if orig.EventType == EventReversal {
 			return domain.ValidationError("CANNOT_REVERSE_REVERSAL", "cannot reverse a REVERSAL event directly")
 		}
+		// K02 / R2: Paired internal transfer events MUST NOT be reversed or replaced one leg at a time!
+		if orig.TransferGroupID != nil && *orig.TransferGroupID != "" && (orig.EventType == EventTransferOut || orig.EventType == EventTransferIn) {
+			var partnerCount int
+			if err := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM ledger_events
+				WHERE transfer_group_id = ? AND event_type != 'REVERSAL'
+			`, *orig.TransferGroupID).Scan(&partnerCount); err != nil {
+				return err
+			}
+			if partnerCount > 1 {
+				return domain.ValidationError("TRANSFER_GROUP_REVERSAL_REQUIRED",
+					"paired internal transfer events cannot be reversed individually; use atomic transfer-group revision")
+			}
+		}
 
 		// Mark original event REVERSED (preserving immutable legs and audit history).
 		if _, err := tx.ExecContext(ctx, `UPDATE ledger_events SET status = 'REVERSED' WHERE id = ?`, orig.ID); err != nil {
 			return err
 		}
 
-		// Construct exact negated legs for the append-only REVERSAL event.
-		revLegs := make([]LegInput, 0, len(orig.Legs))
+		revLegs, err := buildNegatedLegs(orig.Legs)
+		if err != nil {
+			return err
+		}
 		type acctInst struct{ accountID, instrumentID string }
 		affectedFIFO := map[acctInst]struct{}{}
-
 		for _, l := range orig.Legs {
-			amt, err := money.Parse(l.Amount)
-			if err != nil {
-				return err
-			}
-			negAmt, err := amt.Neg().FormatAmount4()
-			if err != nil {
-				return err
-			}
-			var negQty *string
-			if l.Quantity != nil {
-				q, err := money.Parse(*l.Quantity)
-				if err != nil {
-					return err
-				}
-				nq, err := q.Neg().FormatQuantity12()
-				if err != nil {
-					return err
-				}
-				negQty = &nq
-			}
-			var negOrig *string
-			if l.OriginalAmount != nil {
-				oa, err := money.Parse(*l.OriginalAmount)
-				if err != nil {
-					return err
-				}
-				no, err := oa.Neg().FormatAmount4()
-				if err != nil {
-					return err
-				}
-				negOrig = &no
-			}
-			revLegs = append(revLegs, LegInput{
-				AccountID:        l.AccountID,
-				InstrumentID:     l.InstrumentID,
-				LegRole:          l.LegRole,
-				Quantity:         negQty,
-				UnitPrice:        l.UnitPrice,
-				Amount:           negAmt,
-				Currency:         l.Currency,
-				OriginalAmount:   negOrig,
-				OriginalCurrency: l.OriginalCurrency,
-				FXRate:           l.FXRate,
-				FXConvention:     l.FXConvention,
-				Subtype:          l.Subtype,
-			})
 			if l.LegRole == LegPosition && l.InstrumentID != nil && *l.InstrumentID != "" {
 				affectedFIFO[acctInst{l.AccountID, *l.InstrumentID}] = struct{}{}
 			}
@@ -564,7 +803,7 @@ func (s *Service) ReverseAndReplace(ctx context.Context, originalEventID string,
 			CorrectionGroupID: orig.CorrectionGroupID,
 			RevisionNumber:    orig.RevisionNumber + 1,
 			ReversesEventID:   &origIDCopy,
-		}, false)
+		}, false, true)
 		if err != nil {
 			return err
 		}
@@ -577,7 +816,7 @@ func (s *Service) ReverseAndReplace(ctx context.Context, originalEventID string,
 			if replIn.SourceType == "" {
 				replIn.SourceType = orig.SourceType
 			}
-			ev, err := s.postEventTx(ctx, tx, replIn, false)
+			ev, err := s.postEventTx(ctx, tx, replIn, false, false)
 			if err != nil {
 				return err
 			}
@@ -853,23 +1092,65 @@ func (s *Service) GetActivity(ctx context.Context, eventID string) (Event, error
 }
 
 func (s *Service) ListActivities(ctx context.Context, accountID string, limit int) ([]Event, error) {
+	return s.ListActivitiesFiltered(ctx, ActivityFilter{
+		AccountID: accountID,
+		Limit:     limit,
+	})
+}
+
+// ListActivitiesFiltered applies scope, account, provider, instrument, and date filters in SQL BEFORE LIMIT (K28).
+func (s *Service) ListActivitiesFiltered(ctx context.Context, f ActivityFilter) ([]Event, error) {
+	limit := f.Limit
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
 	query := `
-		SELECT id, event_type, trade_date, booking_date, value_date, status,
-		       revision_number, correction_group_id, reverses_event_id, transfer_group_id,
-		       primary_account_id, source_type, external_reference, semantic_fingerprint,
-		       import_batch_id, import_item_id, notes, created_at
-		FROM ledger_events
+		SELECT e.id, e.event_type, e.trade_date, e.booking_date, e.value_date, e.status,
+		       e.revision_number, e.correction_group_id, e.reverses_event_id, e.transfer_group_id,
+		       e.primary_account_id, e.source_type, e.external_reference, e.semantic_fingerprint,
+		       e.import_batch_id, e.import_item_id, e.notes, e.created_at
+		FROM ledger_events e
+		JOIN accounts a ON a.id = e.primary_account_id
 	`
+	var where []string
 	var args []any
-	if accountID != "" {
-		query += " WHERE primary_account_id = ?"
-		args = append(args, accountID)
+	if strings.TrimSpace(f.AccountID) != "" {
+		where = append(where, "e.primary_account_id = ?")
+		args = append(args, strings.TrimSpace(f.AccountID))
 	}
-	query += " ORDER BY trade_date DESC, created_at DESC, id DESC LIMIT ?"
+	if len(f.AccountIDs) > 0 {
+		placeholders := make([]string, len(f.AccountIDs))
+		for i, aid := range f.AccountIDs {
+			placeholders[i] = "?"
+			args = append(args, aid)
+		}
+		where = append(where, "e.primary_account_id IN ("+strings.Join(placeholders, ",")+")")
+	}
+	if strings.TrimSpace(f.Provider) != "" {
+		where = append(where, "a.provider = ?")
+		args = append(args, strings.ToUpper(strings.TrimSpace(f.Provider)))
+	}
+	if strings.TrimSpace(f.InstrumentID) != "" {
+		where = append(where, "EXISTS (SELECT 1 FROM ledger_legs ll WHERE ll.event_id = e.id AND ll.instrument_id = ?)")
+		args = append(args, strings.TrimSpace(f.InstrumentID))
+	}
+	if strings.TrimSpace(f.From) != "" {
+		where = append(where, "e.trade_date >= ?")
+		args = append(args, strings.TrimSpace(f.From))
+	}
+	if strings.TrimSpace(f.To) != "" {
+		where = append(where, "e.trade_date <= ?")
+		args = append(args, strings.TrimSpace(f.To))
+	}
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += " ORDER BY e.trade_date DESC, e.created_at DESC, e.id DESC LIMIT ?"
 	args = append(args, limit)
+	if f.Offset > 0 {
+		query += " OFFSET ?"
+		args = append(args, f.Offset)
+	}
 
 	rows, err := s.store.ReadDB().QueryContext(ctx, query, args...)
 	if err != nil {
@@ -975,28 +1256,181 @@ func scanEvent(r scanner) (Event, error) {
 	return ev, nil
 }
 
-// normalizeAndValidateLegs enforces strict BigDecimal/apd parsing, canonical string formatting,
-// and accounting invariants per EventType.
-func normalizeAndValidateLegs(eventType EventType, in []LegInput) ([]LegInput, error) {
+type accountMeta struct {
+	ID          string
+	Provider    string
+	AccountType string
+	Currency    string
+}
+
+func isAllowedEventType(et EventType) bool {
+	switch et {
+	case EventBuy, EventSell, EventDividend, EventDeposit, EventWithdrawal,
+		EventTransfer, EventTransferIn, EventTransferOut,
+		EventFee, EventTax, EventTaxRefund, EventInterest,
+		EventCreditDraw, EventCreditRepay, EventCryptoSwap,
+		EventSplit, EventReversal:
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedLegRole(r LegRole) bool {
+	switch r {
+	case LegPosition, LegCash, LegGrossIncome, LegFee, LegTax, LegInterest:
+		return true
+	default:
+		return false
+	}
+}
+
+func loadAccountsMetaTx(ctx context.Context, tx *sql.Tx, primaryID string, legs []LegInput) (map[string]accountMeta, error) {
+	ids := map[string]bool{primaryID: true}
+	for _, l := range legs {
+		if strings.TrimSpace(l.AccountID) == "" {
+			return nil, domain.ValidationError("LEG_MISSING_ACCOUNT", "every leg requires an accountId")
+		}
+		ids[l.AccountID] = true
+	}
+	meta := make(map[string]accountMeta, len(ids))
+	for id := range ids {
+		var m accountMeta
+		err := tx.QueryRowContext(ctx, `SELECT id, provider, account_type, currency FROM accounts WHERE id = ?`, id).
+			Scan(&m.ID, &m.Provider, &m.AccountType, &m.Currency)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, domain.ValidationError("ACCOUNT_NOT_FOUND", "referenced account does not exist")
+		}
+		if err != nil {
+			return nil, err
+		}
+		meta[id] = m
+	}
+	return meta, nil
+}
+
+func verifyInstrumentsExistTx(ctx context.Context, tx *sql.Tx, legs []LegInput) error {
+	seen := map[string]bool{}
+	for _, l := range legs {
+		if l.InstrumentID == nil || strings.TrimSpace(*l.InstrumentID) == "" {
+			continue
+		}
+		id := strings.TrimSpace(*l.InstrumentID)
+		if seen[id] {
+			continue
+		}
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM instruments WHERE id = ?`, id).Scan(&exists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return domain.ValidationError("INSTRUMENT_NOT_FOUND", "referenced instrument does not exist")
+			}
+			return err
+		}
+		seen[id] = true
+	}
+	return nil
+}
+
+func mapLedgerInsertError(err error) error {
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "unique") {
+		if strings.Contains(msg, "source_type") && strings.Contains(msg, "external_reference") {
+			return domain.ConflictError("DUPLICATE_EXTERNAL_REFERENCE", "an active ledger event with the same source and external reference already exists")
+		}
+		if strings.Contains(msg, "reverses_event_id") {
+			return domain.ConflictError("EVENT_ALREADY_REVERSED", "ledger event has already been reversed")
+		}
+		return domain.ConflictError("LEDGER_UNIQUENESS_CONFLICT", "ledger uniqueness constraint violated")
+	}
+	if strings.Contains(msg, "check constraint") {
+		return domain.ValidationError("LEDGER_CONSTRAINT_VIOLATION", "ledger event violated schema invariant")
+	}
+	return fmt.Errorf("insert ledger_event: %w", err)
+}
+
+func buildNegatedLegs(origLegs []Leg) ([]LegInput, error) {
+	revLegs := make([]LegInput, 0, len(origLegs))
+	for _, l := range origLegs {
+		amt, err := money.Parse(l.Amount)
+		if err != nil {
+			return nil, err
+		}
+		negAmt, err := amt.Neg().FormatAmount4()
+		if err != nil {
+			return nil, err
+		}
+		var negQty *string
+		if l.Quantity != nil {
+			q, err := money.Parse(*l.Quantity)
+			if err != nil {
+				return nil, err
+			}
+			nq, err := q.Neg().FormatQuantity12()
+			if err != nil {
+				return nil, err
+			}
+			negQty = &nq
+		}
+		var negOrig *string
+		if l.OriginalAmount != nil {
+			oa, err := money.Parse(*l.OriginalAmount)
+			if err != nil {
+				return nil, err
+			}
+			no, err := oa.Neg().FormatAmount4()
+			if err != nil {
+				return nil, err
+			}
+			negOrig = &no
+		}
+		revLegs = append(revLegs, LegInput{
+			AccountID:        l.AccountID,
+			InstrumentID:     l.InstrumentID,
+			LegRole:          l.LegRole,
+			Quantity:         negQty,
+			UnitPrice:        l.UnitPrice,
+			Amount:           negAmt,
+			Currency:         l.Currency,
+			OriginalAmount:   negOrig,
+			OriginalCurrency: l.OriginalCurrency,
+			FXRate:           l.FXRate,
+			FXConvention:     l.FXConvention,
+			Subtype:          l.Subtype,
+		})
+	}
+	return revLegs, nil
+}
+
+// normalizeAndValidateLegs enforces strict BigDecimal/apd parsing with scale bounds (K34/K46),
+// closed event-type/leg-role matrices (K05), currency consistency, and persisted-value equations.
+func normalizeAndValidateLegs(ctx context.Context, tx *sql.Tx, eventType EventType, in []LegInput, acctMeta map[string]accountMeta, internalCall bool) ([]LegInput, error) {
 	out := make([]LegInput, 0, len(in))
 
 	posGross := money.Zero()
 	grossIncome := money.Zero()
 	fees := money.Zero()
 	taxes := money.Zero()
+	interestSum := money.Zero()
 	cashSum := money.Zero()
-	var hasPosition, hasCash, hasGrossIncome bool
+	var posCount, cashCount, grossIncomeCount, feeCount, taxCount, interestCount int
 	var posQty money.Decimal
+	currencies := map[string]bool{}
 
 	for _, l := range in {
 		if strings.TrimSpace(l.AccountID) == "" {
 			return nil, domain.ValidationError("LEG_MISSING_ACCOUNT", "every leg requires an accountId")
 		}
+		if !isAllowedLegRole(l.LegRole) {
+			return nil, domain.ValidationError("INVALID_LEG_ROLE", "unsupported or unknown legRole")
+		}
 		ccy := strings.ToUpper(strings.TrimSpace(l.Currency))
 		if len(ccy) != 3 {
 			return nil, domain.ValidationError("LEG_INVALID_CURRENCY", "leg currency must be a 3-letter ISO code")
 		}
-		amtDec, err := money.Parse(l.Amount)
+		currencies[ccy] = true
+
+		// K34 & K46: Reject excessive precision (>4 decimals for money) so persisted values match equations exactly.
+		amtDec, err := money.ParseMaxScale(l.Amount, money.ScaleAmount)
 		if err != nil {
 			return nil, domain.ValidationError("LEG_INVALID_AMOUNT", err.Error())
 		}
@@ -1004,6 +1438,12 @@ func normalizeAndValidateLegs(eventType EventType, in []LegInput) ([]LegInput, e
 		if err != nil {
 			return nil, domain.ValidationError("LEG_INVALID_AMOUNT", err.Error())
 		}
+		// Re-parse the exact persisted 4-decimal representation for all invariant checks (K46).
+		amtPersisted, err := money.Parse(amtCanon)
+		if err != nil {
+			return nil, domain.ValidationError("LEG_INVALID_AMOUNT", err.Error())
+		}
+
 		norm := LegInput{
 			AccountID:    l.AccountID,
 			InstrumentID: l.InstrumentID,
@@ -1013,7 +1453,7 @@ func normalizeAndValidateLegs(eventType EventType, in []LegInput) ([]LegInput, e
 			Subtype:      l.Subtype,
 		}
 		if l.Quantity != nil && strings.TrimSpace(*l.Quantity) != "" {
-			q, err := money.Parse(*l.Quantity)
+			q, err := money.ParseMaxScale(*l.Quantity, money.ScaleQuantity)
 			if err != nil {
 				return nil, domain.ValidationError("LEG_INVALID_QUANTITY", err.Error())
 			}
@@ -1027,7 +1467,7 @@ func normalizeAndValidateLegs(eventType EventType, in []LegInput) ([]LegInput, e
 			}
 		}
 		if l.UnitPrice != nil && strings.TrimSpace(*l.UnitPrice) != "" {
-			p, err := money.Parse(*l.UnitPrice)
+			p, err := money.ParseMaxScale(*l.UnitPrice, money.ScalePrice)
 			if err != nil {
 				return nil, domain.ValidationError("LEG_INVALID_UNIT_PRICE", err.Error())
 			}
@@ -1038,7 +1478,7 @@ func normalizeAndValidateLegs(eventType EventType, in []LegInput) ([]LegInput, e
 			norm.UnitPrice = &ps
 		}
 		if l.OriginalAmount != nil && strings.TrimSpace(*l.OriginalAmount) != "" {
-			oa, err := money.Parse(*l.OriginalAmount)
+			oa, err := money.ParseMaxScale(*l.OriginalAmount, money.ScaleAmount)
 			if err != nil {
 				return nil, domain.ValidationError("LEG_INVALID_ORIGINAL_AMOUNT", err.Error())
 			}
@@ -1056,9 +1496,9 @@ func normalizeAndValidateLegs(eventType EventType, in []LegInput) ([]LegInput, e
 			norm.OriginalCurrency = &oc
 		}
 		if l.FXRate != nil && strings.TrimSpace(*l.FXRate) != "" {
-			fx, err := money.Parse(*l.FXRate)
+			fx, err := money.ParseMaxScale(*l.FXRate, money.ScaleFX)
 			if err != nil || !fx.IsPositive() {
-				return nil, domain.ValidationError("LEG_INVALID_FX_RATE", "fxRate must be positive decimal")
+				return nil, domain.ValidationError("LEG_INVALID_FX_RATE", "fxRate must be positive canonical decimal (max 10 decimals)")
 			}
 			fxs, err := fx.FormatFX10()
 			if err != nil {
@@ -1070,18 +1510,35 @@ func normalizeAndValidateLegs(eventType EventType, in []LegInput) ([]LegInput, e
 
 		switch l.LegRole {
 		case LegPosition:
-			hasPosition = true
-			posGross, err = posGross.Add(amtDec.Abs())
+			posCount++
+			if !internalCall && (l.InstrumentID == nil || strings.TrimSpace(*l.InstrumentID) == "") {
+				return nil, domain.ValidationError("POSITION_MISSING_INSTRUMENT", "POSITION leg requires instrumentId")
+			}
+			posGross, err = posGross.Add(amtPersisted.Abs())
 		case LegCash:
-			hasCash = true
-			cashSum, err = cashSum.Add(amtDec)
+			cashCount++
+			cashSum, err = cashSum.Add(amtPersisted)
 		case LegGrossIncome:
-			hasGrossIncome = true
-			grossIncome, err = grossIncome.Add(amtDec)
+			grossIncomeCount++
+			grossIncome, err = grossIncome.Add(amtPersisted)
 		case LegFee:
-			fees, err = fees.Add(amtDec)
+			feeCount++
+			if !internalCall && amtPersisted.IsNegative() {
+				return nil, domain.ValidationError("INVALID_FEE_SIGN", "FEE leg amount must not be negative")
+			}
+			fees, err = fees.Add(amtPersisted)
 		case LegTax:
-			taxes, err = taxes.Add(amtDec)
+			taxCount++
+			if !internalCall && eventType != EventTaxRefund && amtPersisted.IsNegative() {
+				return nil, domain.ValidationError("INVALID_TAX_SIGN", "TAX leg amount must not be negative")
+			}
+			taxes, err = taxes.Add(amtPersisted)
+		case LegInterest:
+			interestCount++
+			if !internalCall && amtPersisted.IsNegative() {
+				return nil, domain.ValidationError("INVALID_INTEREST_SIGN", "INTEREST leg amount must not be negative")
+			}
+			interestSum, err = interestSum.Add(amtPersisted)
 		}
 		if err != nil {
 			return nil, domain.ValidationError("ARITHMETIC_ERROR", err.Error())
@@ -1089,16 +1546,42 @@ func normalizeAndValidateLegs(eventType EventType, in []LegInput) ([]LegInput, e
 		out = append(out, norm)
 	}
 
-	// Enforce strict domain accounting invariants (ADR-0002 / M0 contract).
+	// Internal REVERSAL events are already exact negations of previously validated POSTED events.
+	if internalCall && eventType == EventReversal {
+		return out, nil
+	}
+
+	// Enforce currency consistency across legs of the same event (K05 / R5).
+	if len(currencies) > 1 {
+		return nil, domain.ValidationError("LEG_CURRENCY_MISMATCH",
+			"all settled legs of an event must share the same settlement currency (store foreign originalAmount/originalCurrency/fxRate on the leg)")
+	}
+
+	// Enforce closed per-EventType accounting matrix (ADR-0002 / M0 / K05 / K46).
 	switch eventType {
+	case EventDeposit:
+		if cashCount == 0 || posCount > 0 || grossIncomeCount > 0 || interestCount > 0 {
+			return nil, domain.ValidationError("INVALID_DEPOSIT_LEGS", "DEPOSIT requires positive CASH leg(s) only")
+		}
+		if !cashSum.IsPositive() {
+			return nil, domain.ValidationError("DEPOSIT_MUST_BE_POSITIVE", "DEPOSIT cash amount must be strictly positive")
+		}
+
+	case EventWithdrawal:
+		if cashCount == 0 || posCount > 0 || grossIncomeCount > 0 || interestCount > 0 {
+			return nil, domain.ValidationError("INVALID_WITHDRAWAL_LEGS", "WITHDRAWAL requires negative CASH leg(s)")
+		}
+		if !cashSum.IsNegative() {
+			return nil, domain.ValidationError("WITHDRAWAL_MUST_BE_NEGATIVE", "WITHDRAWAL cash amount must be strictly negative")
+		}
+
 	case EventBuy:
-		if !hasPosition || !hasCash {
-			return nil, domain.ValidationError("BUY_REQUIRES_POSITION_AND_CASH", "BUY requires both POSITION and CASH legs")
+		if posCount != 1 || cashCount < 1 || grossIncomeCount > 0 || interestCount > 0 {
+			return nil, domain.ValidationError("BUY_REQUIRES_POSITION_AND_CASH", "BUY requires exactly 1 POSITION leg and CASH leg(s)")
 		}
 		if !posQty.IsPositive() {
 			return nil, domain.ValidationError("BUY_REQUIRES_POSITIVE_QTY", "BUY position quantity must be positive")
 		}
-		// Expected cash = -(gross + fees + taxes)
 		sum, err := posGross.Add(fees)
 		if err != nil {
 			return nil, err
@@ -1115,13 +1598,12 @@ func normalizeAndValidateLegs(eventType EventType, in []LegInput) ([]LegInput, e
 		}
 
 	case EventSell:
-		if !hasPosition || !hasCash {
-			return nil, domain.ValidationError("SELL_REQUIRES_POSITION_AND_CASH", "SELL requires both POSITION and CASH legs")
+		if posCount != 1 || cashCount < 1 || grossIncomeCount > 0 || interestCount > 0 {
+			return nil, domain.ValidationError("SELL_REQUIRES_POSITION_AND_CASH", "SELL requires exactly 1 POSITION leg and CASH leg(s)")
 		}
 		if !posQty.IsNegative() {
 			return nil, domain.ValidationError("SELL_REQUIRES_NEGATIVE_QTY", "SELL position quantity must be negative")
 		}
-		// Expected cash = +(gross - fees - taxes)
 		net, err := posGross.Sub(fees)
 		if err != nil {
 			return nil, err
@@ -1137,9 +1619,11 @@ func normalizeAndValidateLegs(eventType EventType, in []LegInput) ([]LegInput, e
 		}
 
 	case EventDividend:
-		// Cash dividends require GROSS_INCOME + CASH; crypto staking rewards require GROSS_INCOME + positive POSITION.
-		if !hasGrossIncome || (!hasCash && !hasPosition) {
+		if grossIncomeCount != 1 || (cashCount == 0 && posCount == 0) || (cashCount > 0 && posCount > 0) || interestCount > 0 {
 			return nil, domain.ValidationError("DIVIDEND_REQUIRES_GROSS_AND_SETTLEMENT", "DIVIDEND requires GROSS_INCOME and either CASH or POSITION leg")
+		}
+		if !grossIncome.IsPositive() {
+			return nil, domain.ValidationError("DIVIDEND_GROSS_MUST_BE_POSITIVE", "DIVIDEND gross income must be positive")
 		}
 		net, err := grossIncome.Sub(taxes)
 		if err != nil {
@@ -1149,7 +1633,7 @@ func normalizeAndValidateLegs(eventType EventType, in []LegInput) ([]LegInput, e
 		if err != nil {
 			return nil, err
 		}
-		if hasCash {
+		if cashCount > 0 {
 			if !net.Equal(cashSum) {
 				return nil, domain.ValidationError("SETTLEMENT_MISMATCH",
 					fmt.Sprintf("DIVIDEND cash leg %s does not match (gross %s - taxes %s - fees %s) = %s",
@@ -1167,7 +1651,11 @@ func normalizeAndValidateLegs(eventType EventType, in []LegInput) ([]LegInput, e
 		}
 
 	case EventCryptoSwap:
-		var negCount, posCount int
+		if posCount != 2 || cashCount > 0 || grossIncomeCount > 0 || interestCount > 0 {
+			return nil, domain.ValidationError("CRYPTO_SWAP_REQUIRES_TWO_POSITIONS", "CRYPTO_SWAP requires exactly one outgoing and one incoming POSITION leg")
+		}
+		var negCount, posCnt int
+		var instA, instB string
 		disposeGross := money.Zero()
 		acquireGross := money.Zero()
 		for _, nl := range out {
@@ -1182,16 +1670,25 @@ func normalizeAndValidateLegs(eventType EventType, in []LegInput) ([]LegInput, e
 			if err != nil {
 				return nil, err
 			}
+			iid := ""
+			if nl.InstrumentID != nil {
+				iid = *nl.InstrumentID
+			}
 			if q.IsNegative() {
 				negCount++
+				instA = iid
 				disposeGross, _ = disposeGross.Add(a.Abs())
 			} else if q.IsPositive() {
-				posCount++
+				posCnt++
+				instB = iid
 				acquireGross, _ = acquireGross.Add(a.Abs())
 			}
 		}
-		if negCount != 1 || posCount != 1 {
+		if negCount != 1 || posCnt != 1 {
 			return nil, domain.ValidationError("CRYPTO_SWAP_REQUIRES_TWO_POSITIONS", "CRYPTO_SWAP requires exactly one outgoing (negative qty) and one incoming (positive qty) POSITION leg")
+		}
+		if instA == "" || instB == "" || instA == instB {
+			return nil, domain.ValidationError("CRYPTO_SWAP_DISTINCT_ASSETS", "CRYPTO_SWAP requires two distinct instruments")
 		}
 		expectedAcquire, err := disposeGross.Sub(fees)
 		if err != nil {
@@ -1208,13 +1705,146 @@ func normalizeAndValidateLegs(eventType EventType, in []LegInput) ([]LegInput, e
 		}
 
 	case EventCreditDraw, EventCreditRepay:
-		if !hasCash || !cashSum.IsZero() {
+		if cashCount != 2 || len(out) != 2 || !cashSum.IsZero() {
 			return nil, domain.ValidationError("CREDIT_NET_WORTH_INVARIANT",
-				"CREDIT_DRAW and CREDIT_REPAY must have balanced offsetting CASH legs between cash and credit accounts (net worth delta = 0)")
+				"CREDIT_DRAW and CREDIT_REPAY require exactly 2 balanced offsetting CASH legs (one CASH account, one CREDIT_FACILITY account)")
+		}
+		var cashLegAmt, creditLegAmt money.Decimal
+		var cashAcctMeta, creditAcctMeta accountMeta
+		var hasCashAcct, hasCreditAcct bool
+		for _, nl := range out {
+			m := acctMeta[nl.AccountID]
+			a, _ := money.Parse(nl.Amount)
+			switch m.AccountType {
+			case "CASH":
+				hasCashAcct = true
+				cashAcctMeta = m
+				cashLegAmt = a
+			case "CREDIT_FACILITY":
+				hasCreditAcct = true
+				creditAcctMeta = m
+				creditLegAmt = a
+			}
+		}
+		if !hasCashAcct || !hasCreditAcct {
+			return nil, domain.ValidationError("CREDIT_REQUIRES_FACILITY_AND_CASH",
+				"CREDIT_DRAW and CREDIT_REPAY must pair one CASH account with one CREDIT_FACILITY account")
+		}
+		if cashAcctMeta.Provider != creditAcctMeta.Provider {
+			return nil, domain.ValidationError("CREDIT_PROVIDER_MISMATCH",
+				"CREDIT_DRAW and CREDIT_REPAY must occur within the same broker provider")
+		}
+		if eventType == EventCreditDraw {
+			// Draw: +X on CASH, -X on CREDIT_FACILITY
+			if !cashLegAmt.IsPositive() || !creditLegAmt.IsNegative() {
+				return nil, domain.ValidationError("INVALID_CREDIT_DRAW_DIRECTION",
+					"CREDIT_DRAW must credit (+X) the CASH account and debit (-X) the CREDIT_FACILITY account")
+			}
+		} else {
+			// Repay: -X on CASH, +X on CREDIT_FACILITY
+			if !cashLegAmt.IsNegative() || !creditLegAmt.IsPositive() {
+				return nil, domain.ValidationError("INVALID_CREDIT_REPAY_DIRECTION",
+					"CREDIT_REPAY must debit (-X) the CASH account and credit (+X) the CREDIT_FACILITY account")
+			}
+			// Prevent over-repayment / debt inversion (credit facility balance must never exceed 0).
+			curBal, err := queryAccountCashBalanceTx(ctx, tx, creditAcctMeta.ID, out[0].Currency)
+			if err != nil {
+				return nil, err
+			}
+			nextBal, err := curBal.Add(creditLegAmt)
+			if err != nil {
+				return nil, err
+			}
+			if nextBal.IsPositive() {
+				return nil, domain.ValidationError("CREDIT_OVER_REPAYMENT",
+					"CREDIT_REPAY exceeds booked credit debt (would invert credit facility balance above 0)")
+			}
+		}
+
+	case EventFee:
+		if feeCount == 0 || cashCount == 0 || posCount > 0 || grossIncomeCount > 0 || interestCount > 0 {
+			return nil, domain.ValidationError("INVALID_FEE_LEGS", "FEE event requires FEE and offsetting negative CASH legs")
+		}
+		if !fees.Neg().Equal(cashSum) {
+			return nil, domain.ValidationError("SETTLEMENT_MISMATCH", "FEE cash leg must equal -fees")
+		}
+
+	case EventTax:
+		if taxCount == 0 || cashCount == 0 || posCount > 0 || grossIncomeCount > 0 || interestCount > 0 {
+			return nil, domain.ValidationError("INVALID_TAX_LEGS", "TAX event requires TAX and offsetting negative CASH legs")
+		}
+		if !taxes.Neg().Equal(cashSum) {
+			return nil, domain.ValidationError("SETTLEMENT_MISMATCH", "TAX cash leg must equal -taxes")
+		}
+
+	case EventTaxRefund:
+		if taxCount == 0 || cashCount == 0 || !cashSum.IsPositive() {
+			return nil, domain.ValidationError("INVALID_TAX_REFUND_LEGS", "TAX_REFUND requires TAX and positive CASH legs")
+		}
+
+	case EventInterest:
+		if interestCount == 0 || cashCount == 0 || posCount > 0 || grossIncomeCount > 0 {
+			return nil, domain.ValidationError("INVALID_INTEREST_LEGS", "INTEREST event requires INTEREST and offsetting negative CASH legs")
+		}
+		if !interestSum.Neg().Equal(cashSum) {
+			return nil, domain.ValidationError("SETTLEMENT_MISMATCH", "INTEREST cash leg must equal -interest")
+		}
+
+	case EventTransferOut:
+		if cashCount > 0 && posCount == 0 {
+			if !cashSum.IsNegative() {
+				return nil, domain.ValidationError("TRANSFER_OUT_MUST_BE_NEGATIVE", "cash TRANSFER_OUT must have negative CASH amount")
+			}
+		} else if posCount == 1 && cashCount == 0 {
+			if !posQty.IsNegative() {
+				return nil, domain.ValidationError("TRANSFER_OUT_MUST_BE_NEGATIVE", "position TRANSFER_OUT must have negative quantity")
+			}
+		} else {
+			return nil, domain.ValidationError("INVALID_TRANSFER_OUT_LEGS", "TRANSFER_OUT requires either negative CASH leg or negative POSITION leg")
+		}
+
+	case EventTransferIn:
+		if cashCount > 0 && posCount == 0 {
+			if !cashSum.IsPositive() {
+				return nil, domain.ValidationError("TRANSFER_IN_MUST_BE_POSITIVE", "cash TRANSFER_IN must have positive CASH amount")
+			}
+		} else if posCount == 1 && cashCount == 0 {
+			if !posQty.IsPositive() {
+				return nil, domain.ValidationError("TRANSFER_IN_MUST_BE_POSITIVE", "position TRANSFER_IN must have positive quantity")
+			}
+		} else {
+			return nil, domain.ValidationError("INVALID_TRANSFER_IN_LEGS", "TRANSFER_IN requires either positive CASH leg or positive POSITION leg")
 		}
 	}
 
 	return out, nil
+}
+
+func queryAccountCashBalanceTx(ctx context.Context, tx *sql.Tx, accountID, currency string) (money.Decimal, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT amount FROM ledger_legs
+		WHERE account_id = ? AND leg_role = 'CASH' AND currency = ?
+	`, accountID, currency)
+	if err != nil {
+		return money.Zero(), err
+	}
+	defer rows.Close()
+	total := money.Zero()
+	for rows.Next() {
+		var amtStr string
+		if err := rows.Scan(&amtStr); err != nil {
+			return money.Zero(), err
+		}
+		d, err := money.Parse(amtStr)
+		if err != nil {
+			return money.Zero(), err
+		}
+		total, err = total.Add(d)
+		if err != nil {
+			return money.Zero(), err
+		}
+	}
+	return total, rows.Err()
 }
 
 func computeEventFingerprint(ctx context.Context, tx *sql.Tx, primaryAccountID string, eventType EventType, tradeDate string, legs []LegInput) (string, error) {

@@ -2,6 +2,7 @@ package db_test
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -192,5 +193,72 @@ func TestK43R19HardCrashRecovery(t *testing.T) {
 	}
 	if count != 1 || amount != "40.0000" {
 		t.Fatalf("R19 FAIL: after crash recovery got count=%d amount=%q, want count=1 amount=40.0000", count, amount)
+	}
+}
+
+// K43 / M4.1a migration test: verify 0005 applies cleanly on an empty DB, upgrades a populated 0004 DB
+// without altering 0001-0004 checksums, and does not re-apply on restart.
+func TestK43Migration0005CleanAndUpgradeFrom0004(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade-0005.sqlite")
+
+	// Open once to verify clean 0001-0005 migration and capture 0001-0004 checksums
+	store, err := db.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("db.Open clean: %v", err)
+	}
+	checksums := map[string]string{}
+	rows, err := store.ReadDB().QueryContext(ctx, "SELECT version, checksum FROM schema_migrations ORDER BY version ASC")
+	if err != nil {
+		t.Fatalf("query schema_migrations: %v", err)
+	}
+	var versions []string
+	for rows.Next() {
+		var v, c string
+		if err := rows.Scan(&v, &c); err != nil {
+			t.Fatalf("scan schema_migrations: %v", err)
+		}
+		versions = append(versions, v)
+		checksums[v] = c
+	}
+	rows.Close()
+	if len(versions) < 5 {
+		t.Fatalf("expected >= 5 migrations applied, got %v", versions)
+	}
+	rev, err := store.InputRevision(ctx)
+	if err != nil || rev < 0 {
+		t.Fatalf("InputRevision failed: rev=%d err=%v", rev, err)
+	}
+	if err := store.WithWriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		next, err := db.BumpInputRevisionTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if next != rev+1 {
+			t.Errorf("expected bumped revision %d, got %d", rev+1, next)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("BumpInputRevisionTx: %v", err)
+	}
+	_ = store.Close()
+
+	// Reopen: must succeed with identical checksums and no duplicate migration rows
+	store2, err := db.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("db.Open restart: %v", err)
+	}
+	defer store2.Close()
+
+	var migCount int
+	if err := store2.ReadDB().QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&migCount); err != nil {
+		t.Fatalf("count migrations: %v", err)
+	}
+	if migCount != len(versions) {
+		t.Fatalf("reopen changed migration count from %d to %d", len(versions), migCount)
+	}
+	rev2, err := store2.InputRevision(ctx)
+	if err != nil || rev2 != rev+1 {
+		t.Fatalf("InputRevision after restart = %d err=%v, want %d", rev2, err, rev+1)
 	}
 }

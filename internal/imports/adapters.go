@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"dev.openportfolio/app/internal/account"
+	"dev.openportfolio/app/internal/domain"
 	"dev.openportfolio/app/internal/ledger"
 	"dev.openportfolio/app/internal/money"
 )
@@ -117,6 +118,14 @@ func parseFlatexTrade(eventType ledger.EventType, f map[string]string, filename 
 		SourceLocation:    filename,
 	}
 
+	if _, err := domain.ParseISODate(rec.TradeDate); err != nil {
+		return failValidation(rec, "INVALID_TRADE_DATE", "missing or invalid Handelstag (YYYY-MM-DD)")
+	}
+	if rec.ValueDate != "" {
+		if _, err := domain.ParseISODate(rec.ValueDate); err != nil {
+			return failValidation(rec, "INVALID_VALUE_DATE", "invalid Valutatag (YYYY-MM-DD)")
+		}
+	}
 	qty, err := money.ParseGermanOrISO(f["menge"])
 	if err != nil || !qty.IsPositive() {
 		return failValidation(rec, "INVALID_QUANTITY", "missing or invalid quantity")
@@ -129,13 +138,22 @@ func parseFlatexTrade(eventType ledger.EventType, f map[string]string, filename 
 	if err != nil || !grossOrig.IsPositive() {
 		return failValidation(rec, "INVALID_GROSS_AMOUNT", "missing or invalid gross amount")
 	}
-	prov := parseZeroableDecimal(f["provision"])
-	fremd := parseZeroableDecimal(f["fremdspesen"])
+	prov, err := parseOptionalGermanOrISO(f["provision"])
+	if err != nil || prov.IsNegative() {
+		return failValidation(rec, "INVALID_FEE", "invalid Provision amount")
+	}
+	fremd, err := parseOptionalGermanOrISO(f["fremdspesen"])
+	if err != nil || fremd.IsNegative() {
+		return failValidation(rec, "INVALID_FEE", "invalid Fremdspesen amount")
+	}
 	feesTotal, err := prov.Add(fremd)
 	if err != nil {
 		return failValidation(rec, "ARITHMETIC_ERROR", err.Error())
 	}
-	tax := parseZeroableDecimal(f["steuer"])
+	tax, err := parseOptionalGermanOrISO(f["steuer"])
+	if err != nil || tax.IsNegative() {
+		return failValidation(rec, "INVALID_TAX", "invalid Steuer amount")
+	}
 	endbetrag, err := money.ParseGermanOrISO(f["endbetrag"])
 	if err != nil {
 		return failValidation(rec, "INVALID_SETTLEMENT_AMOUNT", "missing or invalid settlement amount")
@@ -222,6 +240,14 @@ func parseFlatexDividend(f map[string]string, filename string) ParsedRecord {
 		SourceLocation:    filename,
 	}
 
+	if _, err := domain.ParseISODate(rec.TradeDate); err != nil {
+		return failValidation(rec, "INVALID_TRADE_DATE", "missing or invalid Ex-Tag/Zahltag (YYYY-MM-DD)")
+	}
+	if rec.ValueDate != "" {
+		if _, err := domain.ParseISODate(rec.ValueDate); err != nil {
+			return failValidation(rec, "INVALID_VALUE_DATE", "invalid Zahltag (YYYY-MM-DD)")
+		}
+	}
 	grossOrig, err := money.ParseGermanOrISO(f["bruttobetrag"])
 	if err != nil || !grossOrig.IsPositive() {
 		return failValidation(rec, "INVALID_GROSS_AMOUNT", "missing or invalid Bruttobetrag")
@@ -240,9 +266,18 @@ func parseFlatexDividend(f map[string]string, filename string) ParsedRecord {
 		rec.FXConvention = string(money.FXQuotePerEUR)
 	}
 
-	qst := parseZeroableDecimal(f["quellensteuer"])
-	kest := parseZeroableDecimal(f["kest"])
-	fees := parseZeroableDecimal(f["gebuehren"])
+	qst, err := parseOptionalGermanOrISO(f["quellensteuer"])
+	if err != nil || qst.IsNegative() {
+		return failValidation(rec, "INVALID_TAX", "invalid Quellensteuer amount")
+	}
+	kest, err := parseOptionalGermanOrISO(f["kest"])
+	if err != nil || kest.IsNegative() {
+		return failValidation(rec, "INVALID_TAX", "invalid KESt amount")
+	}
+	fees, err := parseOptionalGermanOrISO(f["gebuehren"])
+	if err != nil || fees.IsNegative() {
+		return failValidation(rec, "INVALID_FEE", "invalid Gebuehren amount")
+	}
 	endbetrag, err := money.ParseGermanOrISO(f["endbetrag"])
 	if err != nil {
 		return failValidation(rec, "INVALID_SETTLEMENT_AMOUNT", "missing or invalid Endbetrag")
@@ -339,53 +374,142 @@ func ParseParqetSyntheticCSV(csvBytes []byte, filename string) ([]ParsedRecord, 
 			continue
 		}
 
+		const maxCSVRows = 50000
+		if rowNum > maxCSVRows {
+			records = append(records, ParsedRecord{
+				ItemStatus:     "VALIDATION_FAILED",
+				ReasonCode:     "CSV_ROW_LIMIT_EXCEEDED",
+				ReasonMessage:  "CSV exceeds maximum supported row count",
+				SourceLocation: fmt.Sprintf("%s#row=%d", filename, rowNum),
+			})
+			break
+		}
+		loc := fmt.Sprintf("%s#row=%d", filename, rowNum)
+
+		tradeDateStr := strings.TrimSpace(row[2])
+		if _, err := domain.ParseISODate(tradeDateStr); err != nil {
+			records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_TRADE_DATE", ReasonMessage: "invalid trade_date (YYYY-MM-DD)", SourceLocation: loc})
+			continue
+		}
+		valueDateStr := strings.TrimSpace(row[3])
+		if valueDateStr != "" {
+			if _, err := domain.ParseISODate(valueDateStr); err != nil {
+				records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_VALUE_DATE", ReasonMessage: "invalid value_date (YYYY-MM-DD)", SourceLocation: loc})
+				continue
+			}
+		}
+
 		evType := ledger.EventType(strings.ToUpper(strings.TrimSpace(row[4])))
-		qty, err := money.Parse(row[8])
+		if !isAllowedParqetEventType(evType) {
+			records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_EVENT_TYPE", ReasonMessage: fmt.Sprintf("unsupported event_type %q", row[4]), SourceLocation: loc})
+			continue
+		}
+
+		qty, err := money.ParseMaxScale(row[8], money.ScaleQuantity)
 		if err != nil {
-			records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_QUANTITY", ReasonMessage: err.Error(), SourceLocation: fmt.Sprintf("%s#row=%d", filename, rowNum)})
+			records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_QUANTITY", ReasonMessage: err.Error(), SourceLocation: loc})
+			continue
+		}
+		if (evType == ledger.EventBuy || evType == ledger.EventSell) && qty.IsZero() {
+			records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_QUANTITY", ReasonMessage: "trade quantity must be non-zero", SourceLocation: loc})
+			continue
+		}
+		if evType == ledger.EventBuy && qty.IsNegative() {
+			records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_QUANTITY", ReasonMessage: "BUY quantity must be positive", SourceLocation: loc})
 			continue
 		}
 		if evType == ledger.EventSell && qty.IsPositive() {
 			qty = qty.Neg()
 		}
-		unitPrice := parseZeroableDecimal(row[9])
-		gross, err := money.Parse(row[12])
-		if err != nil {
-			records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_GROSS_AMOUNT", ReasonMessage: err.Error(), SourceLocation: fmt.Sprintf("%s#row=%d", filename, rowNum)})
+
+		unitPrice, err := parseOptionalISO(row[9], money.ScalePrice)
+		if err != nil || unitPrice.IsNegative() {
+			records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_UNIT_PRICE", ReasonMessage: "invalid unit_price", SourceLocation: loc})
 			continue
 		}
-		fee := parseZeroableDecimal(row[13])
-		tax := parseZeroableDecimal(row[14])
-		netCash, err := money.Parse(row[15])
+		gross, err := money.ParseMaxScale(row[12], money.ScaleAmount)
+		if err != nil || gross.IsNegative() {
+			records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_GROSS_AMOUNT", ReasonMessage: "invalid gross_amount", SourceLocation: loc})
+			continue
+		}
+		fee, err := parseOptionalISO(row[13], money.ScaleAmount)
+		if err != nil || fee.IsNegative() {
+			records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_FEE", ReasonMessage: "invalid fee_amount", SourceLocation: loc})
+			continue
+		}
+		tax, err := parseOptionalISO(row[14], money.ScaleAmount)
+		if err != nil || tax.IsNegative() {
+			records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_TAX", ReasonMessage: "invalid tax_amount", SourceLocation: loc})
+			continue
+		}
+		netCash, err := money.ParseMaxScale(row[15], money.ScaleAmount)
 		if err != nil {
-			records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_SETTLEMENT_AMOUNT", ReasonMessage: err.Error(), SourceLocation: fmt.Sprintf("%s#row=%d", filename, rowNum)})
+			records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_SETTLEMENT_AMOUNT", ReasonMessage: err.Error(), SourceLocation: loc})
 			continue
 		}
 
 		tradeCcy := strings.ToUpper(strings.TrimSpace(row[10]))
 		cashCcy := strings.ToUpper(strings.TrimSpace(row[16]))
+		if len(tradeCcy) != 3 || len(cashCcy) != 3 {
+			records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_CURRENCY", ReasonMessage: "trade_currency and cash_currency must be 3-letter ISO codes", SourceLocation: loc})
+			continue
+		}
+
+		// Verify qty * unitPrice == gross (scale 2 HALF_UP) for trades when unitPrice > 0.
+		if (evType == ledger.EventBuy || evType == ledger.EventSell) && unitPrice.IsPositive() {
+			calcGross, err := qty.Abs().Mul(unitPrice)
+			if err != nil {
+				records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "ARITHMETIC_ERROR", ReasonMessage: err.Error(), SourceLocation: loc})
+				continue
+			}
+			calcGrossQ, _ := calcGross.Quantize(money.ScaleSettlement)
+			grossQ, _ := gross.Quantize(money.ScaleSettlement)
+			if !calcGrossQ.Equal(grossQ) {
+				records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "SETTLEMENT_MISMATCH", ReasonMessage: "quantity * unit_price does not match gross_amount", SourceLocation: loc})
+				continue
+			}
+		}
+
 		grossEUR := gross
 		var fxStr, fxConv string
-		if strings.TrimSpace(row[11]) != "" && tradeCcy != cashCcy {
-			fxDec, err := money.Parse(row[11])
+		if tradeCcy != cashCcy {
+			if strings.TrimSpace(row[11]) == "" {
+				records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "MISSING_FX_RATE", ReasonMessage: "fx_rate_quote_per_eur is required when trade_currency != cash_currency", SourceLocation: loc})
+				continue
+			}
+			fxDec, err := money.ParseMaxScale(row[11], money.ScaleFX)
 			if err != nil || !fxDec.IsPositive() {
-				records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_FX_RATE", ReasonMessage: "invalid fx rate", SourceLocation: fmt.Sprintf("%s#row=%d", filename, rowNum)})
+				records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_FX_RATE", ReasonMessage: "invalid fx rate", SourceLocation: loc})
 				continue
 			}
 			grossEUR, err = money.ConvertToEUR(gross, fxDec, money.FXQuotePerEUR, money.ScaleSettlement)
 			if err != nil {
-				records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "FX_CONVERSION_FAILED", ReasonMessage: err.Error(), SourceLocation: fmt.Sprintf("%s#row=%d", filename, rowNum)})
+				records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "FX_CONVERSION_FAILED", ReasonMessage: err.Error(), SourceLocation: loc})
+				continue
+			}
+			fxStr, _ = fxDec.FormatFX10()
+			fxConv = string(money.FXQuotePerEUR)
+		} else if strings.TrimSpace(row[11]) != "" {
+			fxDec, err := money.ParseMaxScale(row[11], money.ScaleFX)
+			if err != nil || !fxDec.IsPositive() {
+				records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "INVALID_FX_RATE", ReasonMessage: "invalid fx rate", SourceLocation: loc})
 				continue
 			}
 			fxStr, _ = fxDec.FormatFX10()
 			fxConv = string(money.FXQuotePerEUR)
 		}
 
+		// Verify settlement equation in cash currency before marking READY (K31).
+		if err := verifyParqetSettlement(evType, grossEUR, fee, tax, netCash); err != nil {
+			records = append(records, ParsedRecord{ItemStatus: "VALIDATION_FAILED", ReasonCode: "SETTLEMENT_MISMATCH", ReasonMessage: err.Error(), SourceLocation: loc})
+			continue
+		}
+
 		rec := ParsedRecord{
 			ItemStatus:        "READY",
 			ExternalReference: strings.TrimSpace(row[1]),
-			TradeDate:         strings.TrimSpace(row[2]),
-			ValueDate:         strings.TrimSpace(row[3]),
+			TradeDate:         tradeDateStr,
+			ValueDate:         valueDateStr,
 			EventType:         evType,
 			ISIN:              strings.ToUpper(strings.TrimSpace(row[5])),
 			InstrumentName:    strings.TrimSpace(row[6]),
@@ -395,7 +519,7 @@ func ParseParqetSyntheticCSV(csvBytes []byte, filename string) ([]ParsedRecord, 
 			FXRate:            fxStr,
 			FXConvention:      fxConv,
 			WithholdingTaxEUR: "0.0000",
-			SourceLocation:    fmt.Sprintf("%s#row=%d", filename, rowNum),
+			SourceLocation:    loc,
 		}
 		rec.Quantity, _ = qty.FormatQuantity12()
 		rec.UnitPrice, _ = unitPrice.FormatPrice8()
@@ -433,15 +557,70 @@ func parseKeyValueLines(text string) map[string]string {
 	return out
 }
 
-func parseZeroableDecimal(s string) money.Decimal {
+func parseOptionalGermanOrISO(s string) (money.Decimal, error) {
 	if strings.TrimSpace(s) == "" {
-		return money.Zero()
+		return money.Zero(), nil
 	}
-	d, err := money.ParseGermanOrISO(s)
-	if err != nil {
-		return money.Zero()
+	return money.ParseGermanOrISO(s)
+}
+
+func parseOptionalISO(s string, maxScale int32) (money.Decimal, error) {
+	if strings.TrimSpace(s) == "" {
+		return money.Zero(), nil
 	}
-	return d
+	return money.ParseMaxScale(s, maxScale)
+}
+
+func isAllowedParqetEventType(et ledger.EventType) bool {
+	switch et {
+	case ledger.EventBuy, ledger.EventSell, ledger.EventDividend,
+		ledger.EventDeposit, ledger.EventWithdrawal,
+		ledger.EventFee, ledger.EventTax, ledger.EventTaxRefund, ledger.EventInterest:
+		return true
+	default:
+		return false
+	}
+}
+
+func verifyParqetSettlement(evType ledger.EventType, grossEUR, fee, tax, netCash money.Decimal) error {
+	switch evType {
+	case ledger.EventBuy:
+		s1, err := grossEUR.Add(fee)
+		if err != nil {
+			return err
+		}
+		s2, err := s1.Add(tax)
+		if err != nil {
+			return err
+		}
+		expected := s2.Neg()
+		if !expected.Equal(netCash) {
+			return fmt.Errorf("BUY net_cash_amount %s does not match -(gross %s + fee %s + tax %s) = %s",
+				netCash.CanonicalString(), grossEUR.CanonicalString(), fee.CanonicalString(), tax.CanonicalString(), expected.CanonicalString())
+		}
+	case ledger.EventSell, ledger.EventDividend:
+		s1, err := grossEUR.Sub(fee)
+		if err != nil {
+			return err
+		}
+		expected, err := s1.Sub(tax)
+		if err != nil {
+			return err
+		}
+		if !expected.Equal(netCash) {
+			return fmt.Errorf("%s net_cash_amount %s does not match (gross %s - fee %s - tax %s) = %s",
+				string(evType), netCash.CanonicalString(), grossEUR.CanonicalString(), fee.CanonicalString(), tax.CanonicalString(), expected.CanonicalString())
+		}
+	case ledger.EventDeposit:
+		if !netCash.IsPositive() {
+			return fmt.Errorf("DEPOSIT net_cash_amount must be positive")
+		}
+	case ledger.EventWithdrawal:
+		if !netCash.IsNegative() {
+			return fmt.Errorf("WITHDRAWAL net_cash_amount must be negative")
+		}
+	}
+	return nil
 }
 
 func parseAssetClass(s string) account.AssetClass {

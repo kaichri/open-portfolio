@@ -205,6 +205,33 @@ func (s *Store) SQLiteVersion(ctx context.Context) (string, error) {
 	return ver, err
 }
 
+// BumpInputRevisionTx atomically increments the persistent monotonic domain input_revision
+// inside the caller's write transaction. Cache-only writes must never call this.
+func BumpInputRevisionTx(ctx context.Context, tx *sql.Tx) (int64, error) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	var rev int64
+	err := tx.QueryRowContext(ctx, `
+		UPDATE domain_state
+		SET input_revision = input_revision + 1, updated_at = ?
+		WHERE id = 1
+		RETURNING input_revision
+	`, now).Scan(&rev)
+	if err != nil {
+		return 0, fmt.Errorf("bump domain input_revision: %w", err)
+	}
+	return rev, nil
+}
+
+// InputRevision returns the current persistent domain input_revision.
+func (s *Store) InputRevision(ctx context.Context) (int64, error) {
+	var rev int64
+	err := s.readDB.QueryRowContext(ctx, `SELECT input_revision FROM domain_state WHERE id = 1`).Scan(&rev)
+	if err != nil {
+		return 0, fmt.Errorf("read domain input_revision: %w", err)
+	}
+	return rev, nil
+}
+
 // Path returns the absolute path of the SQLite database file.
 func (s *Store) Path() string { return s.path }
 

@@ -103,6 +103,7 @@ type Service struct {
 	ledger     *ledger.Service
 	extractor  PdfTextExtractor
 	maxFileLen int
+	backupDir  string
 }
 
 func NewService(store *db.Store, accounts *account.Service, ledgerSvc *ledger.Service, extractor PdfTextExtractor) *Service {
@@ -116,6 +117,10 @@ func NewService(store *db.Store, accounts *account.Service, ledgerSvc *ledger.Se
 		extractor:  extractor,
 		maxFileLen: DefaultMaxPDFBytes,
 	}
+}
+
+func (s *Service) SetBackupDir(dir string) {
+	s.backupDir = strings.TrimSpace(dir)
 }
 
 // CreatePreviewBatch validates, extracts, classifies duplicates/conflicts, and persists a preview batch
@@ -149,22 +154,60 @@ func (s *Service) CreatePreviewBatch(ctx context.Context, in CreateBatchInput) (
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	parserVer := ParserVersionFlatexSynthetic
 	cutoverDate := in.CutoverDate
+	if cutoverDate != nil && strings.TrimSpace(*cutoverDate) != "" {
+		c := strings.TrimSpace(*cutoverDate)
+		if _, err := domain.ParseISODate(c); err != nil {
+			return BatchView{}, domain.ValidationError("INVALID_CUTOVER_DATE", "cutoverDate must be a valid YYYY-MM-DD calendar date")
+		}
+		cutoverDate = &c
+	}
 	if in.SourceType == SourceParqetSyntheticExample {
 		parserVer = ParserVersionParqetSynthetic
-		if cutoverDate == nil || strings.TrimSpace(*cutoverDate) == "" {
-			var policyCutover string
-			if err := s.store.ReadDB().QueryRowContext(ctx, `
-				SELECT cutover_date FROM source_cutover_policies
-				WHERE target_account_id = ? AND historical_source = ?
-				ORDER BY updated_at DESC LIMIT 1
-			`, in.TargetAccountID, SourceParqetSyntheticExample).Scan(&policyCutover); err == nil && policyCutover != "" {
-				c := policyCutover
-				cutoverDate = &c
-			}
+	}
+
+	// K40 / R18: Validate file limits and execute PDF/CSV extraction COMPLETELY OUTSIDE the SQLite single-writer lock!
+	type extractedFile struct {
+		file        UploadedFile
+		docHash     string
+		records     []ParsedRecord
+		parseStatus string
+		errCode     string
+	}
+	extracted := make([]extractedFile, 0, len(in.Files))
+	for _, f := range in.Files {
+		if len(f.Content) > s.maxFileLen {
+			return BatchView{}, domain.PayloadTooLargeError("FILE_TOO_LARGE", fmt.Sprintf("file %q exceeds max allowed size of %d bytes", f.Filename, s.maxFileLen))
 		}
+		docHash := domain.SHA256Hex(f.Content)
+		var records []ParsedRecord
+		var parseStatus, errCode string
+		if in.SourceType == SourceFlatexPDF {
+			records, parseStatus, errCode = ParseFlatexSyntheticPDF(ctx, s.extractor, f.Content, f.Filename)
+		} else {
+			records, parseStatus, errCode = ParseParqetSyntheticCSV(f.Content, f.Filename)
+		}
+		extracted = append(extracted, extractedFile{
+			file:        f,
+			docHash:     docHash,
+			records:     records,
+			parseStatus: parseStatus,
+			errCode:     errCode,
+		})
 	}
 
 	err := s.store.WithWriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		// K25: Resolve cutover policy inside tx (account-specific first, then global NULL target).
+		if in.SourceType == SourceParqetSyntheticExample && (cutoverDate == nil || *cutoverDate == "") {
+			resolvedCutover, err := resolveCutoverPolicyTx(ctx, tx, in.TargetAccountID, SourceParqetSyntheticExample)
+			if err != nil {
+				return err
+			}
+			if resolvedCutover != "" {
+				c := resolvedCutover
+				cutoverDate = &c
+			}
+		}
+
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO import_batches (id, source_type, target_account_id, cash_account_id, status, cutover_date, version, created_at, updated_at)
 			VALUES (?, ?, ?, ?, 'PREVIEW_READY', ?, 0, ?, ?)
@@ -177,12 +220,13 @@ func (s *Service) CreatePreviewBatch(ctx context.Context, in CreateBatchInput) (
 		seenFPInBatch := map[string]bool{}
 
 		itemIdx := 0
-		for _, f := range in.Files {
-			if len(f.Content) > s.maxFileLen {
-				return domain.ValidationError("FILE_TOO_LARGE", fmt.Sprintf("file %q exceeds max allowed size of %d bytes", f.Filename, s.maxFileLen))
-			}
+		for _, ef := range extracted {
+			f := ef.file
 			docID := uuid.NewString()
-			docHash := domain.SHA256Hex(f.Content)
+			docHash := ef.docHash
+			records := ef.records
+			parseStatus := ef.parseStatus
+			errCode := ef.errCode
 
 			// Level 1 Deduplication: check if exact file SHA-256 was already committed in an earlier batch.
 			var priorCommittedDocID string
@@ -193,14 +237,6 @@ func (s *Service) CreatePreviewBatch(ctx context.Context, in CreateBatchInput) (
 				WHERE d.sha256_hash = ? AND b.status = 'COMMITTED' AND b.target_account_id = ?
 				LIMIT 1
 			`, docHash, in.TargetAccountID).Scan(&priorCommittedDocID) == nil
-
-			var records []ParsedRecord
-			var parseStatus, errCode string
-			if in.SourceType == SourceFlatexPDF {
-				records, parseStatus, errCode = ParseFlatexSyntheticPDF(ctx, s.extractor, f.Content, f.Filename)
-			} else {
-				records, parseStatus, errCode = ParseParqetSyntheticCSV(f.Content, f.Filename)
-			}
 
 			var errCodePtr, errMsgPtr *string
 			if errCode != "" {
@@ -218,7 +254,7 @@ func (s *Service) CreatePreviewBatch(ctx context.Context, in CreateBatchInput) (
 				return err
 			}
 
-			for _, rec := range records {
+			for rowIdx, rec := range records {
 				itemID := uuid.NewString()
 				status := rec.ItemStatus
 				reasonCode := rec.ReasonCode
@@ -240,11 +276,20 @@ func (s *Service) CreatePreviewBatch(ctx context.Context, in CreateBatchInput) (
 					)
 					fpPtr = &fp
 
-					// Level 1: identical file hash already committed
-					if fileAlreadyCommitted {
+					// Level 1: identical file hash or claimed document row already committed
+					var claimedEvID string
+					rowAlreadyClaimed := tx.QueryRowContext(ctx, `
+						SELECT ledger_event_id FROM import_document_row_claims
+						WHERE target_account_id = ? AND document_sha256 = ? AND row_index = ?
+						LIMIT 1
+					`, in.TargetAccountID, docHash, rowIdx).Scan(&claimedEvID) == nil
+					if fileAlreadyCommitted || rowAlreadyClaimed {
 						status = "DUPLICATE_EXACT"
 						reasonCode = "DUPLICATE_FILE_HASH"
-						reasonMsg = "Identical file SHA-256 was already committed for this account"
+						reasonMsg = "Identical document row was already committed for this account"
+						if claimedEvID != "" {
+							matchedEventID = &claimedEvID
+						}
 					}
 
 					// Level 2: exact (source_type, primary_account_id, external_reference) match in active ledger
@@ -510,32 +555,59 @@ func (s *Service) CommitBatch(ctx context.Context, batchID string, in CommitInpu
 				fmt.Sprintf("expected batch version %d, current version %d", in.ExpectedVersion, version))
 		}
 
-		// 3. Load all items in deterministic order.
+		// 3. Load all items in deterministic order together with their document SHA-256 and per-document row index (K03).
 		rows, err := tx.QueryContext(ctx, `
-			SELECT id, status, external_reference, semantic_fingerprint, preview_payload_json
-			FROM import_items WHERE batch_id = ? ORDER BY item_index ASC
+			SELECT ii.id, ii.document_id, ii.item_index, d.sha256_hash, ii.status, ii.external_reference, ii.semantic_fingerprint, ii.preview_payload_json
+			FROM import_items ii
+			JOIN import_documents d ON d.id = ii.document_id
+			WHERE ii.batch_id = ?
+			ORDER BY ii.item_index ASC
 		`, batchID)
 		if err != nil {
 			return err
 		}
 		type rawItem struct {
 			id      string
+			docID   string
+			itemIdx int
+			docRow  int
+			docHash string
 			status  string
 			extRef  sql.NullString
 			fp      sql.NullString
 			payload sql.NullString
 		}
 		var items []rawItem
+		docRowCounters := map[string]int{}
 		for rows.Next() {
 			var it rawItem
-			if err := rows.Scan(&it.id, &it.status, &it.extRef, &it.fp, &it.payload); err != nil {
+			if err := rows.Scan(&it.id, &it.docID, &it.itemIdx, &it.docHash, &it.status, &it.extRef, &it.fp, &it.payload); err != nil {
 				rows.Close()
 				return err
 			}
+			it.docRow = docRowCounters[it.docID]
+			docRowCounters[it.docID]++
 			items = append(items, it)
 		}
 		if err := rows.Close(); err != nil {
 			return err
+		}
+
+		// Re-load current effective cutover policy at commit time inside the writer tx (K03 / K25).
+		var activeCutover string
+		var batchCutover sql.NullString
+		_ = tx.QueryRowContext(ctx, `SELECT cutover_date FROM import_batches WHERE id = ?`, batchID).Scan(&batchCutover)
+		if batchCutover.Valid && strings.TrimSpace(batchCutover.String) != "" {
+			activeCutover = strings.TrimSpace(batchCutover.String)
+		}
+		if sourceType == SourceParqetSyntheticExample {
+			policyCutover, err := resolveCutoverPolicyTx(ctx, tx, targetAcctID, SourceParqetSyntheticExample)
+			if err != nil {
+				return err
+			}
+			if policyCutover != "" && (activeCutover == "" || policyCutover < activeCutover) {
+				activeCutover = policyCutover
+			}
 		}
 
 		// 4. Verify all CONFLICT_REVIEW items have explicit valid resolutions before mutating anything.
@@ -555,6 +627,7 @@ func (s *Service) CommitBatch(ctx context.Context, batchID string, in CommitInpu
 		now := time.Now().UTC().Format(time.RFC3339Nano)
 		committedEventIDs := []string{}
 		skippedItemIDs := []string{}
+		seenFPsInCommit := map[string]bool{}
 
 		for _, it := range items {
 			shouldCommit := false
@@ -590,6 +663,50 @@ func (s *Service) CommitBatch(ctx context.Context, batchID string, in CommitInpu
 			var rec ParsedRecord
 			if err := json.Unmarshal([]byte(it.payload.String), &rec); err != nil {
 				return domain.ValidationError("CORRUPT_PREVIEW_PAYLOAD", err.Error())
+			}
+
+			// K03 / R3 / K25 / K26: Re-validate ALL deduplication & cutover invariants inside the writer tx!
+			// (a) Active external reference check first (preserves K26 DUPLICATE_EXTERNAL_REFERENCE).
+			if it.extRef.Valid && strings.TrimSpace(it.extRef.String) != "" {
+				var existingRefID string
+				if err := tx.QueryRowContext(ctx, `
+					SELECT id FROM ledger_events
+					WHERE status = 'POSTED' AND source_type = ? AND primary_account_id = ? AND external_reference = ?
+					LIMIT 1
+				`, sourceType, targetAcctID, strings.TrimSpace(it.extRef.String)).Scan(&existingRefID); err == nil {
+					return domain.ConflictError("DUPLICATE_EXTERNAL_REFERENCE",
+						"an active ledger event with the same source and external reference already exists")
+				}
+			}
+
+			// (b) Document-row uniqueness claim check (catches R3 serial & parallel commits of same file without external ID).
+			var existingClaimEventID string
+			if err := tx.QueryRowContext(ctx, `
+				SELECT ledger_event_id FROM import_document_row_claims
+				WHERE target_account_id = ? AND document_sha256 = ? AND row_index = ?
+				LIMIT 1
+			`, targetAcctID, it.docHash, it.docRow).Scan(&existingClaimEventID); err == nil {
+				return domain.ConflictError("DUPLICATE_DOCUMENT_ROW",
+					"this document row was already committed for this account; refresh preview before retrying")
+			}
+
+			// (c) Cutover policy change after preview (if item was READY without explicit IMPORT_AS_DISTINCT).
+			if it.status == "READY" && activeCutover != "" && rec.TradeDate > activeCutover {
+				return domain.ConflictError("IMPORT_PREVIEW_STALE",
+					fmt.Sprintf("item trade date %s is now after active cutover date %s; refresh preview and resolve explicitly", rec.TradeDate, activeCutover))
+			}
+
+			// (d) New semantic overlap appearing between preview and commit (when item was READY, not explicitly resolved).
+			if it.status == "READY" && it.fp.Valid && it.fp.String != "" {
+				var existingFPID string
+				if err := tx.QueryRowContext(ctx, `
+					SELECT id FROM ledger_events
+					WHERE status = 'POSTED' AND primary_account_id = ? AND semantic_fingerprint = ?
+					LIMIT 1
+				`, targetAcctID, it.fp.String).Scan(&existingFPID); err == nil || seenFPsInCommit[it.fp.String] {
+					return domain.ConflictError("IMPORT_CONFLICT_CHANGED",
+						"a matching booking appeared in the ledger after preview was created; refresh preview and resolve conflict explicitly")
+				}
 			}
 
 			// Upsert instrument by ISIN when present.
@@ -636,6 +753,22 @@ func (s *Service) CommitBatch(ctx context.Context, batchID string, in CommitInpu
 			})
 			if err != nil {
 				return err
+			}
+
+			// Atomically record document-row claim in SQLite so no concurrent/subsequent preview can ever re-book it (K03).
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO import_document_row_claims (
+					id, target_account_id, document_sha256, row_index, source_type,
+					ledger_event_id, import_batch_id, import_item_id, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`, uuid.NewString(), targetAcctID, it.docHash, it.docRow, sourceType, ev.ID, batchID, it.id, now); err != nil {
+				if strings.Contains(strings.ToLower(err.Error()), "unique") {
+					return domain.ConflictError("DUPLICATE_DOCUMENT_ROW", "this document row was already committed for this account")
+				}
+				return err
+			}
+			if it.fp.Valid && it.fp.String != "" {
+				seenFPsInCommit[it.fp.String] = true
 			}
 
 			committedEventIDs = append(committedEventIDs, ev.ID)

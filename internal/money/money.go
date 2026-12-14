@@ -44,18 +44,22 @@ func Zero() Decimal {
 	return Decimal{d: *apd.New(0, 0)}
 }
 
-// Parse parses a strict decimal string (no floats, no NaN/Inf, no whitespace).
+// Parse parses a strict canonical ISO decimal string (plain digits with optional leading +/- and single dot).
+// Scientific notation (e.g. 1e3), NaN, Infinity, commas, and malformed separators are strictly rejected (K34).
 func Parse(s string) (Decimal, error) {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
 		return Decimal{}, fmt.Errorf("empty decimal string")
 	}
+	if !isCanonicalISODecimal(trimmed) {
+		return Decimal{}, fmt.Errorf("invalid canonical decimal format")
+	}
 	d, _, err := apd.NewFromString(trimmed)
 	if err != nil {
-		return Decimal{}, fmt.Errorf("invalid decimal %q: %w", s, err)
+		return Decimal{}, fmt.Errorf("invalid decimal: %w", err)
 	}
 	if d.Form != apd.Finite {
-		return Decimal{}, fmt.Errorf("non-finite decimal %q not allowed", s)
+		return Decimal{}, fmt.Errorf("non-finite decimal not allowed")
 	}
 	return Decimal{d: *d}, nil
 }
@@ -69,16 +73,129 @@ func MustParse(s string) Decimal {
 	return v
 }
 
-// ParseGermanOrISO parses either standard dot notation ("1005.90") or German/AT broker notation ("1.005,90").
+// ParseMaxScale parses a strict canonical ISO decimal and rejects inputs exceeding maxScale fractional digits (K34/K46).
+func ParseMaxScale(s string, maxScale int32) (Decimal, error) {
+	trimmed := strings.TrimSpace(s)
+	d, err := Parse(trimmed)
+	if err != nil {
+		return Decimal{}, err
+	}
+	if dot := strings.IndexByte(trimmed, '.'); dot >= 0 {
+		fracLen := int32(len(trimmed) - dot - 1)
+		if fracLen > maxScale {
+			return Decimal{}, fmt.Errorf("decimal precision %d exceeds maximum allowed scale %d", fracLen, maxScale)
+		}
+	}
+	return d, nil
+}
+
+func isCanonicalISODecimal(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	i := 0
+	if s[0] == '+' || s[0] == '-' {
+		i = 1
+		if len(s) == 1 {
+			return false
+		}
+	}
+	hasDigit := false
+	hasDot := false
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			hasDigit = true
+			continue
+		}
+		if c == '.' && !hasDot {
+			hasDot = true
+			continue
+		}
+		return false
+	}
+	if !hasDigit {
+		return false
+	}
+	// Reject trailing or leading bare dot like ".5" or "5."? Keep ".5" rejected unless leading digit exists:
+	if strings.HasPrefix(s, ".") || strings.HasPrefix(s, "+.") || strings.HasPrefix(s, "-.") || strings.HasSuffix(s, ".") {
+		return false
+	}
+	return true
+}
+
+// ParseGerman parses strict German/AT broker notation ("1.005,90" or "5,90" or "100").
+// Ambiguous single-dot strings without comma (e.g. "1.234") are rejected unless matching valid dot-thousands or comma decimal.
+func ParseGerman(s string) (Decimal, error) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return Decimal{}, fmt.Errorf("empty decimal string")
+	}
+	if strings.ContainsAny(trimmed, "eE") {
+		return Decimal{}, fmt.Errorf("scientific notation not allowed")
+	}
+	sign := ""
+	rest := trimmed
+	if rest[0] == '+' || rest[0] == '-' {
+		sign = rest[:1]
+		rest = rest[1:]
+		if rest == "" {
+			return Decimal{}, fmt.Errorf("invalid German decimal")
+		}
+	}
+	if strings.Contains(rest, ",") {
+		parts := strings.Split(rest, ",")
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return Decimal{}, fmt.Errorf("invalid German decimal comma format")
+		}
+		intPart := parts[0]
+		fracPart := parts[1]
+		if strings.Contains(intPart, ".") {
+			groups := strings.Split(intPart, ".")
+			if len(groups[0]) < 1 || len(groups[0]) > 3 || !allDigits(groups[0]) {
+				return Decimal{}, fmt.Errorf("invalid German thousands grouping")
+			}
+			for _, g := range groups[1:] {
+				if len(g) != 3 || !allDigits(g) {
+					return Decimal{}, fmt.Errorf("invalid German thousands grouping")
+				}
+			}
+			intPart = strings.Join(groups, "")
+		} else if !allDigits(intPart) {
+			return Decimal{}, fmt.Errorf("invalid German integer digits")
+		}
+		if !allDigits(fracPart) {
+			return Decimal{}, fmt.Errorf("invalid German fraction digits")
+		}
+		return Parse(sign + intPart + "." + fracPart)
+	}
+	// No comma: accept plain integers only (reject ambiguous dot-only like "1.234")
+	if !allDigits(rest) {
+		return Decimal{}, fmt.Errorf("ambiguous or invalid German decimal without comma")
+	}
+	return Parse(sign + rest)
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseGermanOrISO parses either strict German/AT notation (when comma is present) or strict canonical ISO notation.
 func ParseGermanOrISO(s string) (Decimal, error) {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
 		return Decimal{}, fmt.Errorf("empty decimal string")
 	}
 	if strings.Contains(trimmed, ",") {
-		// German/AT format: '.' thousands separator, ',' decimal separator
-		trimmed = strings.ReplaceAll(trimmed, ".", "")
-		trimmed = strings.ReplaceAll(trimmed, ",", ".")
+		return ParseGerman(trimmed)
 	}
 	return Parse(trimmed)
 }

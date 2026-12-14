@@ -15,7 +15,11 @@ import (
 // - GET  /api/v1/credit/history         -> portfolio_get_credit_history
 
 func (s *Server) handleGetCreditRisk(w http.ResponseWriter, r *http.Request) {
-	asOf := r.URL.Query().Get("asOf")
+	asOf, err := validateOptionalAsOf(r.URL.Query().Get("asOf"))
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
 	res, err := s.credit.GetCreditRisk(r.Context(), asOf)
 	if err != nil {
 		writeDomainError(w, r, err)
@@ -25,7 +29,11 @@ func (s *Server) handleGetCreditRisk(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetCreditCollateral(w http.ResponseWriter, r *http.Request) {
-	asOf := r.URL.Query().Get("asOf")
+	asOf, err := validateOptionalAsOf(r.URL.Query().Get("asOf"))
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
 	res, err := s.credit.GetCollateral(r.Context(), asOf)
 	if err != nil {
 		writeDomainError(w, r, err)
@@ -35,8 +43,11 @@ func (s *Server) handleGetCreditCollateral(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleGetCreditHistory(w http.ResponseWriter, r *http.Request) {
-	from := r.URL.Query().Get("from")
-	to := r.URL.Query().Get("to")
+	from, to, err := validateOptionalRange(r.URL.Query().Get("from"), r.URL.Query().Get("to"))
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
 	res, err := s.credit.GetCreditHistory(r.Context(), from, to)
 	if err != nil {
 		writeDomainError(w, r, err)
@@ -51,6 +62,14 @@ func (s *Server) handleStressTest(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, err)
 		return
 	}
+	if in.AsOf != "" {
+		norm, err := validateOptionalAsOf(in.AsOf)
+		if err != nil {
+			writeDomainError(w, r, err)
+			return
+		}
+		in.AsOf = norm
+	}
 	res, err := s.credit.SimulateStress(r.Context(), in)
 	if err != nil {
 		writeDomainError(w, r, err)
@@ -64,6 +83,14 @@ func (s *Server) handleSimulateTrade(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(r, &in); err != nil {
 		writeDomainError(w, r, err)
 		return
+	}
+	if in.AsOf != "" {
+		norm, err := validateOptionalAsOf(in.AsOf)
+		if err != nil {
+			writeDomainError(w, r, err)
+			return
+		}
+		in.AsOf = norm
 	}
 	res, err := s.credit.SimulateTrade(r.Context(), in)
 	if err != nil {
