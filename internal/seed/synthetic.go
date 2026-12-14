@@ -7,6 +7,7 @@ import (
 
 	"dev.openportfolio/app/internal/account"
 	"dev.openportfolio/app/internal/coinbase"
+	"dev.openportfolio/app/internal/credit"
 	"dev.openportfolio/app/internal/db"
 	"dev.openportfolio/app/internal/imports"
 	"dev.openportfolio/app/internal/ledger"
@@ -461,6 +462,85 @@ func SeedSyntheticPortfolio(ctx context.Context, store *db.Store, extractor impo
 	baseCBSvc := coinbase.NewService(store, acctSvc, ledgerSvc, mdSvc, baseCBClient)
 	if _, err := baseCBSvc.ReconcileBalances(ctx, ""); err != nil {
 		return err
+	}
+
+	// M4: Seed versioned individual lending factors (UNCONFIRMED_MODEL / IN-04, totaling exact 60,000.00 EUR on 2026-12-11
+	// so canonical M2/M3 baseline of 30,000.00 EUR headroom stays bit-identical, while Gold ETC stays unconfigured/missing!).
+	creditSvc := credit.NewService(store, acctSvc, mdSvc)
+	end2025 := "2025-12-31"
+	for _, lf := range []credit.UpsertLendingFactorInput{
+		// Historical rule change on ACWI ETF (65% in 2024-2025 -> 60% from 2026-01-01) for historical credit chart!
+		{InstrumentID: instACWI.ID, Venue: "XETRA", LendingPct: "65.00", RuleSource: credit.RuleSourceUnconfirmedModel, ValidFrom: "2024-01-01", ValidTo: &end2025, Notes: "Historischer Modellwert (unbestätigt, IN-04)"},
+		{InstrumentID: instACWI.ID, Venue: "XETRA", LendingPct: "60.00", RuleSource: credit.RuleSourceUnconfirmedModel, ValidFrom: "2026-01-01", Notes: "Aktueller Modellwert XETRA (unbestätigt, IN-04)"},
+		{InstrumentID: instUS.ID, Venue: "", LendingPct: "60.00", RuleSource: credit.RuleSourceUnconfirmedModel, ValidFrom: "2024-01-01", Notes: "Aktien-Modellwert (unbestätigt, IN-04)"},
+		{InstrumentID: instEUDV.ID, Venue: "XSTU", LendingPct: "60.00", RuleSource: credit.RuleSourceUnconfirmedModel, ValidFrom: "2024-01-01", Notes: "ETF-Modellwert Börse Stuttgart (unbestätigt, IN-04)"},
+		// Note: instGold (Synthetic Physical Gold ETC) intentionally has NO lending factor & NO quote -> tests missing data transparency!
+	} {
+		if _, err := creditSvc.UpsertLendingFactor(ctx, lf); err != nil {
+			return err
+		}
+	}
+
+	// Configurable credit interest rate (UNCONFIRMED_MODEL / IN-04)
+	if _, err := creditSvc.UpsertInterestRate(ctx, credit.UpsertInterestRateInput{
+		AnnualRatePct: "5.90",
+		RuleSource:    credit.RuleSourceUnconfirmedModel,
+		ValidFrom:     "2025-01-01",
+		Notes:         "Synthetischer Modell-Sollzinssatz (nicht aus realem Flatex-Vertrag, IN-04).",
+	}); err != nil {
+		return err
+	}
+
+	// Broker-reported Flatex snapshot (explicitly separated from calculated 30,000.00 EUR headroom!)
+	if _, err := creditSvc.UpsertReportedSnapshot(ctx, credit.UpsertReportedSnapshotInput{
+		AsOf:                  SyntheticAsOfDate,
+		ReportedAvailableEUR:  "28500.00",
+		OpenOrdersReservedEUR: "0.00",
+		OtherRestrictionsEUR:  "0.00",
+		SourceLabel:           "Flatex AT Meldung (synthetische Referenz)",
+		Notes:                 "Illustriert die Trennung zwischen berechnetem Modell (30.000,00 €) und gemeldetem Flatex-Verfügungsbetrag (28.500,00 €).",
+	}); err != nil {
+		return err
+	}
+
+	// Default stress scenario presets for side-by-side comparison
+	for _, sc := range []credit.UpsertStressScenarioInput{
+		{
+			Name:        "Korrektur (−15 %)",
+			Description: "Moderater globaler Marktrückgang um 15 % bei unveränderten Beleihungsfaktoren.",
+			IsPreset:    true,
+			Config:      credit.StressRequest{GlobalDropPct: "15.00"},
+		},
+		{
+			Name:        "Referenzfall (−25 % / −20 pp)",
+			Description: "Kombinierter Referenzfall: −25 % Kursrückgang & −20 pp Beleihungsreduktion (exakter Grenzwert 0,00 €).",
+			IsPreset:    true,
+			Config:      credit.StressRequest{GlobalDropPct: "25.00", GlobalLendingReductionPct: "20.00"},
+		},
+		{
+			Name:        "Aktien-/ETF-Crash + Zinsanstieg",
+			Description: "Differenzierter Stress: −40 % Aktien, −30 % ETFs, −15 % Gold, −10 pp Beleihung, +1,50 % Zins.",
+			IsPreset:    true,
+			Config: credit.StressRequest{
+				AssetClassDrops:           map[string]string{"EQUITY": "40.00", "ETF": "30.00", "ETC": "15.00"},
+				GlobalLendingReductionPct: "10.00",
+				InterestRateDeltaPct:      "1.50",
+			},
+		},
+		{
+			Name:        "Extremstress (−55 % + 10k Ziehung)",
+			Description: "Schwerer Markteinbruch (−55 %) kombiniert mit +10.000 € zusätzlicher Kreditinanspruchnahme.",
+			IsPreset:    true,
+			Config: credit.StressRequest{
+				GlobalDropPct:        "55.00",
+				CreditDeltaEUR:       "10000.00",
+				InterestRateDeltaPct: "2.00",
+			},
+		},
+	} {
+		if _, err := creditSvc.UpsertScenario(ctx, sc); err != nil {
+			return err
+		}
 	}
 
 	return nil

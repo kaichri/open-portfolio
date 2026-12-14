@@ -51,6 +51,10 @@ Schreiboperationen für Kontostammdaten und fachliche Regelsätze werden beim Sp
   - Benutzerdefinierte Ansichten: `GET/POST /api/v1/views`, `PUT/DELETE /api/v1/views/{id}` (adressierbar als `scope=view:<id>` auf allen Bewertungs-, Performance-, Allokations-, Ertrags- und Aktivitätsendpunkten).
   - Coinbase Read-Only Integration & Bestandsabgleich: `GET /api/v1/integrations/coinbase`, `POST /api/v1/integrations/coinbase/sync`, `POST /api/v1/integrations/coinbase/reconcile`, `POST /api/v1/integrations/coinbase/csv-import`.
   - Historische Parqet-Migrationsvorbereitung: `GET /api/v1/imports/migration/plan`, `PUT /api/v1/imports/migration/policies`.
+- **M4 Endpunkte (implementiert, Detailvertrag in [m4-credit-and-stress-contracts.md](../contracts/m4-credit-and-stress-contracts.md)):**
+  - Kreditrisiko, Sicherheiten & Historie (Read-Only): `GET /api/v1/credit/risk`, `GET /api/v1/credit/collateral`, `GET /api/v1/credit/history`.
+  - Interaktive Stress- & Trade-Simulation (strikt Read-Only, unverbindlich, ohne Ledger-Änderung): `POST /api/v1/credit/stress`, `POST /api/v1/credit/simulate-trade`.
+  - Regel-, Zins-, Meldungs- & Szenarioverwaltung: `GET/POST /api/v1/credit/lending-factors`, `GET/POST /api/v1/credit/rates`, `GET/POST /api/v1/credit/reported-snapshots`, `GET/POST /api/v1/credit/scenarios`, `DELETE /api/v1/credit/scenarios/{id}`.
 
 ## MCP-Endpunkt & optionale CK-MCP-Integration (M6)
 
@@ -58,7 +62,7 @@ Privater **Streamable-HTTP-Endpunkt `/mcp`** als integraler Bestandteil desselbe
 
 - **Gemeinsamer deterministischer Kern:** UI, REST (`/api/v1/*`) und `/mcp` rufen exakt dieselben deterministischen Go-Domain-Services auf. Keine LLM-Rechenlogik, kein direkter Datenbankzugriff durch externe Agents.
 - **Getrennte Lese- und Schreibberechtigungen:**
-  - **Lesende Tools (`mcp:read`):** Portfolio-Bilanz (`get_portfolio_summary`), Positionen (`list_positions`, `get_position_detail`), Transaktionen/Ledger (`list_activities`), Performance (`get_performance`, TWR/IZF/Drawdown), Bestands- und Kontosaldenabgleich (`reconcile_balances`), Kreditstatus und Stresssimulationen (`get_credit_status`, `simulate_credit_stress`).
+  - **Lesende Tools (`mcp:read`):** Portfolio-Bilanz (`get_portfolio_summary`), Positionen (`list_positions`, `get_position_detail`), Transaktionen/Ledger (`list_activities`), Performance (`get_performance`, TWR/IZF/Drawdown), Bestands- und Kontosaldenabgleich (`reconcile_balances`) sowie die in M4 vertraglich vorbereiteten Kredit- und Simulationstools (`portfolio_get_credit_risk` → `GET /api/v1/credit/risk`, `portfolio_get_collateral` → `GET /api/v1/credit/collateral`, `portfolio_stress_test` → `POST /api/v1/credit/stress`, `portfolio_simulate_trade` → `POST /api/v1/credit/simulate-trade`, `portfolio_get_credit_history` → `GET /api/v1/credit/history`).
   - **Schreibende Tools (`mcp:write`, separat autorisiert):** Importvorschau & atomare Übernahme (`preview_import`, `commit_import`), Erfassung fehlender Transaktionen (`record_transaction`), unveränderliche Korrekturbuchungen per Storno/Ersatz (`revise_transaction`), Coinbase-Sync-Trigger (`trigger_coinbase_sync`) und Marktdaten-Aktualisierung (`refresh_market_data`).
 - **Sicherheits- und Integritätsregeln:**
   - Explizite Bestätigungspflicht für manuelle KI-initiierte Schreiboperationen (zweistufiges Vorschau-/Bestätigungs-Token); kontrollierte automatische Synchronisierungen nur über ausdrücklich autorisierte Jobs.

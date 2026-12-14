@@ -16,6 +16,7 @@ import (
 	"dev.openportfolio/app/internal/backup"
 	"dev.openportfolio/app/internal/coinbase"
 	"dev.openportfolio/app/internal/costbasis"
+	"dev.openportfolio/app/internal/credit"
 	"dev.openportfolio/app/internal/db"
 	"dev.openportfolio/app/internal/domain"
 	"dev.openportfolio/app/internal/imports"
@@ -46,6 +47,7 @@ type Server struct {
 	valuation  *valuation.Engine
 	imports    *imports.Service
 	coinbase   *coinbase.Service
+	credit     *credit.Service
 	extractor  imports.PdfTextExtractor
 	handler    http.Handler
 }
@@ -77,6 +79,7 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 		}
 	}
 	cbSyncSvc := coinbase.NewService(store, acctSvc, ledgerSvc, mdSvc, cbClient)
+	creditSvc := credit.NewService(store, acctSvc, mdSvc)
 
 	s := &Server{
 		cfg:        cfg,
@@ -88,6 +91,7 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 		valuation:  valEng,
 		imports:    impSvc,
 		coinbase:   cbSyncSvc,
+		credit:     creditSvc,
 		extractor:  extractor,
 	}
 
@@ -127,6 +131,20 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 	mux.HandleFunc("GET /api/v1/allocation", s.handleGetAllocation)
 	mux.HandleFunc("GET /api/v1/income", s.handleGetIncome)
 	mux.HandleFunc("GET /api/v1/credit", s.handleGetCredit)
+
+	// M4 Credit, Versioned Collateral, History & Read-Only Stress/Trade Simulators (MCP-ready REST contracts)
+	mux.HandleFunc("GET /api/v1/credit/risk", s.handleGetCreditRisk)
+	mux.HandleFunc("GET /api/v1/credit/collateral", s.handleGetCreditCollateral)
+	mux.HandleFunc("GET /api/v1/credit/history", s.handleGetCreditHistory)
+	mux.HandleFunc("POST /api/v1/credit/stress", s.handleStressTest)
+	mux.HandleFunc("POST /api/v1/credit/simulate-trade", s.handleSimulateTrade)
+	mux.HandleFunc("GET /api/v1/credit/lending-factors", s.handleListLendingFactors)
+	mux.HandleFunc("POST /api/v1/credit/lending-factors", s.handleUpsertLendingFactor)
+	mux.HandleFunc("POST /api/v1/credit/rates", s.handleUpsertCreditRate)
+	mux.HandleFunc("POST /api/v1/credit/reported-snapshots", s.handleUpsertReportedSnapshot)
+	mux.HandleFunc("GET /api/v1/credit/scenarios", s.handleListStressScenarios)
+	mux.HandleFunc("POST /api/v1/credit/scenarios", s.handleUpsertStressScenario)
+	mux.HandleFunc("DELETE /api/v1/credit/scenarios/{id}", s.handleDeleteStressScenario)
 	mux.HandleFunc("POST /api/v1/market-data/prices", s.handleUpsertPrices)
 	mux.HandleFunc("POST /api/v1/market-data/fx", s.handleUpsertFX)
 	mux.HandleFunc("GET /api/v1/costs", s.handleGetCosts)
@@ -196,7 +214,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":       "ok",
 		"service":      "openportfolio",
-		"milestone":    "M3",
+		"milestone":    "M4",
 		"pdfExtractor": s.extractor.BackendName(),
 		"timezone":     s.cfg.Timezone,
 		"timestampUtc": time.Now().UTC().Format(time.RFC3339),

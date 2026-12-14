@@ -706,3 +706,319 @@ export function useUpsertCutoverPolicy() {
     },
   });
 }
+
+// --- M4: Credit Risk, Versioned Collateral, History & Read-Only Stress/Trade Simulators ---
+
+export interface CollateralPositionDTO {
+  instrumentId: string;
+  name: string;
+  shortTicker: string;
+  isin?: string | null;
+  cryptoId?: string | null;
+  accountId: string;
+  accountName: string;
+  provider: string;
+  assetClass: string;
+  venue?: string;
+  quantity: string;
+  quantityScale: number;
+  priceEur: string | null;
+  quoteDate?: string;
+  quoteQuality: QuoteQuality;
+  marketValueEur: string | null;
+  lendingFactorStatus: 'CONFIGURED' | 'UNCONFIRMED' | 'MISSING' | 'EXCLUDED';
+  lendingFactorPct: string | null;
+  lendingFactorSource?: string;
+  lendingFactorValidFrom?: string;
+  collateralValueEur: string;
+  collateralSharePct: string;
+  eligible: boolean;
+  exclusionReason?: string;
+}
+
+export interface CollateralResponseDTO {
+  asOf: string;
+  methodVersion: string;
+  facilityId?: string;
+  facilityName?: string;
+  dataStatus: string;
+  missingQuoteCount: number;
+  staleQuoteCount: number;
+  missingLendingFactorCount: number;
+  unconfirmedRuleCount: number;
+  eligibleMarketValueEur: string;
+  totalCollateralValueEur: string;
+  weightedAvgLendingPct: string;
+  excludedCoinbaseValueEur: string;
+  excludedCoinbaseCashEur: string;
+  eligiblePositions: CollateralPositionDTO[];
+  excludedPositions: CollateralPositionDTO[];
+  warnings: string[];
+}
+
+export interface CreditRiskResponseDTO {
+  asOf: string;
+  methodVersion: string;
+  facilityId?: string;
+  facilityName?: string;
+  ruleVersion: string;
+  dataStatus: string;
+  calculatedModel: {
+    contractCreditLimitEur: string;
+    eligibleMarketValueEur: string;
+    totalCollateralValueEur: string;
+    effectiveCreditLineEur: string;
+    limitingFactor: 'COLLATERAL_BOUND' | 'CONTRACT_LIMIT_BOUND' | 'EQUAL';
+    bookedCreditBalanceEur: string;
+    openOrdersReservedEur: string;
+    otherRestrictionsEur: string;
+    restrictionsDataAvailable: boolean;
+    availableCreditEur: string;
+    safetyBufferEur: string;
+    contractHeadroomEur: string;
+    shortfallEur: string;
+    creditUtilizationPct: string;
+    criticalDropPct: string | null;
+    riskStatus: 'SAFE' | 'WARNING' | 'CRITICAL' | 'SHORTFALL';
+    weightedAvgLendingPct: string;
+    grossPortfolioAssetsEur: string;
+    portfolioNetWorthEur: string;
+    excludedCoinbaseTotalEur: string;
+  };
+  brokerReported: {
+    available: boolean;
+    asOf?: string;
+    reportedAvailableEur: string | null;
+    openOrdersReservedEur: string;
+    otherRestrictionsEur: string;
+    deltaToCalculatedEur: string | null;
+    sourceLabel?: string;
+    notes?: string;
+  };
+  interestAndCosts: {
+    bookedInterestEur: string;
+    bookedCreditFeesEur: string;
+    configuredAnnualRatePct: string | null;
+    rateSource?: string;
+    rateValidFrom?: string;
+    projectedAnnualInterestEur: string | null;
+    projectedMonthlyInterestEur: string | null;
+  };
+  missingQuoteCount: number;
+  staleQuoteCount: number;
+  missingFactorCount: number;
+  unconfirmedRuleNotices: string[];
+  warnings: string[];
+}
+
+export interface StressRequestDTO {
+  asOf?: string;
+  scenarioName?: string;
+  globalDropPct?: string;
+  assetClassDrops?: Record<string, string>;
+  instrumentDrops?: Record<string, string>;
+  globalLendingReductionPct?: string;
+  instrumentLendingFactorsPct?: Record<string, string>;
+  creditDeltaEur?: string;
+  interestRateDeltaPct?: string;
+}
+
+export interface StressResultSummaryDTO {
+  eligibleMarketValueEur: string;
+  totalCollateralValueEur: string;
+  contractCreditLimitEur: string;
+  effectiveCreditLineEur: string;
+  limitingFactor: string;
+  bookedCreditBalanceEur: string;
+  openOrdersReservedEur: string;
+  otherRestrictionsEur: string;
+  availableCreditEur: string;
+  safetyBufferEur: string;
+  shortfallEur: string;
+  creditUtilizationPct: string;
+  remainingCriticalDropPct: string | null;
+  riskStatus: 'SAFE' | 'WARNING' | 'CRITICAL' | 'SHORTFALL';
+  effectiveAnnualRatePct: string | null;
+  projectedAnnualInterestEur: string | null;
+  projectedMonthlyInterestEur: string | null;
+}
+
+export interface StressedPositionDTO {
+  instrumentId: string;
+  name: string;
+  shortTicker: string;
+  isin?: string | null;
+  assetClass: string;
+  appliedPriceDropPct: string;
+  baseMarketValueEur: string | null;
+  stressedMarketValueEur: string | null;
+  baseLendingPct: string | null;
+  stressedLendingPct: string | null;
+  baseCollateralEur: string;
+  stressedCollateralEur: string;
+  collateralDeltaEur: string;
+  quoteQuality: string;
+  lendingFactorStatus: string;
+}
+
+export interface StressResponseDTO {
+  simulationOnly: boolean;
+  nonBinding: boolean;
+  asOf: string;
+  methodVersion: string;
+  scenarioName?: string;
+  baseline: StressResultSummaryDTO;
+  stressed: StressResultSummaryDTO;
+  positions: StressedPositionDTO[];
+  warnings: string[];
+}
+
+export interface TradeSimulationRequestDTO {
+  asOf?: string;
+  side: 'BUY' | 'SELL';
+  instrumentId: string;
+  grossAmountEur: string;
+  feeEur?: string;
+  fundingSource: 'CREDIT' | 'CASH';
+  overrideLendingPct?: string;
+}
+
+export interface TradeSimulationResponseDTO {
+  simulationOnly: boolean;
+  nonBinding: boolean;
+  asOf: string;
+  side: string;
+  instrumentId: string;
+  instrumentName: string;
+  fundingSource: string;
+  grossAmountEur: string;
+  feeEur: string;
+  appliedLendingPct: string;
+  collateralDeltaEur: string;
+  creditBalanceDeltaEur: string;
+  availableCreditDeltaEur: string;
+  safetyBufferDeltaEur: string;
+  annualInterestDeltaEur: string | null;
+  feasible: boolean;
+  before: StressResultSummaryDTO;
+  after: StressResultSummaryDTO;
+  warnings: string[];
+}
+
+export interface CreditHistoryResponseDTO {
+  from: string;
+  to: string;
+  methodVersion: string;
+  totalBookedInterestEur: string;
+  totalBookedFeesEur: string;
+  series: {
+    date: string;
+    bookedCreditEur: string;
+    eligibleMarketValueEur: string;
+    totalCollateralValueEur: string;
+    effectiveCreditLineEur: string;
+    availableCreditEur: string;
+    creditUtilizationPct: string;
+    portfolioNetWorthEur: string;
+    dataStatus: string;
+  }[];
+  interestAndFeeEvents: {
+    id: string;
+    date: string;
+    eventType: string;
+    amountEur: string;
+    notes?: string;
+  }[];
+}
+
+export interface SavedStressScenarioDTO {
+  id: string;
+  name: string;
+  description?: string;
+  config: StressRequestDTO;
+  isPreset: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function useCreditRisk(asOf: string = DEFAULT_AS_OF) {
+  return useQuery({
+    queryKey: ['credit-risk', asOf],
+    queryFn: () => apiFetch<CreditRiskResponseDTO>(`/api/v1/credit/risk?asOf=${encodeURIComponent(asOf)}`),
+  });
+}
+
+export function useCreditCollateral(asOf: string = DEFAULT_AS_OF) {
+  return useQuery({
+    queryKey: ['credit-collateral', asOf],
+    queryFn: () => apiFetch<CollateralResponseDTO>(`/api/v1/credit/collateral?asOf=${encodeURIComponent(asOf)}`),
+  });
+}
+
+export function useCreditHistory(from = '2025-01-01', to = DEFAULT_AS_OF) {
+  return useQuery({
+    queryKey: ['credit-history', from, to],
+    queryFn: () =>
+      apiFetch<CreditHistoryResponseDTO>(
+        `/api/v1/credit/history?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
+      ),
+  });
+}
+
+export function useStressScenarios() {
+  return useQuery({
+    queryKey: ['credit-scenarios'],
+    queryFn: () => apiFetch<{ items: SavedStressScenarioDTO[] }>('/api/v1/credit/scenarios'),
+  });
+}
+
+export function useRunStressTest(req: StressRequestDTO, enabled = true) {
+  return useQuery({
+    queryKey: ['credit-stress', req],
+    enabled,
+    placeholderData: (prev) => prev,
+    queryFn: () =>
+      apiFetch<StressResponseDTO>('/api/v1/credit/stress', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(req),
+      }),
+  });
+}
+
+export function useSimulateTrade() {
+  return useMutation({
+    mutationFn: (req: TradeSimulationRequestDTO) =>
+      apiFetch<TradeSimulationResponseDTO>('/api/v1/credit/simulate-trade', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(req),
+      }),
+  });
+}
+
+export function useSaveStressScenario() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { name: string; description?: string; config: StressRequestDTO }) =>
+      apiFetch<SavedStressScenarioDTO>('/api/v1/credit/scenarios', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['credit-scenarios'] });
+    },
+  });
+}
+
+export function useDeleteStressScenario() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      apiFetch<void>(`/api/v1/credit/scenarios/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['credit-scenarios'] });
+    },
+  });
+}

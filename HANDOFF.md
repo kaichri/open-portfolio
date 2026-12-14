@@ -21,14 +21,15 @@ Stand: 2026-12-14
   - Vollständiger Go-API-Integrationstest ([internal/api/m2c_api_test.go](internal/api/m2c_api_test.go)) und alle **13/13 Playwright-Abnahmetests (`UI01`–`UI13`)** inkl. simulierter `503`-Retry-Wiederherstellung, realem SQLite-Parqet-Konflikt-Commit (`Idempotency-Key`), Spaltenpersistenz und `axe-core` (0 Critical/Serious) gegen das laufende Go-Binary bestanden.
 - **M2d · Qualität, 20k/10y-Benchmark, WAL-I/O & Voll-Docker-Abnahme (2026-12-11, abgeschlossen & freigegeben, Tag `m2-complete` `82cafa2`):**
   - 20.000-Buchungen-/10-Jahres-Benchmark mit Snapshot-Cache-Read + Single-Pass-Sweep, WAL-I/O-Prüfung, Playwright 13/13, Live-Browser-QA und 3-Stage-Docker-Verifikation bestanden und vom Betreiber freigegeben.
-- **M3 · Coinbase und Konsolidierung (2026-12-14, abgeschlossen, Tag `m3-complete`):**
-  - Versionierte SQLite-Migration [0003_coinbase_sync_and_migration.sql](internal/db/migrations/0003_coinbase_sync_and_migration.sql) (`sync_runs`, `pending_external_transfers`, `balance_reconciliation_snapshots`, `source_cutover_policies`, alle `STRICT`).
-  - **Lesender Coinbase-Adapter & CSV-Fallback** ([internal/coinbase/](internal/coinbase/service.go)): Strikte Read-Only-Grenze (`ReadOnlyClient`, HTTP-`GET`-only, Fail-Closed ohne Credentials), synthetischer Fixture-Client für Tests/Demo, Coinbase-CSV-Fallback-Parser ([csv_parser.go](internal/coinbase/csv_parser.go)). Unterstützt Krypto-Käufe, Sparpläne (`RECURRING_BUY`), Verkäufe (FIFO), Swaps (`CRYPTO_SWAP`, atomarer FIFO-Abgang + neuer Lot-Zugang ohne externen Cashflow/TWR-Verzerrung), Staking-Rewards (`DIVIDEND` mit `POSITION`-Leg + Ertragszählung in `/api/v1/income`), Gebühren & interne Transfers (`TWR = 0,00 %`).
-  - **Idempotenz, Cursor-Watermark & Bestandsabgleich pro Asset:** Quellenübergreifende Dublettenprüfung (`COINBASE_API ↔ COINBASE_CSV`), Watermark-Schutz für noch offene Transfers (rücken erst nach Finalisierung vor), deterministischer Bestandsabgleich (`MATCHED`, `PENDING_TRANSFER`, `DISCREPANCY`) in `apd/v3` bis 8 Nachkommastellen.
-  - **Getrennte, konsolidierte & benutzerdefinierte Portfolioansichten:** Vollständiges CRUD (`/api/v1/views`), nahtlos als `scope=view:<id>` auf allen Bewertungs-, Performance-, Allokations-, Ertrags- und Aktivitätsendpunkten; strikte Flatex-Kreditsicherheiten-Isolation in sämtlichen Ansichten (Coinbase stets `0,00 €` Sicherheit).
-  - **Historische Parqet-Migrationsvorbereitung:** Konfigurierbare Cutover-Policies (`PARQET_TO_FLATEX`, `PARQET_TO_COINBASE`), automatische Cutover-Durchsetzung in der Importvorschau, `GET /api/v1/imports/migration/plan` & `PUT /api/v1/imports/migration/policies`, explizite `IN-02`-Kennzeichnung (reales Parqet-Format bleibt unverifiziert).
-  - **Premium M3 UI:** Neue Route `/integrations` ([IntegrationsPage.tsx](frontend/src/pages/IntegrationsPage.tsx)) für Coinbase-Sync, CSV-Fallback, Bestandsabgleich, Sync-Verlauf und Parqet-Cutover-Planer; „Eigene Ansichten“ inkl. Erstellen-/Löschen-Dialog direkt in [AppShell.tsx](frontend/src/components/layout/AppShell.tsx); `SWAP`- und `STAKING`-Badges in [ActivityPage.tsx](frontend/src/pages/ActivityPage.tsx).
-  - **Verifikation:** Alle M0–M3 Go-Tests + Linux `CGO_ENABLED=1 go test -race -short` + 20k/10y-Benchmark + **15/15 Playwright-Tests** (`UI01`–`UI13` + M3 Views/Sync/Reconciliation/A11y) + Live-Browser-QA (0 Konsolenfehler) + 3-Stage-Docker-Verifikation ([scripts/verify-docker-m3.ps1](scripts/verify-docker-m3.ps1)) bestanden. Verträge in [docs/contracts/m3-coinbase-and-migration-contracts.md](docs/contracts/m3-coinbase-and-migration-contracts.md).
+- **M3 · Coinbase und Konsolidierung (2026-12-14, abgeschlossen & abgenommen, Tag `m3-complete` `6bdf30c`):**
+  - Migration `0003_coinbase_sync_and_migration.sql`, lesender Coinbase-Adapter (`internal/coinbase/`) inkl. CSV-Fallback, Krypto-Käufe/Sparpläne/Verkäufe/Swaps (`CRYPTO_SWAP`), Staking-Rewards, Gebühren & interne Transfers (`TWR = 0,00 %`), idempotenter Sync mit Watermark-Schutz, Bestandsabgleich pro Asset, benutzerdefinierte Portfolioansichten (`CRUD /api/v1/views`, `scope=view:<id>`), Parqet-Cutover-Planer (`IN-02` transparent unverifiziert) sowie `/integrations`-UI. Verträge in [docs/contracts/m3-coinbase-and-migration-contracts.md](docs/contracts/m3-coinbase-and-migration-contracts.md).
+- **M4 · Kredit, Beleihungswerte und Stresssimulation (2026-12-14, abgeschlossen, Tag `m4-complete`):**
+  - Versionierte SQLite-Migration [0004_credit_collateral_and_stress.sql](internal/db/migrations/0004_credit_collateral_and_stress.sql) (`instrument_lending_factors`, `credit_facility_rates`, `credit_facility_external_snapshots`, `credit_stress_scenarios`, alle `STRICT` mit kanonischen Dezimalstrings).
+  - **Deterministisches Kredit- & Beleihungsmodell (`internal/credit/service.go`):** Vertragliche Kreditlinie, gebuchter Kreditsaldo, versionierte/historisierte Beleihungsfaktoren pro ISIN und optionalem Handelsplatz (ohne stille Standardannahmen), Beleihungswert pro Position & gesamt, effektiver Kreditrahmen (`min(contractLimit, totalCollateral)` mit explizitem `COLLATERAL_BOUND`/`CONTRACT_LIMIT_BOUND`), Sicherheitspuffer, kritischer Kursrückgang `d*`, gebuchte Zinsen/Gebühren + optionale Zinskostenprojektion, offene Orders/Reserven, explizite **3-Schichten-Trennung** (*Berechnetes Modell* vs. *extern von Flatex gemeldeter Verfügungsbetrag inkl. Abweichung* vs. *unverbindliches Stressszenario*), transparente `IN-04`-Hinweise auf unbestätigte Vertragsregeln sowie strikte Coinbase-Isolation (`excludedPositions` stets `0,00 €` Sicherheit). `/api/v1/summary` und `/api/v1/credit/risk` liefern bit-identische Basiswerte (`30.000,00 €`).
+  - **Rein lesende Stress- & Tradesimulation (`internal/credit/simulator.go`):** Globaler Kursrückgang `0–70 %`, anlageklassenspezifische Rückgänge (Aktien/ETFs/Gold), individuelle Instrumenten-Overrides, globale & einzelne Beleihungsabschläge, Kreditziehung/-rückzahlung, Zinsänderung sowie Kauf-/Verkaufssimulation inkl. Gebühren & Finanzierungsquelle (`CREDIT`/`CASH`). Garantiert rein lesend (`ReadDB()`, 0 Ledger-/DB-Mutationen); Coinbase-/Krypto-Instrumente als Flatex-Sicherheit abgewiesen.
+  - **Premium-UI Risk Center (`/financing`, [FinancingPage.tsx](frontend/src/pages/FinancingPage.tsx)):** KPI-Leiste, `IN-04`-Transparenzbanner, 3-Schichten-Vergleichskarte, interaktive Stress-Slider & Presets (`Referenzfall` → exakter Grenzwert `0,00 €`, `Extremstress` → Unterdeckungs-Alert), eigene Szenarien speichern/löschen, Side-by-Side-Szenariovergleich, Trade- & Finanzierungssimulator, historisches ECharts-Kredit-/Beleihungsdiagramm + zugängliche Tabellenalternative, Beleihungswerttabelle pro Position mit Stress-Overrides sowie Block „Ausgeschlossene Vermögenswerte (Coinbase · 0,00 € Sicherheit)“.
+  - **Vorbereitung für MCP / CK MCP (M6):** REST-Verträge für `portfolio_get_credit_risk`, `portfolio_get_collateral`, `portfolio_stress_test`, `portfolio_simulate_trade` und `portfolio_get_credit_history` verbindlich in [docs/contracts/m4-credit-and-stress-contracts.md](docs/contracts/m4-credit-and-stress-contracts.md) und [docs/architecture/api-requirements.md](docs/architecture/api-requirements.md) dokumentiert (MCP-Endpunkt `/mcp` folgt erst in M6).
+  - **Verifikation:** Alle M0–M4 Go-Tests inkl. 7 neuer M4-Golden-Cases (`MC-01a`–`MC-07`) + Linux `CGO_ENABLED=1 go test -race -short` + echtes `pdftotext 25.12.0` + 20k/10y-Benchmark + **16/16 Playwright-Tests** (`UI01`–`UI13`, M3 Views/Sync, M4 Risk Center inkl. `axe-core` = 0 Critical/Serious) + Live-Browser-QA (0 Konsolenfehler, alle Layout-Befunde behoben) + 3-Stage-Docker-Verifikation ([scripts/verify-docker-m4.ps1](scripts/verify-docker-m4.ps1)) + **vollständiger Build & Test aus frischem Git-Clone** bestanden.
   - Go-Backend (`cmd/openportfolio`, `internal/{money,domain,db,account,costbasis,ledger,imports,backup,api}`) mit `modernc.org/sqlite` (WAL, `STRICT`, verbindungsbezogene PRAGMAs, `BEGIN IMMEDIATE`, kontrolliertes `WAL`-Checkpointing, versionierte eingebettete SQL-Migrationen mit Prüfsummenkontrolle).
   - Exakte Dezimalarithmetik via `cockroachdb/apd/v3` (`Precision=34`, `RoundHalfUp`), kanonische Dezimal-`TEXT`-Speicherung ohne Floating-Point- oder SQLite-`SUM()`-Konvertierung, keine lexikografische Sortierung numerischer Werte.
   - Konten, Portfolios, deduplizierte Ansichten, Instrumente und Flatex-Kreditfazilitäten mit doppelter Sicherheiten-Isolation (**Domain-Service + SQLite `CHECK`-Constraints + `BEFORE INSERT/UPDATE`-Trigger** schließen Coinbase-Bestände und Coinbase-Cash zwingend aus Flatex-Sicherheiten aus).
@@ -54,48 +55,49 @@ Stand: 2026-12-14
 - **Premium-Frontend (ab M2):** React, TypeScript, Vite, Tailwind CSS, shadcn/ui, Motion, Apache ECharts, TanStack Table/Query/Router, Lucide Icons, PWA und Playwright.
 - **Unabhängigkeit von KI-Workern & M6-MCP-Zielbild:** OpenPortfolio rechnet zu 100 % deterministisch ohne LLM und funktioniert jederzeit vollständig ohne externe KI-Dienste. In M6 stellt dasselbe Go-Binary/Single-Container unter `/mcp` (Streamable HTTP) getrennt autorisierte lesende und schreibende Portfolio-Tools (inkl. optionalem CK-MCP-Adapter für ChatGPT/Gemini/OpenClaw, Bestätigungs-Gate für manuelle KI-Schreibaktionen, Idempotenz, Dublettenerkennung, Audit-Log, kontrollierte Sync-Jobs; kein direkter DB-Zugriff, keine Originalbelege/Secrets) auf denselben Domain-Services wie UI und REST bereit.
 
-## Gemessene Ressourcen- und Benchmark-Werte (M3 abgeschlossen, 2026-12-14)
+## Gemessene Ressourcen- und Benchmark-Werte (M4 abgeschlossen, 2026-12-14)
 
-### 1. Vollständiger 3-Stage-Docker-Container (`openportfolio:local-m3`, Linux Alpine 3.21 + Go 1.25 + React/ECharts/Motion PWA + `poppler-utils`)
+### 1. Vollständiger 3-Stage-Docker-Container (`openportfolio:local-m4`, Linux Alpine 3.21 + Go 1.25 + React/ECharts/Motion PWA + `poppler-utils`)
 
-| Metrik | Zielbudget (DS423+) | M1 (Shell) | M2 (PWA + Engine) | **M3 (+ Coinbase, Views & Migration)** |
+| Metrik | Zielbudget (DS423+) | M2 (PWA + Engine) | M3 (+ Coinbase & Views) | **M4 (+ Risk Center, Kredit & Stress)** |
 | --- | --- | --- | --- | --- |
-| Container-Image-Größe | schlank (1 Container) | 64,4 MB | 67,3 MB | **68,4 MB** (inkl. PWA + Fonts + `pdftotext 25.12.0`) |
-| Frontend-Bundle (JS + CSS gzipped) | optimiert, Tree-Shaking | — | 404,32 kB | **411,00 kB gzip** (`echarts` 181,58 kB, `index` 118,84 kB, `tanstack` 56,88 kB, `motion` 32,02 kB, `css` 21,68 kB; PWA-Precache 26 Einträge / 1.435 KiB) |
-| Idle-RAM (`docker stats`) | **< 100 MB** | 7,25 MiB | 18,34 MiB | **18,47 MiB** (5,4× unter Budget) |
-| Post-Load-RAM (200 API-Calls + 2 Coinbase-Syncs + `VACUUM INTO` Backup + Verify) | **< 200 MB** | 10,22 MiB | 28,68 MiB | **29,94 MiB** (6,7× unter Budget) |
-| Idle- & Post-Load-CPU / Prozesse | **nahe 0 % / 1 Prozess** | 0,00 % | 0,00 % | **0,00 % / 0,02 %** (`PIDs = 8`, 1 Go-Binary, 0 Node-Prozesse) |
-| Container Disk-I/O (Idle → Post-Load + Backup) | minimal | — | `13,7 / 3,13 MB` | `13,7 MB` Read / `2,51 MB → 3,93 MB` Write |
-| Kaltstart bis `/healthz` ok (`milestone: M3`) | schnell (< 1 s App) | 1,07 s | 862,2 ms | **944,8 ms** (inkl. `docker compose up -d` + Migration + Seed) |
-| Container API p50 / p95 (`/summary`) | **p95 < 100 ms** | 0,86 / 0,99 ms | 1,17 / 1,39 ms | **1,27 ms / 1,66 ms** |
-| Container API p50 / p95 (`/positions`) | **p95 < 100 ms** | — | 1,53 / 1,78 ms | **1,63 ms / 2,35 ms** |
-| Container API p50 / p95 (`/performance`) | **< 1 s** | — | 5,64 / 11,26 ms | **5,80 ms / 6,74 ms** |
-| Container API p50 / p95 (`/integrations/coinbase`) | **p95 < 100 ms** | — | — | **1,12 ms / 1,22 ms** |
-| Fail-Closed Production Check (ohne Auth-Token) | zwingend | — | Bestanden | **Bestanden (`EXIT=1`)** |
+| Container-Image-Größe | schlank (1 Container) | 67,3 MB | 68,4 MB | **68,7 MB** (inkl. PWA + Fonts + `pdftotext 25.12.0`) |
+| Frontend-Bundle (JS + CSS gzipped) | optimiert, Tree-Shaking | 404,32 kB | 411,00 kB | **418,48 kB gzip** (`echarts` 181,58 kB, `index` 125,92 kB, `tanstack` 56,88 kB, `motion` 32,02 kB, `css` 22,08 kB; PWA-Precache 26 Einträge / 1.471 KiB) |
+| Idle-RAM (`docker stats`) | **< 100 MB** | 18,34 MiB | 18,47 MiB | **12,09 MiB** (8,3× unter Budget) |
+| Post-Load-RAM (250 API-Calls + Stress/Trade-Sims + 2 Coinbase-Syncs + `VACUUM INTO` Backup + Verify) | **< 200 MB** | 28,68 MiB | 29,94 MiB | **22,27 MiB** (9,0× unter Budget) |
+| Idle- & Post-Load-CPU / Prozesse | **nahe 0 % / 1 Prozess** | 0,00 % | 0,00 % / 0,02 % | **0,00 % / 0,00 %** (`PIDs = 8`, 1 Go-Binary, 0 Node-Prozesse) |
+| Container Disk-I/O (Idle → Post-Load + Backup) | minimal | `13,7 / 3,13 MB` | `13,7 / 3,93 MB` | `0 B` Read / `2,77 MB → 4,39 MB` Write |
+| Kaltstart bis `/healthz` ok (`milestone: M4`) | schnell (< 1 s App) | 862,2 ms | 944,8 ms | **1.083,9 ms** (inkl. `docker compose up -d` + Migrationen `0001`–`0004` + Seed) |
+| Container API p50 / p95 (`/summary`) | **p95 < 100 ms** | 1,17 / 1,39 ms | 1,27 / 1,66 ms | **1,04 ms / 1,18 ms** |
+| Container API p50 / p95 (`/credit/risk`) | **p95 < 100 ms** | — | — | **1,91 ms / 2,14 ms** |
+| Container API p50 / p95 (`/credit/collateral`) | **p95 < 100 ms** | — | — | **1,92 ms / 2,32 ms** |
+| Container API p50 / p95 (`/credit/stress`) | **p95 < 100 ms** | — | — | **2,94 ms / 4,18 ms** |
+| Container API p50 / p95 (`/credit/history`) | **p95 < 100 ms** | — | — | **21,85 ms / 31,86 ms** |
+| Fail-Closed Production Check (ohne Auth-Token) | zwingend | Bestanden | Bestanden | **Bestanden (`EXIT=1`)** |
 
-### 2. 20.000-Buchungen / 10-Jahres-Historien-Benchmark (Linux Container, M3-Stand)
+### 2. 20.000-Buchungen / 10-Jahres-Historien-Benchmark (Linux Container, M4-Stand)
 
-- **Datensatz:** `20.000 ledger_events`, `59.995 ledger_legs`, `36.530 price_quotes`, `3.653 fx_quotes` → SQLite-Dateigröße **`48,28 MiB`**, Bulk-Ingest **`2,499 s`**, kompletter 10-Instrumente-FIFO-Rebuild **`546 ms`**.
-- **WAL-I/O-Strategie:** Nach 20k-Bulk-Write (`42.986 KiB` WAL) löst `CheckpointIfWALExceeds(4 MiB)` aus (`→ 0 KiB`). Nach kleinem Einzel-Write (`48 KiB` WAL) wird **kein** `TRUNCATE`-Checkpoint ausgelöst (`triggered=false`).
-- **Latenzen bei 20.000 Buchungen:** `EvaluatePositions + Summary` **p95 `0,131 ms`**, `GetAllocation` **p95 `0,163 ms`**, `GetCreditDetail` **p95 `0,617 ms`**, `GetIncome` **p95 `32,5 ms`**, `GetPerformance (1Y)` **p95 `335,6 ms`**, `GetPerformance (10Y)` **p95 `357,7 ms`** (Gesamtlauf `9,91 s`).
+- **Datensatz:** `20.000 ledger_events`, `59.995 ledger_legs`, `36.530 price_quotes`, `3.653 fx_quotes` → SQLite-Dateigröße **`48,31 MiB`**, Bulk-Ingest **`2,519 s`**, kompletter 10-Instrumente-FIFO-Rebuild **`545 ms`**.
+- **WAL-I/O-Strategie:** Nach 20k-Bulk-Write (`43.030 KiB` WAL) löst `CheckpointIfWALExceeds(4 MiB)` aus (`→ 0 KiB`). Nach kleinem Einzel-Write (`48 KiB` WAL) wird **kein** `TRUNCATE`-Checkpoint ausgelöst (`triggered=false`).
+- **Latenzen bei 20.000 Buchungen:** `EvaluatePositions + Summary` **p95 `0,147 ms`**, `GetAllocation` **p95 `0,179 ms`**, `GetCreditDetail` **p95 `0,274 ms`**, `GetIncome` **p95 `40,95 ms`**, `GetPerformance (1Y)` **p95 `334,08 ms`**, `GetPerformance (10Y)` **p95 `373,07 ms`** (Gesamtlauf `10,09 s`).
 
 *(Hinweis: Validierung direkt auf der produktiven Synology DS423+ folgt nach Freigabe in M5.)*
 
-## Reproduktionsbefehle (M3 komplett)
+## Reproduktionsbefehle (M4 komplett)
 
 ```powershell
 # 1. Frontend bauen (web/dist für go:embed)
 Set-Location frontend; npm run build; Set-Location ..
 
-# 2. Lokale Go-Prüfung (go vet + alle M0/M1/M2/M3 Golden Cases + 20k/10y-Benchmark)
+# 2. Lokale Go-Prüfung (go vet + alle M0–M4 Golden Cases inkl. 20k/10y-Benchmark)
 $env:Path = "$env:LOCALAPPDATA\Programs\Go\bin;" + $env:Path
 go vet ./...
 go test -v -count=1 ./...
 
-# 3. Vollständige Linux-Docker-Prüfung (CGO_ENABLED=1 go test -race + echtes pdftotext + 20k-Benchmark + 3-Stage-Build + Fail-Closed-Check + M3 Sync/Views + docker stats + CLI verify-backup)
-powershell -ExecutionPolicy Bypass -File scripts/verify-docker-m3.ps1
+# 3. Vollständige Linux-Docker-Prüfung (CGO_ENABLED=1 go test -race + echtes pdftotext + 20k-Benchmark + 3-Stage-Build + Fail-Closed-Check + M4 Risk/Stress/Trade/History + Coinbase-Isolation + docker stats + CLI verify-backup)
+powershell -ExecutionPolicy Bypass -File scripts/verify-docker-m4.ps1
 
-# 4. Playwright UI01-UI13 + M3 Abnahme (15 Tests) gegen laufendes Go-Binary
+# 4. Playwright UI01-UI13 + M3 + M4 Risk Center Abnahme (16 Tests) gegen laufendes Go-Binary
 Set-Location frontend; $env:OP_BASE_URL = "http://127.0.0.1:18080"; npx playwright test --workers=1 --reporter=list
 ```
 
@@ -108,7 +110,7 @@ Vollständige Checkliste in [docs/contracts/m0-open-integration-proofs.md](docs/
 | IN-01 | Reale österreichische Flatex-PDF-Layouts (Kauf, Verkauf, Sparplan, Fondsausschüttung mit Agio/KESt/Quellensteuer, Storno, Zins-/Kreditbeleg) | Noch nicht mit privaten Belegen abgeglichen; unbekannte PDFs werden deterministisch als `UNSUPPORTED_FORMAT` abgewiesen |
 | IN-02 | Reales historisches Parqet-Exportformat | **Unverifiziert** (im Basistarif gesperrt). Nur synthetisches Beispielformat `parqet-synthetic-example-v0` für Mechanik-Tests aktiv |
 | IN-03 | Produktentscheidung Kostenbasis: `FIFO_V1` vs. optionales gleitendes Durchschnittskostenverfahren | `FIFO_V1` aktiv; vor M2 bestätigen |
-| IN-04 | Reale Flatex-Kreditvertragsregeln (Limit, Beleihungssätze, Kappungen, Zinsen, Schwellen) | DB-Isolation aktiv; Vertragsregeln folgen in M4 |
+| IN-04 | Reale Flatex-Kreditvertragsregeln (Limit, Beleihungssätze, Kappungen, Zinsen, Schwellen) | Vollständiges Kredit-, Beleihungs- und Stressmodell in M4 umgesetzt ([m4-credit-and-stress-contracts.md](docs/contracts/m4-credit-and-stress-contracts.md)); unbestätigte Modellregeln werden transparent als `UNCONFIRMED_MODEL / IN-04` ausgewiesen, bis echte Flatex-Vertragsparameter durch den Betreiber hinterlegt werden |
 | IN-05 | Coinbase API-Leseabdeckung (App Track vs. Advanced Trade Fills, Rewards, Transfers, CSV-Fallback) | Read-Only-Adapter, CSV-Fallback, Sync & Abgleich auf synthetischen Fixtures in M3 umgesetzt ([m3-coinbase-and-migration-contracts.md](docs/contracts/m3-coinbase-and-migration-contracts.md)); realer Live-API-Scope-Abgleich mit privaten Read-Only-Credentials noch offen |
 | IN-06 | Market Monitor & historische EUR-Kurs-/FX-Quellen (Abdeckung, Zeitstempel, Corporate Actions, Lizenz) | Lesende Vorprüfung dokumentiert ([m2b-market-monitor-evaluation.md](docs/contracts/m2b-market-monitor-evaluation.md)); konkreter Feed-Abgleich auf DS423+ noch offen |
 | IN-07 | Synology DS423+ Hostprüfung (DSM, Container Manager, realer RAM, Tailscale Serve, verschlüsseltes Off-NAS-Backup) | M5 |
@@ -116,12 +118,12 @@ Vollständige Checkliste in [docs/contracts/m0-open-integration-proofs.md](docs/
 | TD-01 | Single-User-Authentifizierung aktuell als optionaler Bearer-Token-Guard (`OPENPORTFOLIO_AUTH_TOKEN`); vollständige Cookie-Session (`Secure`, `HttpOnly`, `SameSite=Strict`) + CSRF-Schutz folgt in M5 vor Tailnet-Betrieb | M5 |
 | TD-02 | Windows-lokale `-race`-Ausführung erfordert `gcc`; Linux-`-race` läuft reproduzierbar per `scripts/verify-docker-m1.ps1` | Dokumentiert |
 
-## Konkreter Plan für den nächsten Meilenstein (M4 · Kredit und Stress)
+## Konkreter Plan für den nächsten Meilenstein (M5 · Privater Betrieb und PWA)
 
-1. **Versionierte Kredit- und Beleihungsregeln (`0004_credit_rules_and_stress.sql`):**
-   - Konfigurierbare Flatex-Kreditverträge (Limit, Beleihungssätze pro Anlageklasse/Instrument, Kappungen, Zinssätze, Warn-/Grenzwertschwellen, Regelversionen) bei unverändert strikter Coinbase-Isolation.
-2. **Deterministische Stress-Engine (`internal/credit/`):**
-   - Server-seitige Preis-, FX- und Beleihungsschocks (Basis- vs. Stresszustand, negative Deckung, veraltete/fehlende Kurse, Kappungen, Aufteilung und exakter Grenzwert `0,00 €`).
-   - UI und API liefern beim Basisszenario und bei jedem Stresstest bit-identische Puffer- und Auslastungswerte.
-3. **Finanzierungs-UI (Ablösung des Vorschau-Status in `/financing`):**
-   - Anbindung aller Stress-Szenarien und Regelkonfigurationen an echte M4-REST-Endpunkte inkl. Golden Cases, Playwright-Tests und Live-Browser-QA.
+1. **Single-User-Authentifizierung & Browser-Sicherheit (`TD-01`):**
+   - Vollständige serverseitige Eigentümeranmeldung mit Passwort-Hash (`argon2id`), signierten Session-Cookies (`Secure`, `HttpOnly`, `SameSite=Strict`), CSRF-Schutz für alle Browser-Schreiboperationen sowie getrennte technische Identitäten/Tokens für künftige Automations- und M6-MCP-Zugriffe.
+2. **Gehärteter DS423+-Betrieb, Monitoring & verschlüsseltes Off-NAS-Backup (`IN-07`):**
+   - Reproduzierbares Compose-Profil für Synology DS423+ (lokales Btrfs-/ext4-Volume, Tailscale Serve HTTPS, Health-/Data-Status-Endpunkt, automatisierte tägliche `VACUUM INTO`-Backups + verschlüsselter Off-NAS-Export mit verifiziertem Restore-Drill).
+   - Nach Erstbereitstellung Aufnahme in eine bestehende Betriebsverwaltung.
+3. **PWA-Offline-Hülle & DS423+-Benchmark:**
+   - Überprüfung des Offline-Fallback-Zustands (Service Worker cacht ausschließlich statische Assets, niemals `/api/*`), PWA-Installation auf Zielgeräten sowie reproduzierbare Messung von RAM, CPU, I/O und API-Latenzen direkt auf der DS423+.

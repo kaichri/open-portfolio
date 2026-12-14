@@ -585,6 +585,23 @@ func (s *Service) listSavedViewAccountIDs(ctx context.Context, viewID string) ([
 	return ids, acctRows.Err()
 }
 
+func (s *Service) GetInstrument(ctx context.Context, id string) (Instrument, error) {
+	var inst Instrument
+	var ac string
+	err := s.store.ReadDB().QueryRowContext(ctx, `
+		SELECT id, name, asset_class, isin, wkn, crypto_network, crypto_asset_id, quantity_scale, created_at
+		FROM instruments WHERE id = ?
+	`, id).Scan(&inst.ID, &inst.Name, &ac, &inst.ISIN, &inst.WKN, &inst.CryptoNetwork, &inst.CryptoAssetID, &inst.QuantityScale, &inst.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Instrument{}, domain.NotFoundError("INSTRUMENT_NOT_FOUND", "instrument not found")
+	}
+	if err != nil {
+		return Instrument{}, err
+	}
+	inst.AssetClass = AssetClass(ac)
+	return inst, nil
+}
+
 type CreateInstrumentInput struct {
 	Name          string     `json:"name"`
 	AssetClass    AssetClass `json:"assetClass"`

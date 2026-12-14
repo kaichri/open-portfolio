@@ -351,7 +351,7 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
                 <Landmark className="h-4 w-4 text-[var(--op-accent)]" aria-hidden="true" />
                 <span className="text-[14px] font-semibold">Flatex Wertpapierkredit</span>
               </div>
-              <StatusBadge variant="warning">Vorschau · M4</StatusBadge>
+              <StatusBadge variant="accent">Risk Center</StatusBadge>
             </div>
 
             {summary.credit.creditIncluded ? (
@@ -423,7 +423,7 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
               search={{ scope }}
               className="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--op-accent)] hover:underline"
             >
-              Sicherheiten &amp; Stressvorschau öffnen
+              Risk Center &amp; Stresssimulation öffnen
               <ChevronRight className="h-4 w-4" aria-hidden="true" />
             </Link>
           </div>

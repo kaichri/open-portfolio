@@ -930,7 +930,10 @@ func (e *Engine) computeCreditSummary(ctx context.Context, sf scopeFilter, asOfD
 	}
 	colRows.Close()
 
-	lendingRatio := money.MustParse("0.60")
+	var configuredFactorCount int
+	_ = e.store.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM instrument_lending_factors`).Scan(&configuredFactorCount)
+
+	fallbackRatio := money.MustParse("0.60")
 	eligibleCollat := money.Zero()
 	for iid, q := range qtyByInst {
 		if !q.IsPositive() {
@@ -941,7 +944,29 @@ func (e *Engine) computeCreditSummary(ctx context.Context, sf scopeFilter, asOfD
 			continue
 		}
 		mv, _ := q.Mul(*rq.PriceEUR)
-		lv, _ := mv.Mul(lendingRatio)
+		mv, _ = mv.Quantize(money.ScaleSettlement)
+
+		ratio := money.Zero()
+		if configuredFactorCount > 0 {
+			var fStr string
+			v := strings.ToUpper(strings.TrimSpace(rq.Venue))
+			err := e.store.ReadDB().QueryRowContext(ctx, `
+				SELECT lending_factor FROM instrument_lending_factors
+				WHERE instrument_id = ?
+				  AND valid_from <= ?
+				  AND (valid_to IS NULL OR valid_to = '' OR valid_to >= ?)
+				  AND (venue = ? OR venue = '')
+				ORDER BY CASE WHEN venue = ? AND venue != '' THEN 0 ELSE 1 END ASC, valid_from DESC
+				LIMIT 1
+			`, iid, asOfDate, asOfDate, v, v).Scan(&fStr)
+			if err == nil && fStr != "" {
+				ratio, _ = money.Parse(fStr)
+			}
+		} else {
+			ratio = fallbackRatio
+		}
+		lv, _ := mv.Mul(ratio)
+		lv, _ = lv.Quantize(money.ScaleSettlement)
 		eligibleCollat, _ = eligibleCollat.Add(lv)
 	}
 	eligibleCollat, _ = eligibleCollat.Quantize(money.ScaleSettlement)
@@ -949,6 +974,42 @@ func (e *Engine) computeCreditSummary(ctx context.Context, sf scopeFilter, asOfD
 	availCov := limitDec
 	if eligibleCollat.Compare(availCov) < 0 {
 		availCov = eligibleCollat
+	}
+	// Subtract latest broker-reported open orders & restrictions if available (keeps /summary aligned with /credit/risk).
+	var openResStr, otherRestrStr string
+	if err := e.store.ReadDB().QueryRowContext(ctx, `
+		SELECT open_orders_reserved_eur, other_restrictions_eur
+		FROM credit_facility_external_snapshots
+		WHERE facility_id = ? AND as_of <= ?
+		ORDER BY as_of DESC, created_at DESC LIMIT 1
+	`, facID, asOfDate).Scan(&openResStr, &otherRestrStr); err == nil {
+		openRes, _ := money.Parse(openResStr)
+		otherRestr, _ := money.Parse(otherRestrStr)
+		usedWithRestr, _ := usedDec.Add(openRes)
+		usedWithRestr, _ = usedWithRestr.Add(otherRestr)
+		headroom, _ := availCov.Sub(usedWithRestr)
+		utilPct := money.Zero()
+		if availCov.IsPositive() {
+			u, _ := usedDec.Div(availCov)
+			utilPct, _ = u.Mul(money.MustParse("100"))
+		}
+		lStr, _ := limitDec.FormatAmount2()
+		uStr, _ := usedDec.FormatAmount2()
+		ecStr, _ := eligibleCollat.FormatAmount2()
+		acStr, _ := availCov.FormatAmount2()
+		hrStr, _ := headroom.FormatAmount2()
+		upStr, _ := utilPct.FormatAmount2()
+		return CreditSummary{
+			PreviewOnly:           false,
+			RuleVersion:           ruleVer,
+			CreditIncluded:        true,
+			CreditLimitEUR:        lStr,
+			CreditUsedEUR:         uStr,
+			EligibleCollateralEUR: ecStr,
+			AvailableCoverageEUR:  acStr,
+			CreditHeadroomEUR:     hrStr,
+			CreditUtilizationPct:  upStr,
+		}, nil
 	}
 	headroom, _ := availCov.Sub(usedDec)
 	utilPct := money.Zero()

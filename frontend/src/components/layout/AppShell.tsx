@@ -58,7 +58,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/income', label: 'Dividenden & Erträge', shortLabel: 'Erträge', icon: Calendar },
   { to: '/imports', label: 'Importvorschau', shortLabel: 'Imports', icon: FileUp },
   { to: '/integrations', label: 'Integrationen', shortLabel: 'Sync', icon: RefreshCw },
-  { to: '/financing', label: 'Finanzierung', shortLabel: 'Finanzierung', icon: Landmark, primaryMobile: true, badge: 'Vorschau' },
+  { to: '/financing', label: 'Finanzierung', shortLabel: 'Risk Center', icon: Landmark, primaryMobile: true, badge: 'Risk' },
 ];
 
 const SCOPES: { id: PortfolioScope; label: string; short: string }[] = [
