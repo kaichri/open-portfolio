@@ -253,12 +253,13 @@ export function IntegrationsPage({ scope }: { scope: PortfolioScope }) {
               </select>
               <button
                 type="button"
-                disabled={syncMut.isPending}
+                disabled={syncMut.isPending || !cb.apiConfigured}
+                title={!cb.apiConfigured ? (cb.liveModeDisabledReason ?? 'Coinbase-Live-API ist derzeit gesperrt (IN-05)') : undefined}
                 onClick={() => void handleSync()}
                 className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[6px] bg-[#2563EB] px-4 text-[13px] font-medium text-white transition-colors hover:bg-[#1D4ED8] disabled:opacity-50"
               >
                 <RefreshCw className={cn('h-4 w-4', syncMut.isPending && 'animate-spin')} aria-hidden="true" />
-                {syncMut.isPending ? 'Synchronisiere…' : 'Coinbase Sync ausführen'}
+                {syncMut.isPending ? 'Synchronisiere…' : !cb.apiConfigured ? 'Live-API gesperrt (IN-05)' : 'Coinbase Sync ausführen'}
               </button>
               <input
                 ref={csvInputRef}

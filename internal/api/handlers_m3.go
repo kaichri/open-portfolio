@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -69,20 +70,36 @@ func (s *Server) handleCoinbaseReconcile(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleCoinbaseCSVImport(w http.ResponseWriter, r *http.Request) {
+	const maxCSVBytes = 10 << 20
+	const maxRequestBytes = maxCSVBytes + (128 << 10) // 10 MiB file + multipart overhead
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
+
 	var filename string
 	var csvBytes []byte
 
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.HasPrefix(ct, "multipart/form-data") {
-		if err := r.ParseMultipartForm(10 << 20); err != nil {
+		if err := r.ParseMultipartForm(4 << 20); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeDomainError(w, r, domain.PayloadTooLargeError("PAYLOAD_TOO_LARGE", "CSV multipart upload exceeds 10 MiB limit"))
+				return
+			}
 			writeDomainError(w, r, domain.ValidationError("INVALID_MULTIPART", "could not parse multipart form"))
 			return
 		}
+		defer r.MultipartForm.RemoveAll()
+
 		var file io.ReadCloser
 		var err error
 		if r.MultipartForm != nil {
 			for _, fhs := range r.MultipartForm.File {
 				if len(fhs) > 0 {
+					if fhs[0].Size > maxCSVBytes {
+						writeDomainError(w, r, domain.PayloadTooLargeError("PAYLOAD_TOO_LARGE", "CSV file exceeds 10 MiB limit"))
+						return
+					}
 					filename = fhs[0].Filename
 					file, err = fhs[0].Open()
 					break
@@ -94,9 +111,18 @@ func (s *Server) handleCoinbaseCSVImport(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		defer file.Close()
-		csvBytes, err = io.ReadAll(io.LimitReader(file, 10<<20))
+		csvBytes, err = io.ReadAll(io.LimitReader(file, maxCSVBytes+1))
 		if err != nil {
-			writeDomainError(w, r, domain.ValidationError("CSV_READ_FAILED", err.Error()))
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeDomainError(w, r, domain.PayloadTooLargeError("PAYLOAD_TOO_LARGE", "CSV file exceeds 10 MiB limit"))
+				return
+			}
+			writeDomainError(w, r, domain.ValidationError("CSV_READ_FAILED", "failed to read CSV upload"))
+			return
+		}
+		if len(csvBytes) > maxCSVBytes {
+			writeDomainError(w, r, domain.PayloadTooLargeError("PAYLOAD_TOO_LARGE", "CSV file exceeds 10 MiB limit"))
 			return
 		}
 	} else {
@@ -105,9 +131,18 @@ func (s *Server) handleCoinbaseCSVImport(w http.ResponseWriter, r *http.Request)
 			filename = "coinbase-fallback.csv"
 		}
 		var err error
-		csvBytes, err = io.ReadAll(io.LimitReader(r.Body, 10<<20))
+		csvBytes, err = io.ReadAll(io.LimitReader(r.Body, maxCSVBytes+1))
 		if err != nil {
-			writeDomainError(w, r, domain.ValidationError("CSV_READ_FAILED", err.Error()))
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeDomainError(w, r, domain.PayloadTooLargeError("PAYLOAD_TOO_LARGE", "CSV payload exceeds 10 MiB limit"))
+				return
+			}
+			writeDomainError(w, r, domain.ValidationError("CSV_READ_FAILED", "failed to read CSV payload"))
+			return
+		}
+		if len(csvBytes) > maxCSVBytes {
+			writeDomainError(w, r, domain.PayloadTooLargeError("PAYLOAD_TOO_LARGE", "CSV payload exceeds 10 MiB limit"))
 			return
 		}
 	}

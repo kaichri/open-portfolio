@@ -7,6 +7,16 @@
 
 $ErrorActionPreference = "Stop"
 
+$listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$hostPort = $listener.LocalEndpoint.Port
+$listener.Stop()
+$runSuffix = "$(Get-Date -Format 'yyyyMMddHHmmss')-$(Get-Random -Minimum 1000 -Maximum 9999)"
+$project = "op-verify-m3-$runSuffix"
+$imageTag = "openportfolio:verify-m3-$runSuffix"
+$env:OPENPORTFOLIO_IMAGE = $imageTag
+$env:OPENPORTFOLIO_PORT = "$hostPort"
+
 Write-Host "==> Ensuring Docker daemon is reachable..."
 $ErrorActionPreference = "Continue"
 $null = & docker info --format "{{.ServerVersion}}" 2>&1
@@ -25,16 +35,16 @@ $repoPath = (Resolve-Path ".").Path
 docker run --rm -v "${repoPath}:/src" -w /src golang:1.25-alpine sh -c "apk add --no-cache gcc musl-dev poppler-utils >/dev/null && pdftotext -v 2>&1 | head -n 1 && go vet ./... && CGO_ENABLED=1 go test -race -short -count=1 ./... && go test -v -count=1 -run TestBenchmark20kBookings10Years ./internal/valuation"
 if ($LASTEXITCODE -ne 0) { throw "Linux race/poppler test suite failed" }
 
-Write-Host "`n==> [2/5] Building multi-stage hardened non-root Docker image (openportfolio:local-m3)..."
-docker compose build
+Write-Host "`n==> [2/5] Building multi-stage hardened non-root Docker image ($imageTag)..."
+docker compose -p $project build
 if ($LASTEXITCODE -ne 0) { throw "docker compose build failed" }
 
-$imgSize = docker images openportfolio:local-m3 --format "{{.Repository}}:{{.Tag}} {{.Size}}"
+$imgSize = docker images $imageTag --format "{{.Repository}}:{{.Tag}} {{.Size}}"
 Write-Host "IMAGE_SIZE=$imgSize"
 
 Write-Host "`n==> [3/5] Verifying fail-closed production startup without OPENPORTFOLIO_AUTH_TOKEN..."
 $ErrorActionPreference = "Continue"
-$failOut = docker run --rm -e OPENPORTFOLIO_ENV=production -e OPENPORTFOLIO_AUTH_TOKEN= openportfolio:local-m3 serve 2>&1
+$failOut = docker run --rm -e OPENPORTFOLIO_ENV=production -e OPENPORTFOLIO_AUTH_TOKEN= $imageTag serve 2>&1
 $failCode = $LASTEXITCODE
 $ErrorActionPreference = "Stop"
 if ($failCode -eq 0) {
@@ -42,16 +52,15 @@ if ($failCode -eq 0) {
 }
 Write-Host "FAIL_CLOSED_PROD_EXIT=$failCode"
 
-Write-Host "`n==> [4/5] Starting hardened container (non-root 10001, read_only, cap_drop ALL, seeded synthetic M3 on port 18081)..."
+Write-Host "`n==> [4/5] Starting hardened container (project=$project, non-root 10001, read_only, cap_drop ALL, port=$hostPort)..."
 $env:OPENPORTFOLIO_ENV = "development"
 $env:OPENPORTFOLIO_SEED_SYNTHETIC = "true"
-$env:OPENPORTFOLIO_PORT = "18081"
-docker compose down -v 2>$null | Out-Null
+$env:OPENPORTFOLIO_AUTH_TOKEN = ""
 $swStart = [System.Diagnostics.Stopwatch]::StartNew()
-docker compose up -d
+docker compose -p $project up -d
 if ($LASTEXITCODE -ne 0) { throw "docker compose up failed" }
 
-$base = "http://127.0.0.1:18081"
+$base = "http://127.0.0.1:$hostPort"
 
 try {
     $health = $null
@@ -65,13 +74,13 @@ try {
     }
     $swStart.Stop()
     if ($null -eq $health -or $health.status -ne "ok") {
-        docker compose logs
+        docker compose -p $project logs
         throw "Container did not become healthy in time"
     }
     Write-Host "CONTAINER_READY_MS=$([math]::Round($swStart.Elapsed.TotalMilliseconds, 1))"
     Write-Host "CONTAINER_HEALTH=$($health | ConvertTo-Json -Compress)"
 
-    $cid = docker compose ps -q openportfolio
+    $cid = docker compose -p $project ps -q openportfolio
     $uidOut = docker exec $cid id
     Write-Host "CONTAINER_ID_USER=$uidOut"
 
@@ -122,9 +131,9 @@ try {
 
     # Trigger atomic VACUUM INTO backup & verify via CLI inside container
     $bk = Invoke-RestMethod -Method Post -Uri "$base/api/v1/admin/backups"
-    Write-Host "BACKUP_DIR=$($bk.backupDir) INTEGRITY=$($bk.manifest.integrityCheck) FK_ROWS=$($bk.manifest.foreignKeyRows)"
+    Write-Host "BACKUP_BUNDLE_ID=$($bk.bundleId) INTEGRITY=$($bk.manifest.integrityCheck) FK_ROWS=$($bk.manifest.foreignKeyRows)"
 
-    $verifyOut = docker exec $cid /app/openportfolio verify-backup $bk.backupDir
+    $verifyOut = docker exec $cid /app/openportfolio verify-backup "/data/backups/$($bk.bundleId)"
     if ($LASTEXITCODE -ne 0) { throw "CLI verify-backup failed inside container" }
     Write-Host "CLI_VERIFY_BACKUP_OK=true"
 
@@ -132,7 +141,10 @@ try {
     Write-Host "CONTAINER_POST_LOAD_STATS=$loadStats"
 }
 finally {
-    Write-Host "`n==> Cleaning up test container and volume..."
-    docker compose down -v
+    if ($project -match '^op-verify-m3-\d{14}-\d{4}$') {
+        Write-Host "`n==> Cleaning up ONLY isolated verification project $project..."
+        docker compose -p $project down -v --remove-orphans 2>$null | Out-Null
+        docker rmi -f $imageTag 2>$null | Out-Null
+    }
 }
 Write-Host "`nALL M3 DOCKER VERIFICATIONS PASSED!"

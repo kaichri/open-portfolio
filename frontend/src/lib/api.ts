@@ -588,6 +588,7 @@ export interface CoinbaseStatusDTO {
   readOnly: boolean;
   apiConfigured: boolean;
   syntheticMode: boolean;
+  liveModeDisabledReason?: string;
   csvFallbackReady: boolean;
   lastCursor?: string | null;
   latestRun?: SyncRunDTO | null;

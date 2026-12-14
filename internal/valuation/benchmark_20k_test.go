@@ -494,6 +494,10 @@ func TestBenchmark20kBookings10Years(t *testing.T) {
 	t.Logf("GetIncome:        cold=%v  p50=%v  p95=%v (budget p95 < 100ms)", incCold.Round(time.Microsecond), incP50.Round(time.Microsecond), incP95.Round(time.Microsecond))
 	t.Logf("GetCreditDetail:  cold=%v  p50=%v  p95=%v (budget p95 < 100ms)", credCold.Round(time.Microsecond), credP50.Round(time.Microsecond), credP95.Round(time.Microsecond))
 
+	if raceDetectorEnabled {
+		t.Logf("NOTE: wall-clock latency assertions skipped under -race instrumentation (functional checks executed)")
+		return
+	}
 	if evalP95 > 100*time.Millisecond {
 		t.Errorf("EvaluatePositions p95 %v exceeded 100ms budget", evalP95)
 	}

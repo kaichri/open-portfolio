@@ -2,10 +2,11 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './tests',
-  timeout: 30_000,
+  timeout: 45_000,
   retries: 0,
+  // K38: Each mutating test spawns its own isolated OpenPortfolio server + fresh SQLite DB
+  // via tests/fixtures.ts (never sharing mutable state across tests or workers).
   use: {
-    baseURL: process.env.OP_BASE_URL ?? 'http://127.0.0.1:18080',
     locale: 'de-AT',
     timezoneId: 'Europe/Vienna',
     reducedMotion: 'reduce',

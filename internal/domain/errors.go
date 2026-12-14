@@ -18,6 +18,7 @@ const (
 	ErrKindNotFound           ErrorKind = "NOT_FOUND"
 	ErrKindBusy               ErrorKind = "SERVICE_BUSY"
 	ErrKindUnauthorized       ErrorKind = "UNAUTHORIZED"
+	ErrKindPayloadTooLarge    ErrorKind = "PAYLOAD_TOO_LARGE"
 )
 
 // Error carries a stable machine-readable code and user-safe message (no secrets or raw receipts).
@@ -55,6 +56,10 @@ func NotFoundError(code, msg string) *Error {
 
 func BusyError(code, msg string, err error) *Error {
 	return &Error{Kind: ErrKindBusy, Code: code, Message: msg, Err: err}
+}
+
+func PayloadTooLargeError(code, msg string) *Error {
+	return &Error{Kind: ErrKindPayloadTooLarge, Code: code, Message: msg}
 }
 
 func AsDomainError(err error) (*Error, bool) {

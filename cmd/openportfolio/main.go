@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -78,8 +79,18 @@ func runServe() error {
 	receiptsDir := envOr("OPENPORTFOLIO_RECEIPTS_DIR", filepath.Join(dataDir, "receipts"))
 	listenAddr := envOr("OPENPORTFOLIO_LISTEN_ADDR", ":8080")
 	tz := envOr("OPENPORTFOLIO_TIMEZONE", "Europe/Vienna")
-	env := envOr("OPENPORTFOLIO_ENV", "production")
-	authToken := os.Getenv("OPENPORTFOLIO_AUTH_TOKEN")
+	env := strings.ToLower(strings.TrimSpace(envOr("OPENPORTFOLIO_ENV", "production")))
+	if env != "production" && env != "development" {
+		return fmt.Errorf("invalid OPENPORTFOLIO_ENV %q: only 'production' or 'development' allowed", env)
+	}
+	authToken := strings.TrimSpace(os.Getenv("OPENPORTFOLIO_AUTH_TOKEN"))
+	if env == "production" && authToken == "" {
+		return errors.New("refusing to start in production mode without OPENPORTFOLIO_AUTH_TOKEN configured")
+	}
+	seedRequested := strings.EqualFold(strings.TrimSpace(os.Getenv("OPENPORTFOLIO_SEED_SYNTHETIC")), "true")
+	if seedRequested && env != "development" {
+		return errors.New("refusing OPENPORTFOLIO_SEED_SYNTHETIC=true outside explicit development mode")
+	}
 
 	store, err := db.Open(ctx, dbPath)
 	if err != nil {
@@ -87,7 +98,7 @@ func runServe() error {
 	}
 	defer store.Close()
 
-	syntheticEnabled := env == "development" && os.Getenv("OPENPORTFOLIO_SEED_SYNTHETIC") == "true"
+	syntheticEnabled := env == "development" && seedRequested
 	extractor := imports.NewAutoPdfExtractor()
 	if syntheticEnabled {
 		if err := seed.SeedSyntheticPortfolio(ctx, store, extractor); err != nil {

@@ -2,8 +2,6 @@ package coinbase
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -84,14 +82,13 @@ type ReadOnlyClient interface {
 	FetchBalances(ctx context.Context) (balances []ExternalBalance, asOf string, err error)
 }
 
-// ReadOnlyHTTPClient is the production read-only HTTP client skeleton for Coinbase API v2/v3.
-// It strictly executes HTTP GET calls with bounded timeouts and refuses to call external endpoints
-// unless explicitly configured via local operator environment variables.
+// ReadOnlyHTTPClient is intentionally locked in M4.1 (K14 / IN-05) until real signed
+// Coinbase API v2/v3 endpoints, pagination, and read-only scope are verified with private credentials.
+// It never performs network calls or mutations while disabled.
 type ReadOnlyHTTPClient struct {
 	BaseURL    string
 	APIKeyName string
 	HTTPClient *http.Client
-	configured bool
 }
 
 func NewReadOnlyHTTPClient(baseURL, apiKeyName string) *ReadOnlyHTTPClient {
@@ -104,60 +101,21 @@ func NewReadOnlyHTTPClient(baseURL, apiKeyName string) *ReadOnlyHTTPClient {
 		BaseURL:    u,
 		APIKeyName: k,
 		HTTPClient: &http.Client{Timeout: 15 * time.Second},
-		configured: k != "",
 	}
 }
 
-func (c *ReadOnlyHTTPClient) ProviderName() string { return "COINBASE_API_READONLY" }
-func (c *ReadOnlyHTTPClient) IsConfigured() bool   { return c.configured }
+func (c *ReadOnlyHTTPClient) ProviderName() string { return "COINBASE_API_READONLY_LOCKED" }
+func (c *ReadOnlyHTTPClient) IsConfigured() bool   { return false }
 func (c *ReadOnlyHTTPClient) IsSynthetic() bool    { return false }
 
-func (c *ReadOnlyHTTPClient) FetchTransactions(ctx context.Context, cursorFrom string) ([]ExternalTransaction, string, error) {
-	if !c.configured {
-		return nil, "", domain.ValidationError("COINBASE_NOT_CONFIGURED",
-			"Coinbase Read-Only API credentials are not configured; use synthetic mode or CSV fallback")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/v2/accounts", nil)
-	if err != nil {
-		return nil, "", err
-	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return nil, "", fmt.Errorf("coinbase read-only GET failed: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return nil, "", domain.ValidationError("COINBASE_API_ERROR", fmt.Sprintf("Coinbase read-only API returned HTTP %d", resp.StatusCode))
-	}
-	var payload struct {
-		Data []ExternalTransaction `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, "", err
-	}
-	return payload.Data, time.Now().UTC().Format(time.RFC3339), nil
+func (c *ReadOnlyHTTPClient) FetchTransactions(_ context.Context, _ string) ([]ExternalTransaction, string, error) {
+	return nil, "", domain.PreconditionError("COINBASE_LIVE_MODE_DISABLED",
+		"Coinbase live API mode is disabled pending IN-05 verification; use CSV fallback or explicit synthetic development mode")
 }
 
-func (c *ReadOnlyHTTPClient) FetchBalances(ctx context.Context) ([]ExternalBalance, string, error) {
-	if !c.configured {
-		return nil, "", domain.ValidationError("COINBASE_NOT_CONFIGURED",
-			"Coinbase Read-Only API credentials are not configured")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/v2/accounts", nil)
-	if err != nil {
-		return nil, "", err
-	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return nil, "", fmt.Errorf("coinbase read-only balances GET failed: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return nil, "", domain.ValidationError("COINBASE_API_ERROR", fmt.Sprintf("Coinbase read-only API returned HTTP %d", resp.StatusCode))
-	}
-	return nil, time.Now().UTC().Format(time.RFC3339), nil
+func (c *ReadOnlyHTTPClient) FetchBalances(_ context.Context) ([]ExternalBalance, string, error) {
+	return nil, "", domain.PreconditionError("COINBASE_LIVE_MODE_DISABLED",
+		"Coinbase live API mode is disabled pending IN-05 verification; use CSV fallback or explicit synthetic development mode")
 }
 
 // SyntheticFixtureClient provides deterministic synthetic Coinbase transactions and balances
@@ -346,14 +304,15 @@ type SyncResult struct {
 
 // StatusResponse aggregates Coinbase integration status for GET /api/v1/integrations/coinbase.
 type StatusResponse struct {
-	ProviderName     string              `json:"providerName"`
-	ReadOnly         bool                `json:"readOnly"`
-	APIConfigured    bool                `json:"apiConfigured"`
-	SyntheticMode    bool                `json:"syntheticMode"`
-	CSVFallbackReady bool                `json:"csvFallbackReady"`
-	LastCursor       *string             `json:"lastCursor,omitempty"`
-	LatestRun        *SyncRun            `json:"latestRun,omitempty"`
-	Runs             []SyncRun           `json:"runs"`
-	Reconciliation   []ReconciliationRow `json:"reconciliation"`
-	PendingTransfers []PendingTransfer   `json:"pendingTransfers"`
+	ProviderName           string              `json:"providerName"`
+	ReadOnly               bool                `json:"readOnly"`
+	APIConfigured          bool                `json:"apiConfigured"`
+	SyntheticMode          bool                `json:"syntheticMode"`
+	LiveModeDisabledReason string              `json:"liveModeDisabledReason,omitempty"`
+	CSVFallbackReady       bool                `json:"csvFallbackReady"`
+	LastCursor             *string             `json:"lastCursor,omitempty"`
+	LatestRun              *SyncRun            `json:"latestRun,omitempty"`
+	Runs                   []SyncRun           `json:"runs"`
+	Reconciliation         []ReconciliationRow `json:"reconciliation"`
+	PendingTransfers       []PendingTransfer   `json:"pendingTransfers"`
 }

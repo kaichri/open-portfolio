@@ -6,6 +6,7 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -121,6 +122,13 @@ func buildDSN(absPath string, readOnly bool) string {
 }
 
 func verifyWriteConnection(ctx context.Context, db *sql.DB) error {
+	var ver string
+	if err := db.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&ver); err != nil {
+		return fmt.Errorf("verify sqlite_version: %w", err)
+	}
+	if !sqliteVersionAtLeast(ver, 3, 51, 3) {
+		return fmt.Errorf("unsupported sqlite runtime %q: require >= 3.51.3 for WAL-reset fix (K43)", ver)
+	}
 	var journalMode string
 	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journalMode); err != nil {
 		return fmt.Errorf("verify journal_mode: %w", err)
@@ -142,6 +150,13 @@ func verifyWriteConnection(ctx context.Context, db *sql.DB) error {
 	if syncMode != 2 { // 2 = FULL
 		return fmt.Errorf("expected synchronous=FULL (2), got %d", syncMode)
 	}
+	var busyTimeout int
+	if err := db.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		return fmt.Errorf("verify busy_timeout: %w", err)
+	}
+	if busyTimeout < 5000 {
+		return fmt.Errorf("expected busy_timeout>=5000, got %d", busyTimeout)
+	}
 	return nil
 }
 
@@ -153,7 +168,41 @@ func verifyReadConnection(ctx context.Context, db *sql.DB) error {
 	if fk != 1 {
 		return fmt.Errorf("expected read foreign_keys=1, got %d", fk)
 	}
+	var busyTimeout int
+	if err := db.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		return fmt.Errorf("verify read busy_timeout: %w", err)
+	}
+	if busyTimeout < 5000 {
+		return fmt.Errorf("expected read busy_timeout>=5000, got %d", busyTimeout)
+	}
 	return nil
+}
+
+func sqliteVersionAtLeast(actual string, minMaj, minMin, minPat int) bool {
+	parts := strings.Split(strings.TrimSpace(actual), ".")
+	if len(parts) < 3 {
+		return false
+	}
+	maj, err1 := strconv.Atoi(parts[0])
+	min, err2 := strconv.Atoi(parts[1])
+	pat, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return false
+	}
+	if maj != minMaj {
+		return maj > minMaj
+	}
+	if min != minMin {
+		return min > minMin
+	}
+	return pat >= minPat
+}
+
+// SQLiteVersion returns the active SQLite runtime version string.
+func (s *Store) SQLiteVersion(ctx context.Context) (string, error) {
+	var ver string
+	err := s.readDB.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&ver)
+	return ver, err
 }
 
 // Path returns the absolute path of the SQLite database file.
@@ -165,7 +214,7 @@ func (s *Store) ReadDB() *sql.DB { return s.readDB }
 // WriteDB returns the serialized write connection pool (prefer WithWriteTx for writes).
 func (s *Store) WriteDB() *sql.DB { return s.writeDB }
 
-// Close cleanly closes read and write pools after a passive WAL checkpoint.
+// Close cleanly closes read and write pools after inspecting a TRUNCATE WAL checkpoint.
 func (s *Store) Close() error {
 	var firstErr error
 	if s.readDB != nil {
@@ -174,7 +223,12 @@ func (s *Store) Close() error {
 		}
 	}
 	if s.writeDB != nil {
-		_, _ = s.writeDB.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+		var busy, logFrames, checkpointed int
+		if err := s.writeDB.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
+			slog.Warn("wal checkpoint on close failed", "errorType", fmt.Sprintf("%T", err))
+		} else if busy != 0 {
+			slog.Warn("wal checkpoint on close was busy", "busy", busy, "logFrames", logFrames, "checkpointedFrames", checkpointed)
+		}
 		if err := s.writeDB.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -242,11 +296,33 @@ func IsBusyError(err error) bool {
 		strings.Contains(msg, "sqlite_locked")
 }
 
-// CheckpointTruncate bounds WAL growth explicitly after backups or shutdown.
-func (s *Store) CheckpointTruncate(ctx context.Context) error {
+// CheckpointResult captures all three columns returned by PRAGMA wal_checkpoint(...).
+type CheckpointResult struct {
+	Busy               int
+	LogFrames          int
+	CheckpointedFrames int
+}
+
+// CheckpointTruncateResult runs PRAGMA wal_checkpoint(TRUNCATE) and returns its busy/log/checkpointed counters.
+func (s *Store) CheckpointTruncateResult(ctx context.Context) (CheckpointResult, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.writeDB.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+	var res CheckpointResult
+	if err := s.writeDB.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(
+		&res.Busy, &res.LogFrames, &res.CheckpointedFrames,
+	); err != nil {
+		return res, fmt.Errorf("wal_checkpoint(TRUNCATE): %w", err)
+	}
+	if res.Busy != 0 {
+		slog.Warn("wal_checkpoint(TRUNCATE) incomplete due to active reader/writer",
+			"busy", res.Busy, "logFrames", res.LogFrames, "checkpointedFrames", res.CheckpointedFrames)
+	}
+	return res, nil
+}
+
+// CheckpointTruncate bounds WAL growth explicitly after backups or shutdown.
+func (s *Store) CheckpointTruncate(ctx context.Context) error {
+	_, err := s.CheckpointTruncateResult(ctx)
 	return err
 }
 

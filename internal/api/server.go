@@ -4,8 +4,10 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"path"
 	"strconv"
@@ -57,8 +59,15 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 	if env == "" {
 		env = "production"
 	}
-	if env != "development" && strings.TrimSpace(cfg.AuthToken) == "" {
-		return nil, errors.New("refusing to start in non-development mode without OPENPORTFOLIO_AUTH_TOKEN configured")
+	if env != "production" && env != "development" {
+		return nil, fmt.Errorf("invalid environment %q: only 'production' or 'development' allowed", env)
+	}
+	cfg.AuthToken = strings.TrimSpace(cfg.AuthToken)
+	if env == "production" && cfg.AuthToken == "" {
+		return nil, errors.New("refusing to start in production mode without OPENPORTFOLIO_AUTH_TOKEN configured")
+	}
+	if env == "production" && cfg.SyntheticMode {
+		return nil, errors.New("refusing to enable synthetic mode in production environment")
 	}
 	cfg.Environment = env
 	if extractor == nil {
@@ -180,10 +189,24 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 
 func (s *Server) Handler() http.Handler { return s.handler }
 
+func isSafeRequestID(v string) bool {
+	if len(v) == 0 || len(v) > 64 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) withSecurityAndCaching(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqID := r.Header.Get("X-Request-Id")
-		if reqID == "" {
+		reqID := strings.TrimSpace(r.Header.Get("X-Request-Id"))
+		if !isSafeRequestID(reqID) {
 			reqID = uuid.NewString()
 		}
 		w.Header().Set("X-Request-Id", reqID)
@@ -738,9 +761,14 @@ func (s *Server) handleListImports(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateImport(w http.ResponseWriter, r *http.Request) {
-	// Cap total multipart upload body at 25 MiB.
+	// Cap total multipart upload body at 25 MiB (K30).
 	r.Body = http.MaxBytesReader(w, r.Body, 25<<20)
 	if err := r.ParseMultipartForm(16 << 20); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeDomainError(w, r, domain.PayloadTooLargeError("PAYLOAD_TOO_LARGE", "multipart upload exceeds 25 MiB limit"))
+			return
+		}
 		writeDomainError(w, r, domain.ValidationError("INVALID_MULTIPART", "invalid multipart upload"))
 		return
 	}
@@ -762,7 +790,7 @@ func (s *Server) handleCreateImport(w http.ResponseWriter, r *http.Request) {
 	var uploaded []imports.UploadedFile
 	for _, fh := range fileHeaders {
 		if fh.Size > imports.DefaultMaxPDFBytes {
-			writeDomainError(w, r, domain.ValidationError("FILE_TOO_LARGE", "uploaded file exceeds 10 MiB limit"))
+			writeDomainError(w, r, domain.PayloadTooLargeError("FILE_TOO_LARGE", "uploaded file exceeds 10 MiB limit"))
 			return
 		}
 		f, err := fh.Open()
@@ -772,8 +800,12 @@ func (s *Server) handleCreateImport(w http.ResponseWriter, r *http.Request) {
 		}
 		content, err := io.ReadAll(io.LimitReader(f, imports.DefaultMaxPDFBytes+1))
 		_ = f.Close()
-		if err != nil || len(content) > imports.DefaultMaxPDFBytes {
-			writeDomainError(w, r, domain.ValidationError("FILE_TOO_LARGE", "uploaded file exceeds size limit"))
+		if err != nil {
+			writeDomainError(w, r, domain.ValidationError("FILE_READ_FAILED", "could not read uploaded file"))
+			return
+		}
+		if len(content) > imports.DefaultMaxPDFBytes {
+			writeDomainError(w, r, domain.PayloadTooLargeError("FILE_TOO_LARGE", "uploaded file exceeds 10 MiB limit"))
 			return
 		}
 		uploaded = append(uploaded, imports.UploadedFile{
@@ -835,20 +867,32 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, res)
+	// Do not leak host filesystem paths over HTTP; return server-side bundleId + manifest (K29/K30).
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"bundleId": res.BundleID,
+		"manifest": res.Manifest,
+	})
 }
 
 func (s *Server) handleVerifyBackup(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		BackupDir string `json:"backupDir"`
+		BundleID string `json:"bundleId"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		writeDomainError(w, r, err)
 		return
 	}
-	m, err := backup.VerifyBackup(r.Context(), in.BackupDir)
+	m, err := backup.VerifyBackupInRoot(r.Context(), s.cfg.BackupDir, strings.TrimSpace(in.BundleID))
 	if err != nil {
-		writeDomainError(w, r, domain.ValidationError("BACKUP_INVALID", err.Error()))
+		if _, ok := domain.AsDomainError(err); ok {
+			writeDomainError(w, r, err)
+			return
+		}
+		slog.Warn("backup verification failed",
+			"requestId", w.Header().Get("X-Request-Id"),
+			"errorType", fmt.Sprintf("%T", err),
+		)
+		writeDomainError(w, r, domain.ValidationError("BACKUP_INVALID", "backup bundle failed integrity or checksum verification"))
 		return
 	}
 	writeJSON(w, http.StatusOK, m)
@@ -887,10 +931,28 @@ func spaHandler(assets fs.FS) http.Handler {
 }
 
 func decodeJSON(r *http.Request, dst any) error {
-	dec := json.NewDecoder(io.LimitReader(r.Body, 2<<20))
+	const maxJSONBytes = 2 << 20
+	limited := io.LimitReader(r.Body, maxJSONBytes+1)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return domain.PayloadTooLargeError("PAYLOAD_TOO_LARGE", "JSON request body exceeds 2 MiB limit")
+		}
+		return domain.ValidationError("INVALID_JSON", "could not read JSON request body")
+	}
+	if len(raw) > maxJSONBytes {
+		return domain.PayloadTooLargeError("PAYLOAD_TOO_LARGE", "JSON request body exceeds 2 MiB limit")
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return domain.ValidationError("INVALID_JSON", "malformed or invalid JSON request body")
+	}
+	// K30: Reject trailing garbage or concatenated second JSON values.
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return domain.ValidationError("INVALID_JSON", "request body must contain exactly one JSON value")
 	}
 	return nil
 }
@@ -918,6 +980,8 @@ func writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
 			status = http.StatusServiceUnavailable
 		case domain.ErrKindUnauthorized:
 			status = http.StatusUnauthorized
+		case domain.ErrKindPayloadTooLarge:
+			status = http.StatusRequestEntityTooLarge
 		}
 		writeProblem(w, reqID, status, de.Code, de.Message)
 		return
@@ -926,6 +990,12 @@ func writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
 		writeProblem(w, reqID, http.StatusRequestTimeout, "REQUEST_CANCELED", "request canceled or timed out")
 		return
 	}
+	slog.Error("unhandled api error",
+		"requestId", reqID,
+		"method", r.Method,
+		"path", r.URL.Path,
+		"errorType", fmt.Sprintf("%T", err),
+	)
 	writeProblem(w, reqID, http.StatusInternalServerError, "INTERNAL_ERROR", "an unexpected server error occurred")
 }
 

@@ -74,17 +74,23 @@ func (s *Service) GetStatus(ctx context.Context) (StatusResponse, error) {
 		}
 	}
 
+	disabledReason := ""
+	if !s.client.IsConfigured() {
+		disabledReason = "Coinbase-Live-API ist bis zum Abschluss des privaten Integrationsnachweises IN-05 gesperrt. Bitte den lokalen CSV-Fallback verwenden."
+	}
+
 	return StatusResponse{
-		ProviderName:     s.client.ProviderName(),
-		ReadOnly:         true,
-		APIConfigured:    s.client.IsConfigured(),
-		SyntheticMode:    s.client.IsSynthetic(),
-		CSVFallbackReady: true,
-		LastCursor:       lastCursor,
-		LatestRun:        latestRun,
-		Runs:             runs,
-		Reconciliation:   reconciliations,
-		PendingTransfers: pending,
+		ProviderName:           s.client.ProviderName(),
+		ReadOnly:               true,
+		APIConfigured:          s.client.IsConfigured(),
+		SyntheticMode:          s.client.IsSynthetic(),
+		LiveModeDisabledReason: disabledReason,
+		CSVFallbackReady:       true,
+		LastCursor:             lastCursor,
+		LatestRun:              latestRun,
+		Runs:                   runs,
+		Reconciliation:         reconciliations,
+		PendingTransfers:       pending,
 	}, nil
 }
 
@@ -97,6 +103,11 @@ func (s *Service) Sync(ctx context.Context, mode string) (SyncResult, error) {
 	}
 	if m != "INCREMENTAL" && m != "BACKFILL" && m != "RECONCILE" {
 		return SyncResult{}, domain.ValidationError("INVALID_SYNC_MODE", "mode must be INCREMENTAL, BACKFILL, or RECONCILE")
+	}
+	// K14: Reject unverified/disabled live mode BEFORE any DB account creation or sync_runs write.
+	if !s.client.IsConfigured() {
+		return SyncResult{}, domain.PreconditionError("COINBASE_LIVE_MODE_DISABLED",
+			"Coinbase live API mode is disabled pending IN-05 verification; use CSV fallback or explicit synthetic development mode")
 	}
 
 	cryptoAcct, cashAcct, err := s.findOrCreateCoinbaseAccounts(ctx)
@@ -247,6 +258,10 @@ func (s *Service) ImportCSVFallback(ctx context.Context, filename string, csvByt
 // ReconcileBalances compares OpenPortfolio's deterministic SQLite ledger balances per asset against
 // the external Coinbase balances (accounting transparently for open pending transfers).
 func (s *Service) ReconcileBalances(ctx context.Context, syncRunID string) ([]ReconciliationRow, error) {
+	if !s.client.IsConfigured() {
+		return nil, domain.PreconditionError("COINBASE_LIVE_MODE_DISABLED",
+			"Coinbase live API balance reconciliation is disabled pending IN-05 verification")
+	}
 	cryptoAcct, cashAcct, err := s.findOrCreateCoinbaseAccounts(ctx)
 	if err != nil {
 		return nil, err

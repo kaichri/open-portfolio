@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures';
 import AxeBuilder from '@axe-core/playwright';
 
 const SCREENSHOT_DIR = process.env.OP_SCREENSHOT_DIR ?? '';

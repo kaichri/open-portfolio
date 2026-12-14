@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { test, expect } from '@playwright/test';
+import { test, readOnlyTest, expect } from './fixtures';
 import AxeBuilder from '@axe-core/playwright';
 
 const SCREENSHOT_DIR = process.env.OP_SCREENSHOT_DIR ?? '';
@@ -17,7 +17,7 @@ test.describe('M2 Complete UI01-UI13 Acceptance (Live Go + SQLite Backend)', () 
   for (const vp of VIEWPORTS) {
     const themes = vp.name === '320' ? (['dark'] as const) : (['dark', 'light'] as const);
     for (const theme of themes) {
-      test(`UI01/UI02/UI03/UI12 Dashboard @ ${vp.name}px (${theme})`, async ({ page }) => {
+      readOnlyTest(`UI01/UI02/UI03/UI12 Dashboard @ ${vp.name}px (${theme})`, async ({ page }) => {
         const errors: string[] = [];
         page.on('pageerror', (err) => errors.push(err.message));
         page.on('console', (msg) => {
