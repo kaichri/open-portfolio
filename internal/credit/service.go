@@ -89,9 +89,12 @@ func (s *Service) UpsertLendingFactor(ctx context.Context, in UpsertLendingFacto
 		if err != nil {
 			return err
 		}
-		// Invalidate valuation snapshots from validFrom onward since credit headroom depends on lending factors.
-		_, _ = tx.ExecContext(ctx, `UPDATE valuation_snapshots SET valid = 0 WHERE as_of_date >= ? AND valid = 1`, validFrom)
-		return nil
+		// Invalidate valuation snapshots from validFrom onward and bump persistent input_revision (K11).
+		if _, err := tx.ExecContext(ctx, `UPDATE valuation_snapshots SET valid = 0 WHERE as_of_date >= ? AND valid = 1`, validFrom); err != nil {
+			return err
+		}
+		_, err = db.BumpInputRevisionTx(ctx, tx)
+		return err
 	})
 	if err != nil {
 		return LendingFactorRule{}, err
@@ -177,6 +180,13 @@ func (s *Service) UpsertInterestRate(ctx context.Context, in UpsertInterestRateI
 				valid_to = excluded.valid_to,
 				notes = excluded.notes
 		`, id, facID, rateStr, string(src), validFrom, in.ValidTo, strings.TrimSpace(in.Notes), now)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE valuation_snapshots SET valid = 0 WHERE as_of_date >= ? AND valid = 1`, validFrom); err != nil {
+			return err
+		}
+		_, err = db.BumpInputRevisionTx(ctx, tx)
 		return err
 	})
 	if err != nil {
@@ -227,6 +237,13 @@ func (s *Service) UpsertReportedSnapshot(ctx context.Context, in UpsertReportedS
 				other_restrictions_eur, source_label, notes, created_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, id, facID, asOf, repStr, openStr, otherStr, label, strings.TrimSpace(in.Notes), now)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE valuation_snapshots SET valid = 0 WHERE as_of_date >= ? AND valid = 1`, asOf); err != nil {
+			return err
+		}
+		_, err = db.BumpInputRevisionTx(ctx, tx)
 		return err
 	})
 	if err != nil {

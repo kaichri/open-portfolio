@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"dev.openportfolio/app/internal/account"
 	"dev.openportfolio/app/internal/coinbase"
@@ -339,26 +340,44 @@ func SeedSyntheticPortfolio(ctx context.Context, store *db.Store, extractor impo
 
 	var fxQuotes []marketdata.FXQuoteInput
 	var priceQuotes []marketdata.PriceQuoteInput
-	for _, st := range steps {
-		fxQuotes = append(fxQuotes, marketdata.FXQuoteInput{
-			BaseCurrency: "EUR", QuoteCurrency: "USD", Source: "ECB_FX", QuoteDate: st.date, Rate: "1.1000000000", Convention: "QUOTE_PER_EUR",
-		})
-		if st.date == SyntheticAsOfDate {
-			priceQuotes = append(priceQuotes,
-				marketdata.PriceQuoteInput{InstrumentID: instACWI.ID, Venue: marketdata.VenueXetra, Source: "SYN_MARKET", QuoteDate: st.date, Currency: "EUR", Price: "112.50"},
-				marketdata.PriceQuoteInput{InstrumentID: instUS.ID, Venue: marketdata.VenueNASDAQ, Source: "SYN_MARKET", QuoteDate: st.date, Currency: "USD", Price: "220.00"},
-				marketdata.PriceQuoteInput{InstrumentID: instEUDV.ID, Venue: marketdata.VenueBoerseStuttgart, Source: "SYN_MARKET", QuoteDate: st.date, Currency: "EUR", Price: "50.00"},
-				marketdata.PriceQuoteInput{InstrumentID: instBTC.ID, Venue: marketdata.VenueCoinbaseSpot, Source: "COINBASE_247", QuoteDate: st.date, Currency: "EUR", Price: "73463.76552815"},
-				marketdata.PriceQuoteInput{InstrumentID: instETH.ID, Venue: marketdata.VenueCoinbaseSpot, Source: "COINBASE_247", QuoteDate: st.date, Currency: "EUR", Price: "2800.00"},
-			)
-		} else {
-			priceQuotes = append(priceQuotes,
-				marketdata.PriceQuoteInput{InstrumentID: instACWI.ID, Venue: marketdata.VenueXetra, Source: "SYN_MARKET", QuoteDate: st.date, Currency: "EUR", Price: fmt.Sprintf("%.2f", 112.50*st.mult)},
-				marketdata.PriceQuoteInput{InstrumentID: instUS.ID, Venue: marketdata.VenueNASDAQ, Source: "SYN_MARKET", QuoteDate: st.date, Currency: "USD", Price: fmt.Sprintf("%.2f", 220.00*st.mult)},
-				marketdata.PriceQuoteInput{InstrumentID: instEUDV.ID, Venue: marketdata.VenueBoerseStuttgart, Source: "SYN_MARKET", QuoteDate: st.date, Currency: "EUR", Price: fmt.Sprintf("%.2f", 50.00*st.mult)},
-				marketdata.PriceQuoteInput{InstrumentID: instBTC.ID, Venue: marketdata.VenueCoinbaseSpot, Source: "COINBASE_247", QuoteDate: st.date, Currency: "EUR", Price: fmt.Sprintf("%.2f", 73463.77*st.mult)},
-				marketdata.PriceQuoteInput{InstrumentID: instETH.ID, Venue: marketdata.VenueCoinbaseSpot, Source: "COINBASE_247", QuoteDate: st.date, Currency: "EUR", Price: fmt.Sprintf("%.2f", 2800.00*st.mult)},
-			)
+	for si := 0; si < len(steps); si++ {
+		tCur, _ := time.Parse("2006-01-02", steps[si].date)
+		endT := tCur
+		nextMult := steps[si].mult
+		spanDays := 1
+		if si+1 < len(steps) {
+			tNext, _ := time.Parse("2006-01-02", steps[si+1].date)
+			endT = tNext.AddDate(0, 0, -1)
+			nextMult = steps[si+1].mult
+			spanDays = int(tNext.Sub(tCur).Hours() / 24)
+			if spanDays < 1 {
+				spanDays = 1
+			}
+		}
+		for d := tCur; !d.After(endT); d = d.AddDate(0, 0, 1) {
+			dtStr := d.Format("2006-01-02")
+			frac := float64(int(d.Sub(tCur).Hours()/24)) / float64(spanDays)
+			mult := steps[si].mult + (nextMult-steps[si].mult)*frac
+			fxQuotes = append(fxQuotes, marketdata.FXQuoteInput{
+				BaseCurrency: "EUR", QuoteCurrency: "USD", Source: "ECB_FX", QuoteDate: dtStr, Rate: "1.1000000000", Convention: "QUOTE_PER_EUR",
+			})
+			if dtStr == SyntheticAsOfDate {
+				priceQuotes = append(priceQuotes,
+					marketdata.PriceQuoteInput{InstrumentID: instACWI.ID, Venue: marketdata.VenueXetra, Source: "SYN_MARKET", QuoteDate: dtStr, Currency: "EUR", Price: "112.50"},
+					marketdata.PriceQuoteInput{InstrumentID: instUS.ID, Venue: marketdata.VenueNASDAQ, Source: "SYN_MARKET", QuoteDate: dtStr, Currency: "USD", Price: "220.00"},
+					marketdata.PriceQuoteInput{InstrumentID: instEUDV.ID, Venue: marketdata.VenueBoerseStuttgart, Source: "SYN_MARKET", QuoteDate: dtStr, Currency: "EUR", Price: "50.00"},
+					marketdata.PriceQuoteInput{InstrumentID: instBTC.ID, Venue: marketdata.VenueCoinbaseSpot, Source: "COINBASE_247", QuoteDate: dtStr, Currency: "EUR", Price: "73463.76552815"},
+					marketdata.PriceQuoteInput{InstrumentID: instETH.ID, Venue: marketdata.VenueCoinbaseSpot, Source: "COINBASE_247", QuoteDate: dtStr, Currency: "EUR", Price: "2800.00"},
+				)
+			} else {
+				priceQuotes = append(priceQuotes,
+					marketdata.PriceQuoteInput{InstrumentID: instACWI.ID, Venue: marketdata.VenueXetra, Source: "SYN_MARKET", QuoteDate: dtStr, Currency: "EUR", Price: fmt.Sprintf("%.2f", 112.50*mult)},
+					marketdata.PriceQuoteInput{InstrumentID: instUS.ID, Venue: marketdata.VenueNASDAQ, Source: "SYN_MARKET", QuoteDate: dtStr, Currency: "USD", Price: fmt.Sprintf("%.2f", 220.00*mult)},
+					marketdata.PriceQuoteInput{InstrumentID: instEUDV.ID, Venue: marketdata.VenueBoerseStuttgart, Source: "SYN_MARKET", QuoteDate: dtStr, Currency: "EUR", Price: fmt.Sprintf("%.2f", 50.00*mult)},
+					marketdata.PriceQuoteInput{InstrumentID: instBTC.ID, Venue: marketdata.VenueCoinbaseSpot, Source: "COINBASE_247", QuoteDate: dtStr, Currency: "EUR", Price: fmt.Sprintf("%.2f", 73463.77*mult)},
+					marketdata.PriceQuoteInput{InstrumentID: instETH.ID, Venue: marketdata.VenueCoinbaseSpot, Source: "COINBASE_247", QuoteDate: dtStr, Currency: "EUR", Price: fmt.Sprintf("%.2f", 2800.00*mult)},
+				)
+			}
 		}
 	}
 	if err := mdSvc.UpsertFXQuotes(ctx, fxQuotes); err != nil {

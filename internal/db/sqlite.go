@@ -222,14 +222,30 @@ func BumpInputRevisionTx(ctx context.Context, tx *sql.Tx) (int64, error) {
 	return rev, nil
 }
 
-// InputRevision returns the current persistent domain input_revision.
-func (s *Store) InputRevision(ctx context.Context) (int64, error) {
+// InputRevisionTx reads the current persistent domain input_revision using any transaction or DB handle.
+func InputRevisionTx(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (int64, error) {
 	var rev int64
-	err := s.readDB.QueryRowContext(ctx, `SELECT input_revision FROM domain_state WHERE id = 1`).Scan(&rev)
-	if err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT input_revision FROM domain_state WHERE id = 1`).Scan(&rev); err != nil {
 		return 0, fmt.Errorf("read domain input_revision: %w", err)
 	}
 	return rev, nil
+}
+
+// WithReadTx runs fn inside a consistent read-only SQLite snapshot transaction on a single read connection (K11).
+func (s *Store) WithReadTx(ctx context.Context, fn func(ctx context.Context, tx *sql.Tx) error) error {
+	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return fn(ctx, tx)
+}
+
+// InputRevision returns the current persistent domain input_revision.
+func (s *Store) InputRevision(ctx context.Context) (int64, error) {
+	return InputRevisionTx(ctx, s.readDB)
 }
 
 // Path returns the absolute path of the SQLite database file.

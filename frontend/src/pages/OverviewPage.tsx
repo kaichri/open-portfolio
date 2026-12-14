@@ -578,15 +578,42 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
       {/* Rendite-Überleitung & Allokation */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <Panel>
-          <PanelHeader title="Rendite- & Kostenüberleitung" subtitle={`Serverseitig berechnet · Revision ${summary.valuationRevision}`} />
+          <PanelHeader
+            title="Rendite- & Kostenüberleitung"
+            subtitle={`Serverseitig berechnet · Revision ${summary.valuationRevision}`}
+            action={
+              perfQ.data && perfQ.data.status !== 'COMPUTED' ? (
+                <StatusBadge variant="warning">
+                  {perfQ.data.status === 'PARTIAL_GAPS' ? 'Lückenhaft (keine Gesamtperiode)' : perfQ.data.status}
+                </StatusBadge>
+              ) : undefined
+            }
+          />
           <div className="grid grid-cols-2 gap-x-6 gap-y-3 p-4 sm:grid-cols-3 sm:p-5">
-            <KpiItem label="TWR (Zeitgewichtet)" value={formatPercent(dec(perfQ.data?.twrPct), { signed: true })} tone="positive" />
-            <KpiItem label="IZF (p.a.)" value={formatPercent(dec(perfQ.data?.izfPct), { signed: true })} tone="positive" />
-            <KpiItem label="Max. Drawdown" value={formatPercent(dec(perfQ.data?.maxDrawdownPct), { signed: true })} tone="negative" />
+            <KpiItem
+              label="TWR (Zeitgewichtet)"
+              value={perfQ.data?.twrPct != null ? formatPercent(dec(perfQ.data.twrPct), { signed: true }) : '— (Lücke)'}
+              tone={perfQ.data?.twrPct != null ? 'positive' : 'neutral'}
+            />
+            <KpiItem
+              label="IZF (p.a.)"
+              value={perfQ.data?.izfPct != null ? formatPercent(dec(perfQ.data.izfPct), { signed: true }) : `— (${perfQ.data?.izfStatus ?? 'offen'})`}
+              tone={perfQ.data?.izfPct != null ? 'positive' : 'neutral'}
+            />
+            <KpiItem
+              label="Max. Drawdown"
+              value={perfQ.data?.maxDrawdownPct != null ? formatPercent(dec(perfQ.data.maxDrawdownPct), { signed: true }) : '— (Lücke)'}
+              tone={perfQ.data?.maxDrawdownPct != null ? 'negative' : 'neutral'}
+            />
             <KpiItem label="Realisiert (FIFO)" value={formatEUR(dec(summary.realizedPnlEur), { signed: true })} tone="positive" />
             <KpiItem label="Dividenden netto" value={formatEUR(dec(summary.dividendsNetEur), { signed: true })} tone="positive" />
             <KpiItem label="Gebühren & Steuern" value={formatEUR(-feesAndTaxes)} tone="negative" />
           </div>
+          {perfQ.data && (perfQ.data.reasonCode || perfQ.data.izfReasonCode) && perfQ.data.status !== 'COMPUTED' && (
+            <div className="border-t border-[var(--op-divider)] px-4 py-2 text-[11.5px] text-[var(--op-muted)] sm:px-5">
+              Hinweis: Periodenkennzahlen wegen unvollständiger Kurs-/FX-Abdeckung ausgesetzt ({perfQ.data.reasonCode ?? perfQ.data.izfReasonCode}).
+            </div>
+          )}
         </Panel>
 
         <Panel>

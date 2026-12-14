@@ -73,11 +73,18 @@ func TestM2cSeededValuationAndAPIEndpoints(t *testing.T) {
 		t.Fatalf("expected 3 eligible Flatex positions and 3 excluded Coinbase assets, got %d / %d", len(creditDetail.EligiblePositions), len(creditDetail.ExcludedAssets))
 	}
 
-	// Verify /api/v1/performance computes deterministic TWR & IZF.
-	var perf valuation.PerformanceResponse
-	_ = getJSON("/api/v1/performance?scope=all&from=2026-01-15&to=2026-12-11", &perf)
-	if perf.TWRPct == nil || perf.IZFPct == nil || len(perf.Series) < 5 {
-		t.Fatalf("performance incomplete: %+v", perf)
+	// Verify /api/v1/performance:
+	// - scope=all contains 1 intentionally unquoted ETC (DE000SYN0099) -> under K07 must NOT emit deceptive full-period TWR/IZF!
+	var perfAll valuation.PerformanceResponse
+	_ = getJSON("/api/v1/performance?scope=all&from=2026-01-15&to=2026-12-11", &perfAll)
+	if perfAll.Status == "COMPUTED" || perfAll.TWRPct != nil || perfAll.IZFPct != nil || len(perfAll.Series) < 5 {
+		t.Fatalf("K07: expected non-COMPUTED with nil TWR/IZF for partial scope=all, got %+v", perfAll)
+	}
+	// - scope=coinbase is 100% daily quoted (BTC+ETH) -> must emit COMPUTED deterministic TWR & IZF!
+	var perfCB valuation.PerformanceResponse
+	_ = getJSON("/api/v1/performance?scope=coinbase&from=2026-01-15&to=2026-12-11", &perfCB)
+	if perfCB.Status != "COMPUTED" || perfCB.TWRPct == nil || perfCB.IZFPct == nil || len(perfCB.Series) < 5 {
+		t.Fatalf("coinbase performance incomplete: %+v", perfCB)
 	}
 
 	// Verify /api/v1/income returns 2026, 2025, 2024 dividend rows.

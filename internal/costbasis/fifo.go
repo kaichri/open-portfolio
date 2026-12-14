@@ -813,3 +813,470 @@ func (s *Service) ListPositions(ctx context.Context, accountID string) ([]Positi
 	}
 	return out, nil
 }
+
+// Queryable matches *sql.DB and *sql.Tx so historical FIFO can run inside a caller's read snapshot (K01/K11).
+type Queryable interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// PositionKey uniquely identifies a holding slot per account and instrument.
+type PositionKey struct {
+	AccountID    string
+	InstrumentID string
+}
+
+// AsOfPositionState holds exact historical FIFO state for a single (account, instrument) as of asOfDate (K01).
+type AsOfPositionState struct {
+	Quantity       money.Decimal
+	CostBasisEUR   money.Decimal
+	RealizedPnLEUR money.Decimal
+	OpenLotCount   int
+}
+
+// ComputeAsOfTx deterministically replays active (status='POSTED') FIFO lots, paired transfer carryovers,
+// and realized PnL strictly up to asOfDate using the caller's read transaction (zero writes, K01/R1/R1b).
+func ComputeAsOfTx(ctx context.Context, q Queryable, asOfDate string) (map[PositionKey]AsOfPositionState, error) {
+	// 1. Load matching FEE legs for active position events <= asOfDate in a single pass.
+	feeQuery := `
+		SELECT l.event_id, l.currency, l.amount
+		FROM ledger_legs l
+		JOIN ledger_events e ON e.id = l.event_id
+		WHERE e.status = 'POSTED'
+		  AND e.event_type IN ('BUY', 'SELL', 'CRYPTO_SWAP', 'DIVIDEND', 'TRANSFER_IN', 'TRANSFER_OUT')
+		  AND l.leg_role = 'FEE'
+	`
+	var feeArgs []any
+	if asOfDate != "" {
+		feeQuery += " AND e.trade_date <= ?"
+		feeArgs = append(feeArgs, asOfDate)
+	}
+	feeRows, err := q.QueryContext(ctx, feeQuery, feeArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("query asOf fee legs: %w", err)
+	}
+	feesByEvCcy := map[string]money.Decimal{}
+	for feeRows.Next() {
+		var evID, ccy, amtStr string
+		if err := feeRows.Scan(&evID, &ccy, &amtStr); err != nil {
+			feeRows.Close()
+			return nil, err
+		}
+		d, err := money.Parse(amtStr)
+		if err != nil {
+			feeRows.Close()
+			return nil, err
+		}
+		k := evID + ":" + ccy
+		if cur, ok := feesByEvCcy[k]; ok {
+			feesByEvCcy[k], err = cur.Add(d)
+		} else {
+			feesByEvCcy[k] = d
+		}
+		if err != nil {
+			feeRows.Close()
+			return nil, err
+		}
+	}
+	if err := feeRows.Err(); err != nil {
+		feeRows.Close()
+		return nil, err
+	}
+	feeRows.Close()
+
+	// 2. Load all active POSITION legs <= asOfDate in deterministic chronological order.
+	// Order TRANSFER_OUT before TRANSFER_IN on identical trade_date so paired carryovers are populated before consumption.
+	posQuery := `
+		SELECT e.id, e.event_type, e.trade_date, e.transfer_group_id,
+		       l.account_id, l.instrument_id, l.currency, l.quantity, l.amount
+		FROM ledger_events e
+		JOIN ledger_legs l ON l.event_id = e.id
+		WHERE e.status = 'POSTED'
+		  AND e.event_type IN ('BUY', 'SELL', 'CRYPTO_SWAP', 'DIVIDEND', 'TRANSFER_IN', 'TRANSFER_OUT')
+		  AND l.leg_role = 'POSITION'
+		  AND l.instrument_id IS NOT NULL
+	`
+	var posArgs []any
+	if asOfDate != "" {
+		posQuery += " AND e.trade_date <= ?"
+		posArgs = append(posArgs, asOfDate)
+	}
+	posQuery += `
+		ORDER BY e.trade_date ASC,
+		         CASE WHEN e.event_type = 'TRANSFER_OUT' THEN 0 WHEN e.event_type = 'TRANSFER_IN' THEN 1 ELSE 0 END ASC,
+		         e.created_at ASC, e.id ASC, l.id ASC
+	`
+	rows, err := q.QueryContext(ctx, posQuery, posArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("query asOf position legs: %w", err)
+	}
+
+	type replayRec struct {
+		eventID    string
+		eventType  string
+		tradeDate  string
+		groupID    string
+		accountID  string
+		instID     string
+		currency   string
+		qty        money.Decimal
+		grossAbs   money.Decimal
+	}
+	var recs []replayRec
+	for rows.Next() {
+		var r replayRec
+		var tg sql.NullString
+		var qtyStr, amtStr string
+		if err := rows.Scan(&r.eventID, &r.eventType, &r.tradeDate, &tg, &r.accountID, &r.instID, &r.currency, &qtyStr, &amtStr); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if tg.Valid {
+			r.groupID = tg.String
+		}
+		qDec, err := money.Parse(qtyStr)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		aDec, err := money.Parse(amtStr)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		r.qty = qDec
+		r.grossAbs = aDec.Abs()
+		recs = append(recs, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	type carrySlice struct {
+		acquiredDate string
+		qty          money.Decimal
+		cost         money.Decimal
+		unitCost     money.Decimal
+	}
+	lotsByKey := map[PositionKey][]*openLotState{}
+	realizedByKey := map[PositionKey]money.Decimal{}
+	carryByGroupInst := map[string][]carrySlice{}
+	seenKeys := map[PositionKey]struct{}{}
+
+	for _, ev := range recs {
+		pk := PositionKey{AccountID: ev.accountID, InstrumentID: ev.instID}
+		seenKeys[pk] = struct{}{}
+		feesEUR, ok := feesByEvCcy[ev.eventID+":"+ev.currency]
+		if !ok {
+			feesEUR = money.Zero()
+		}
+
+		effective := ev.eventType
+		if ev.eventType == "CRYPTO_SWAP" {
+			if ev.qty.IsPositive() {
+				effective = "SWAP_ACQUIRE"
+			} else {
+				effective = "SWAP_DISPOSE"
+			}
+		}
+
+		switch effective {
+		case "TRANSFER_IN":
+			loaded := false
+			if ev.groupID != "" {
+				ck := ev.groupID + ":" + ev.instID
+				if carried := carryByGroupInst[ck]; len(carried) > 0 {
+					for _, cs := range carried {
+						lotsByKey[pk] = append(lotsByKey[pk], &openLotState{
+							acquiredDate: cs.acquiredDate,
+							initialQty:   cs.qty,
+							remainingQty: cs.qty,
+							initialCost:  cs.cost,
+							remainingCst: cs.cost,
+							unitCost:     cs.unitCost,
+						})
+					}
+					loaded = true
+				}
+			}
+			if !loaded && ev.qty.IsPositive() {
+				totalCost, err := ev.grossAbs.Quantize(money.ScaleAmount)
+				if err != nil {
+					return nil, err
+				}
+				unitCost, err := totalCost.Div(ev.qty)
+				if err != nil {
+					return nil, err
+				}
+				unitCost, err = unitCost.Quantize(money.ScalePrice)
+				if err != nil {
+					return nil, err
+				}
+				lotsByKey[pk] = append(lotsByKey[pk], &openLotState{
+					acquiredDate: ev.tradeDate,
+					initialQty:   ev.qty,
+					remainingQty: ev.qty,
+					initialCost:  totalCost,
+					remainingCst: totalCost,
+					unitCost:     unitCost,
+				})
+			}
+
+		case "BUY", "DIVIDEND", "SWAP_ACQUIRE":
+			if !ev.qty.IsPositive() {
+				continue
+			}
+			totalCost := ev.grossAbs
+			if effective == "BUY" {
+				var err error
+				totalCost, err = ev.grossAbs.Add(feesEUR)
+				if err != nil {
+					return nil, err
+				}
+			}
+			totalCost, err := totalCost.Quantize(money.ScaleAmount)
+			if err != nil {
+				return nil, err
+			}
+			unitCost, err := totalCost.Div(ev.qty)
+			if err != nil {
+				return nil, err
+			}
+			unitCost, err = unitCost.Quantize(money.ScalePrice)
+			if err != nil {
+				return nil, err
+			}
+			lotsByKey[pk] = append(lotsByKey[pk], &openLotState{
+				acquiredDate: ev.tradeDate,
+				initialQty:   ev.qty,
+				remainingQty: ev.qty,
+				initialCost:  totalCost,
+				remainingCst: totalCost,
+				unitCost:     unitCost,
+			})
+
+		case "SELL", "TRANSFER_OUT", "SWAP_DISPOSE":
+			qtyToSell := ev.qty.Abs()
+			if !qtyToSell.IsPositive() {
+				continue
+			}
+			remainingToMatch := qtyToSell
+			consumedCost := money.Zero()
+			var carriedOut []carrySlice
+
+			for _, lot := range lotsByKey[pk] {
+				if remainingToMatch.IsZero() {
+					break
+				}
+				if lot.remainingQty.IsZero() {
+					continue
+				}
+				var takeQty, takeCost money.Decimal
+				if lot.remainingQty.Compare(remainingToMatch) <= 0 {
+					takeQty = lot.remainingQty
+					takeCost = lot.remainingCst
+					lot.remainingQty = money.Zero()
+					lot.remainingCst = money.Zero()
+				} else {
+					takeQty = remainingToMatch
+					ratio, err := takeQty.Div(lot.remainingQty)
+					if err != nil {
+						return nil, err
+					}
+					partCost, err := lot.remainingCst.Mul(ratio)
+					if err != nil {
+						return nil, err
+					}
+					takeCost, err = partCost.Quantize(money.ScaleAmount)
+					if err != nil {
+						return nil, err
+					}
+					lot.remainingQty, err = lot.remainingQty.Sub(takeQty)
+					if err != nil {
+						return nil, err
+					}
+					lot.remainingCst, err = lot.remainingCst.Sub(takeCost)
+					if err != nil {
+						return nil, err
+					}
+				}
+				consumedCost, err = consumedCost.Add(takeCost)
+				if err != nil {
+					return nil, err
+				}
+				remainingToMatch, err = remainingToMatch.Sub(takeQty)
+				if err != nil {
+					return nil, err
+				}
+				if effective == "TRANSFER_OUT" {
+					uCost, err := takeCost.Div(takeQty)
+					if err != nil {
+						return nil, err
+					}
+					uCost, err = uCost.Quantize(money.ScalePrice)
+					if err != nil {
+						return nil, err
+					}
+					carriedOut = append(carriedOut, carrySlice{
+						acquiredDate: lot.acquiredDate,
+						qty:          takeQty,
+						cost:         takeCost,
+						unitCost:     uCost,
+					})
+				}
+			}
+
+			if effective == "TRANSFER_OUT" && ev.groupID != "" && len(carriedOut) > 0 {
+				ck := ev.groupID + ":" + ev.instID
+				carryByGroupInst[ck] = append(carryByGroupInst[ck], carriedOut...)
+			}
+			if effective == "SELL" || effective == "SWAP_DISPOSE" {
+				netProceeds, err := ev.grossAbs.Sub(feesEUR)
+				if err != nil {
+					return nil, err
+				}
+				netProceeds, err = netProceeds.Quantize(money.ScaleAmount)
+				if err != nil {
+					return nil, err
+				}
+				consumedCost, err = consumedCost.Quantize(money.ScaleAmount)
+				if err != nil {
+					return nil, err
+				}
+				pnl, err := netProceeds.Sub(consumedCost)
+				if err != nil {
+					return nil, err
+				}
+				pnl, err = pnl.Quantize(money.ScaleAmount)
+				if err != nil {
+					return nil, err
+				}
+				cur, ok := realizedByKey[pk]
+				if !ok {
+					cur = money.Zero()
+				}
+				realizedByKey[pk], err = cur.Add(pnl)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	out := make(map[PositionKey]AsOfPositionState, len(seenKeys))
+	for pk := range seenKeys {
+		qty := money.Zero()
+		cost := money.Zero()
+		openCount := 0
+		for _, lot := range lotsByKey[pk] {
+			if lot.remainingQty.IsZero() {
+				continue
+			}
+			openCount++
+			qty, err = qty.Add(lot.remainingQty)
+			if err != nil {
+				return nil, err
+			}
+			cost, err = cost.Add(lot.remainingCst)
+			if err != nil {
+				return nil, err
+			}
+		}
+		realized, ok := realizedByKey[pk]
+		if !ok {
+			realized = money.Zero()
+		}
+		out[pk] = AsOfPositionState{
+			Quantity:       qty,
+			CostBasisEUR:   cost,
+			RealizedPnLEUR: realized,
+			OpenLotCount:   openCount,
+		}
+	}
+	return out, nil
+}
+
+// ListPositionsAsOf returns FIFO position summaries for an account (or all accounts) strictly as of asOfDate (K01).
+func (s *Service) ListPositionsAsOf(ctx context.Context, accountID, asOfDate string) ([]PositionSummary, error) {
+	if asOfDate == "" {
+		return s.ListPositions(ctx, accountID)
+	}
+	var out []PositionSummary
+	err := s.store.WithReadTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		states, err := ComputeAsOfTx(ctx, tx, asOfDate)
+		if err != nil {
+			return err
+		}
+		// Load instrument metadata inside same read tx
+		type instInfo struct {
+			name       string
+			isin       string
+			assetClass string
+		}
+		instMap := map[string]instInfo{}
+		rows, err := tx.QueryContext(ctx, `SELECT id, name, COALESCE(isin, ''), asset_class FROM instruments`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id string
+			var info instInfo
+			if err := rows.Scan(&id, &info.name, &info.isin, &info.assetClass); err != nil {
+				rows.Close()
+				return err
+			}
+			instMap[id] = info
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
+		for pk, st := range states {
+			if accountID != "" && pk.AccountID != accountID {
+				continue
+			}
+			info := instMap[pk.InstrumentID]
+			qtyStr, err := st.Quantity.FormatQuantity12()
+			if err != nil {
+				return err
+			}
+			costStr, err := st.CostBasisEUR.FormatAmount2()
+			if err != nil {
+				return err
+			}
+			pnlStr, err := st.RealizedPnLEUR.FormatAmount2()
+			if err != nil {
+				return err
+			}
+			avgStr := "0.00000000"
+			if st.Quantity.IsPositive() {
+				avg, err := st.CostBasisEUR.Div(st.Quantity)
+				if err != nil {
+					return err
+				}
+				avgStr, err = avg.FormatPrice8()
+				if err != nil {
+					return err
+				}
+			}
+			out = append(out, PositionSummary{
+				AccountID:       pk.AccountID,
+				InstrumentID:    pk.InstrumentID,
+				InstrumentName:  info.name,
+				ISIN:            info.isin,
+				AssetClass:      info.assetClass,
+				Quantity:        qtyStr,
+				CostBasisEUR:    costStr,
+				AverageUnitCost: avgStr,
+				RealizedPnLEUR:  pnlStr,
+				RuleVersion:     RuleVersionFIFO,
+				OpenLotCount:    st.OpenLotCount,
+			})
+		}
+		return nil
+	})
+	return out, err
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"dev.openportfolio/app/internal/account"
 	"dev.openportfolio/app/internal/costbasis"
@@ -97,21 +98,27 @@ func TestM4CreditGoldenCases(t *testing.T) {
 	buy("b-etf", flatexDepot.ID, flatexCash.ID, instETF.ID, "400.00", "100.00", "40000.00")
 	buy("b-eq", flatexDepot.ID, flatexCash.ID, instEQ.ID, "200.00", "150.00", "30000.00")
 	buy("b-gold", flatexDepot.ID, flatexCash.ID, instGold.ID, "100.00", "100.00", "10000.00")
-	buy("b-noq", flatexDepot.ID, flatexCash.ID, instNoQ.ID, "50.00", "100.00", "5000.00")
 	buy("b-btc", cbCrypto.ID, cbCash.ID, instBTC.ID, "1.00000000", "80000.00", "80000.00")
 
-	// Quotes on 2025-12-15 and 2026-06-15 (flat market so we can also test MC-04 TWR invariance on credit draw/repay!)
-	for _, dt := range []string{"2025-06-01", "2025-12-15", "2026-01-10", "2026-06-15"} {
-		_ = mdSvc.UpsertPriceQuotes(ctx, []marketdata.PriceQuoteInput{
-			{InstrumentID: instETF.ID, Venue: marketdata.VenueXetra, Source: "SYN", QuoteDate: dt, Currency: "EUR", Price: "100.00"},
-			{InstrumentID: instEQ.ID, Venue: marketdata.VenueBoerseStuttgart, Source: "SYN", QuoteDate: dt, Currency: "EUR", Price: "150.00"},
-			{InstrumentID: instGold.ID, Venue: marketdata.VenueXetra, Source: "SYN", QuoteDate: dt, Currency: "EUR", Price: "100.00"},
-			{InstrumentID: instBTC.ID, Venue: marketdata.VenueCoinbaseSpot, Source: "SYN", QuoteDate: dt, Currency: "EUR", Price: "80000.00"},
-		})
+	// Daily flat quotes across 2025-06-01..2026-06-15 so MC-04 tests true credit-draw/repay TWR neutrality
+	// on a 100% completely quoted portfolio (separate from the unquoted K07 gap position added right after!).
+	var flatQuotes []marketdata.PriceQuoteInput
+	qStart, _ := time.Parse("2006-01-02", "2025-06-01")
+	qEnd, _ := time.Parse("2006-01-02", "2026-06-15")
+	for d := qStart; !d.After(qEnd); d = d.AddDate(0, 0, 1) {
+		dt := d.Format("2006-01-02")
+		flatQuotes = append(flatQuotes,
+			marketdata.PriceQuoteInput{InstrumentID: instETF.ID, Venue: marketdata.VenueXetra, Source: "SYN", QuoteDate: dt, Currency: "EUR", Price: "100.00"},
+			marketdata.PriceQuoteInput{InstrumentID: instEQ.ID, Venue: marketdata.VenueBoerseStuttgart, Source: "SYN", QuoteDate: dt, Currency: "EUR", Price: "150.00"},
+			marketdata.PriceQuoteInput{InstrumentID: instGold.ID, Venue: marketdata.VenueXetra, Source: "SYN", QuoteDate: dt, Currency: "EUR", Price: "100.00"},
+			marketdata.PriceQuoteInput{InstrumentID: instBTC.ID, Venue: marketdata.VenueCoinbaseSpot, Source: "SYN", QuoteDate: dt, Currency: "EUR", Price: "80000.00"},
+		)
+	}
+	if err := mdSvc.UpsertPriceQuotes(ctx, flatQuotes); err != nil {
+		t.Fatalf("seed flat quotes: %v", err)
 	}
 
 	// MC-04: Draw 25,000 EUR credit on 2025-12-15 and repay 5,000 EUR on 2026-01-10 -> net booked credit = 20,000.00 EUR!
-	// Book 120.00 EUR credit interest on 2026-03-31 (debited from flatexCash, interest leg on flatexCredit).
 	_, _, err = ledgerSvc.PostEvent(ctx, ledger.PostEventInput{
 		EventType: ledger.EventCreditDraw, TradeDate: "2025-12-15", PrimaryAccountID: flatexCredit.ID, SourceType: "MANUAL",
 		Legs: []ledger.LegInput{
@@ -132,13 +139,23 @@ func TestM4CreditGoldenCases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Verify MC-04: Credit draw + repayment MUST produce 0.00% TWR (no artificial performance change)!
+	// Verify MC-04 (completely quoted): Credit draw + repayment MUST produce 0.00% TWR (no artificial performance change)!
 	perfCheck, err := valEng.GetPerformance(ctx, "flatex", "2025-06-01", "2026-01-10")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perfCheck.TWRPct == nil || *perfCheck.TWRPct != "0.00" {
-		t.Fatalf("MC-04 failed: credit draw/repay distorted TWR to %v (want 0.00)", perfCheck.TWRPct)
+	if perfCheck.Status != "COMPUTED" || perfCheck.TWRPct == nil || *perfCheck.TWRPct != "0.00" {
+		t.Fatalf("MC-04 failed: credit draw/repay distorted TWR to status=%s twr=%v (want COMPUTED, 0.00)", perfCheck.Status, perfCheck.TWRPct)
+	}
+
+	// Now add unquoted ETF position for MC-02 missing-quote collateral check AND verify K07 suppresses period TWR on missing quotes!
+	buy("b-noq", flatexDepot.ID, flatexCash.ID, instNoQ.ID, "50.00", "100.00", "5000.00")
+	perfGap, err := valEng.GetPerformance(ctx, "flatex", "2025-06-01", "2026-01-10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perfGap.Status == "COMPUTED" || perfGap.TWRPct != nil {
+		t.Fatalf("K07 check in MC-04 failed: unquoted position must suppress period TWR, got status=%s twr=%v", perfGap.Status, perfGap.TWRPct)
 	}
 
 	// Book interest event (120 EUR)

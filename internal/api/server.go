@@ -721,13 +721,14 @@ func (s *Server) handleListPositions(w http.ResponseWriter, r *http.Request) {
 	}
 	acctID := r.URL.Query().Get("accountId")
 	if acctID != "" && scope == "" {
-		items, err := s.costbasis.ListPositions(r.Context(), acctID)
+		items, err := s.costbasis.ListPositionsAsOf(r.Context(), acctID, asOf)
 		if err != nil {
 			writeDomainError(w, r, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"methodVersion": costbasis.RuleVersionFIFO,
+			"asOf":          asOf,
 			"items":         items,
 		})
 		return

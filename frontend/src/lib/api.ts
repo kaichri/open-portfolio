@@ -208,7 +208,9 @@ export interface PerformanceDTO {
   from: string;
   to: string;
   methodVersion: string;
+  valuationRevision?: string;
   status: string;
+  reasonCode?: string;
   twrPct: string | null;
   izfPct: string | null;
   izfStatus: string;
