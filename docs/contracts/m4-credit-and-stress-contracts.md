@@ -18,8 +18,8 @@ Stand: 2026-12-14 · Meilenstein **M4** (`internal/credit`, Migration `0004_cred
 
 | Tabelle (`STRICT`) | Zweck & Integrität |
 | --- | --- |
-| `instrument_lending_factors` | Versionierte und zeitlich befristete Beleihungsfaktoren pro `instrument_id` und optionalem `venue_code` (`valid_from` bis optional `valid_to`, `lending_factor_pct` `0.00`–`100.00`, `rule_source` ∈ `CONFIRMED_CONTRACT` / `UNCONFIRMED_MODEL`). Bei Abfrage zum Stichtag `asOf` gilt: handelsplatzspezifische Regel vor allgemeiner Instrumentenregel; keine stille Standardannahme bei Lücken. |
-| `credit_facility_rates` | Historisierte Kreditzinssätze (`annual_rate_pct`, `valid_from`/`valid_to`, `rule_source`) für optionale Zinskostenprojektion auf Jahres- und Monatsbasis. |
+| `instrument_lending_factors` | Versionierte und zeitlich befristete Beleihungsfaktoren pro `instrument_id` und optionalem `venue` (`valid_from` bis optional `valid_to`, `lending_factor` `0.0000`–`1.0000`, `rule_source` ∈ `CONTRACT_CONFIRMED` / `USER_CONFIGURED` / `UNCONFIRMED_MODEL`). Bei Abfrage zum Stichtag `asOf` gilt: handelsplatzspezifische Regel vor allgemeiner Instrumentenregel (`venue = ''`); keine stille Standardannahme bei Lücken (`0.00` EUR). |
+| `credit_facility_rates` | Historisierte Kreditzinssätze (`annual_rate_pct`, `valid_from`/`valid_to`, `rate_source` ∈ `CONTRACT_CONFIRMED` / `USER_CONFIGURED` / `UNCONFIRMED_MODEL`) für optionale Zinskostenprojektion auf Jahres- und Monatsbasis. |
 | `credit_facility_external_snapshots` | Extern von Flatex gemeldete Verfügungsbeträge (`reported_available_eur`, `open_orders_reserved_eur`, `other_restrictions_eur`, `as_of`, `source_label`, `notes`) — strikt getrennt vom berechneten Modell. |
 | `credit_stress_scenarios` | Gespeicherte Preset- und benutzerdefinierte Stressszenarien (`config_json`, `is_preset`) für reproduzierbare Szenariovergleiche. |
 
@@ -48,7 +48,7 @@ In M4 erfolgt **bewusst noch keine MCP-Implementierung** (diese startet erst in 
 | `portfolio_get_credit_risk` | `GET /api/v1/credit/risk` (`credit.Service.GetCreditRisk`) | `asOf` (optional, Default aktuelles Datum) | `calculatedModel`, `brokerReported`, `interestAndCosts`, `unconfirmedRuleNotices`, `warnings`, `excludedCoinbaseTotalEur` |
 | `portfolio_get_collateral` | `GET /api/v1/credit/collateral` (`credit.Service.GetCollateral`) | `asOf` (optional) | `eligiblePositions[]` (inkl. Kursstatus, Faktor, Gültigkeit, Beleihungswert), `excludedPositions[]` (Coinbase = `0.00` EUR), `totalCollateralValueEur` |
 | `portfolio_stress_test` | `POST /api/v1/credit/stress` (`credit.Service.SimulateStress`) | `asOf`, `globalDropPct`, `assetClassDrops`, `instrumentDrops`, `globalLendingReductionPct`, `instrumentLendingFactorsPct`, `creditDeltaEur`, `interestRateDeltaPct` | `baseline`, `stressed` (inkl. `availableCreditEur`, `shortfallEur`, `remainingCriticalDropPct`, `projectedAnnualInterestEur`, `riskStatus`), `positions[]`, `nonBindingNotice` |
-| `portfolio_simulate_trade` | `POST /api/v1/credit/simulate-trade` (`credit.Service.SimulateTrade`) | `asOf`, `instrumentId`, `side` (`BUY`/`SELL`), `grossAmountEur`, `feeEur`, `fundingSource` (`CREDIT`/`CASH`) | `feasible`, `before`, `after`, `deltaCollateralEur`, `deltaCreditEur`, `deltaAvailableEur`, `deltaAnnualInterestEur`, `nonBindingNotice` |
+| `portfolio_simulate_trade` | `POST /api/v1/credit/simulate-trade` (`credit.Service.SimulateTrade`) | `asOf`, `instrumentId`, `side` (`BUY`/`SELL`), `grossAmountEur`, `feeEur`, `fundingSource` (`CREDIT`/`CASH`) | `feasible`, `before`, `after`, `collateralDeltaEur`, `creditBalanceDeltaEur`, `availableCreditDeltaEur`, `safetyBufferDeltaEur`, `annualInterestDeltaEur`, `excessCashProceedsEur`, `simulationOnly`, `nonBinding` |
 | `portfolio_get_credit_history` | `GET /api/v1/credit/history` (`credit.Service.GetCreditHistory`) | `from`, `to` | `series[]` (Datum, Marktwert, Beleihungswert, effektiver Rahmen, Kreditsaldo, verfügbarer Rahmen, Auslastung), `totalBookedInterestEur`, `totalBookedFeesEur`, `interestAndFeeEvents[]` |
 
 Alle fünf künftigen MCP-Tools geben ausschließlich kompakte, deterministische Strukturen mit Dezimalstrings und Metadaten zurück — niemals Originalbelege, Raw-Broker-Payloads oder Secrets — und besitzen keinerlei Schreibberechtigung auf das Ledger.
@@ -57,8 +57,8 @@ Alle fünf künftigen MCP-Tools geben ausschließlich kompakte, deterministische
 
 | Case | Nachweis |
 | --- | --- |
-| `MC-01a` | Beleihungswert-begrenzter Kreditrahmen (`COLLATERAL_BOUND`: Beleihung `60.000,00 €` < Linie `70.000,00 €`, Kreditsaldo `30.000,00 €` → verfügbar `30.000,00 €`, kritischer Rückgang `d* = 50,00 %`). |
-| `MC-01b` | Kreditlinien-begrenzter Kreditrahmen (`CONTRACT_LIMIT_BOUND`: Beleihung `60.000,00 €` > Linie `45.000,00 €` → effektiver Rahmen `45.000,00 €`, verfügbar `15.000,00 €`). |
+| `MC-01a` | Beleihungswert-begrenzter Kreditrahmen (`COLLATERAL_BOUND`): Seed-Referenz (`60.000,00 €` Beleihung < `70.000,00 €` Linie, `30.000,00 €` Schuld → `30.000,00 €` frei, `d* = 50,00 %`) sowie Testvektor `credit_test.go` (`39.000,00 €` Beleihung < `50.000,00 €` Linie, `20.000,00 €` Schuld + `1.000,00 €` Reserve → `18.000,00 €` frei, `d* = 46,15 %`, Meldung `17.500,00 €` → Delta `-500,00 €`). |
+| `MC-01b` | Kreditlinien-begrenzter Kreditrahmen (`CONTRACT_LIMIT_BOUND`): `60.000,00 €` Beleihung > `50.000,00 €` Linie (`20.000,00 €` Schuld + `1.000,00 €` Reserve → effektiver Rahmen `50.000,00 €`, verfügbar `29.000,00 €`, Sicherheitspuffer `39.000,00 €`). |
 | `MC-02` | Fehlender Kurs & fehlender Beleihungsfaktor (`MISSING`): konservative Bewertung mit `0,00 €` Beleihungswert, transparente Warnungen, keine stille Null-Schätzung. |
 | `MC-03` | Historisierte Beleihungsfaktor-Änderung (`70 %` → `60 %` ab Stichtag) wird in `GetCreditHistory` exakt am jeweiligen Gültigkeitsdatum reflektiert. |
 | `MC-04` | Kreditaufnahme (`CREDIT_DRAW`) und Rückzahlung (`CREDIT_REPAY`) erzeugen `0,00 %` TWR-Verzerrung. |

@@ -1193,7 +1193,12 @@ export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
                         <div>
                           <span className="font-medium">{formatPercent(dec(p.lendingFactorPct))}</span>
                           <div className="text-[11px] text-[var(--op-muted)]">
-                            {p.lendingFactorValidFrom ? formatDateAT(p.lendingFactorValidFrom) : ''} · {p.lendingFactorStatus === 'UNCONFIRMED' ? 'Modell' : 'Bestätigt'}
+                            {p.lendingFactorValidFrom ? formatDateAT(p.lendingFactorValidFrom) : ''} ·{' '}
+                            {p.lendingFactorStatus === 'CONTRACT_CONFIRMED'
+                              ? 'Vertrag bestätigt'
+                              : p.lendingFactorStatus === 'USER_CONFIGURED'
+                                ? 'Nutzerkonfiguriert'
+                                : 'Modell (unbestätigt)'}
                           </div>
                         </div>
                       ) : (

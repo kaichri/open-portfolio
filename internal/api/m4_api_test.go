@@ -150,7 +150,7 @@ func TestM4CreditRiskCollateralStressTradeAndHistoryAPIs(t *testing.T) {
 		t.Fatalf("POST /credit/simulate-trade status %d: %s", recTr.Code, recTr.Body.String())
 	}
 
-	// 5. GET /api/v1/credit/history & GET /api/v1/credit/scenarios
+	// 5. GET /api/v1/credit/history, /scenarios, /rates & /reported-snapshots (K47)
 	recHist := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recHist, httptest.NewRequest(http.MethodGet, "/api/v1/credit/history?from=2025-01-01&to=2026-12-11", nil))
 	if recHist.Code != http.StatusOK {
@@ -160,5 +160,15 @@ func TestM4CreditRiskCollateralStressTradeAndHistoryAPIs(t *testing.T) {
 	srv.Handler().ServeHTTP(recScen, httptest.NewRequest(http.MethodGet, "/api/v1/credit/scenarios", nil))
 	if recScen.Code != http.StatusOK {
 		t.Fatalf("GET /credit/scenarios status %d", recScen.Code)
+	}
+	recRates := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recRates, httptest.NewRequest(http.MethodGet, "/api/v1/credit/rates", nil))
+	if recRates.Code != http.StatusOK {
+		t.Fatalf("GET /credit/rates status %d: %s", recRates.Code, recRates.Body.String())
+	}
+	recSnaps := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recSnaps, httptest.NewRequest(http.MethodGet, "/api/v1/credit/reported-snapshots", nil))
+	if recSnaps.Code != http.StatusOK {
+		t.Fatalf("GET /credit/reported-snapshots status %d: %s", recSnaps.Code, recSnaps.Body.String())
 	}
 }

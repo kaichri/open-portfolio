@@ -20,7 +20,7 @@ func (s *Server) handleGetCreditRisk(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, err)
 		return
 	}
-	res, err := s.credit.GetCreditRisk(r.Context(), asOf)
+	res, err := s.credit.GetCreditRiskForFacility(r.Context(), r.URL.Query().Get("facilityId"), asOf)
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -34,7 +34,7 @@ func (s *Server) handleGetCreditCollateral(w http.ResponseWriter, r *http.Reques
 		writeDomainError(w, r, err)
 		return
 	}
-	res, err := s.credit.GetCollateral(r.Context(), asOf)
+	res, err := s.credit.GetCollateralForFacility(r.Context(), r.URL.Query().Get("facilityId"), asOf)
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -48,7 +48,7 @@ func (s *Server) handleGetCreditHistory(w http.ResponseWriter, r *http.Request) 
 		writeDomainError(w, r, err)
 		return
 	}
-	res, err := s.credit.GetCreditHistory(r.Context(), from, to)
+	res, err := s.credit.GetCreditHistoryForFacility(r.Context(), r.URL.Query().Get("facilityId"), from, to)
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -123,6 +123,15 @@ func (s *Server) handleUpsertLendingFactor(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleListCreditRates(w http.ResponseWriter, r *http.Request) {
+	items, err := s.credit.ListInterestRates(r.Context(), r.URL.Query().Get("facilityId"))
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
 func (s *Server) handleUpsertCreditRate(w http.ResponseWriter, r *http.Request) {
 	var in credit.UpsertInterestRateInput
 	if err := decodeJSON(r, &in); err != nil {
@@ -135,6 +144,15 @@ func (s *Server) handleUpsertCreditRate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListReportedSnapshots(w http.ResponseWriter, r *http.Request) {
+	items, err := s.credit.ListReportedSnapshots(r.Context(), r.URL.Query().Get("facilityId"))
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (s *Server) handleUpsertReportedSnapshot(w http.ResponseWriter, r *http.Request) {

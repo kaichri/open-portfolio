@@ -730,7 +730,7 @@ export interface CollateralPositionDTO {
   quoteDate?: string;
   quoteQuality: QuoteQuality;
   marketValueEur: string | null;
-  lendingFactorStatus: 'CONFIGURED' | 'UNCONFIRMED' | 'MISSING' | 'EXCLUDED';
+  lendingFactorStatus: 'CONTRACT_CONFIRMED' | 'USER_CONFIGURED' | 'UNCONFIRMED' | 'MISSING' | 'EXCLUDED';
   lendingFactorPct: string | null;
   lendingFactorSource?: string;
   lendingFactorValidFrom?: string;
@@ -782,6 +782,7 @@ export interface CreditRiskResponseDTO {
     contractHeadroomEur: string;
     shortfallEur: string;
     creditUtilizationPct: string;
+    committedUtilizationPct?: string;
     criticalDropPct: string | null;
     riskStatus: 'SAFE' | 'WARNING' | 'CRITICAL' | 'SHORTFALL';
     weightedAvgLendingPct: string;
@@ -792,6 +793,8 @@ export interface CreditRiskResponseDTO {
   brokerReported: {
     available: boolean;
     asOf?: string;
+    snapshotAgeDays?: number;
+    snapshotStale?: boolean;
     reportedAvailableEur: string | null;
     openOrdersReservedEur: string;
     otherRestrictionsEur: string;
@@ -840,6 +843,7 @@ export interface StressResultSummaryDTO {
   safetyBufferEur: string;
   shortfallEur: string;
   creditUtilizationPct: string;
+  committedUtilizationPct?: string;
   remainingCriticalDropPct: string | null;
   riskStatus: 'SAFE' | 'WARNING' | 'CRITICAL' | 'SHORTFALL';
   effectiveAnnualRatePct: string | null;
@@ -903,6 +907,7 @@ export interface TradeSimulationResponseDTO {
   availableCreditDeltaEur: string;
   safetyBufferDeltaEur: string;
   annualInterestDeltaEur: string | null;
+  excessCashProceedsEur?: string;
   feasible: boolean;
   before: StressResultSummaryDTO;
   after: StressResultSummaryDTO;

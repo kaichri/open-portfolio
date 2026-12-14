@@ -782,6 +782,9 @@ func (s *Service) CreateCreditFacility(ctx context.Context, in CreateCreditFacil
 	if ccy == "" {
 		ccy = "EUR"
 	}
+	if ccy != "EUR" {
+		return CreditFacility{}, domain.ValidationError("UNSUPPORTED_CONTRACT_CURRENCY", "credit facility contractCurrency must be EUR")
+	}
 	ruleVer := strings.TrimSpace(in.RuleVersion)
 	if ruleVer == "" {
 		ruleVer = "SYNTHETIC_M1_V1"
@@ -826,6 +829,12 @@ func (s *Service) CreateCreditFacility(ctx context.Context, in CreateCreditFacil
 				return err
 			}
 		}
+		if _, err := tx.ExecContext(ctx, `UPDATE valuation_snapshots SET valid = 0 WHERE valid = 1`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE performance_snapshots SET valid = 0 WHERE valid = 1`); err != nil {
+			return err
+		}
 		_, err := db.BumpInputRevisionTx(ctx, tx)
 		return err
 	})
@@ -846,6 +855,12 @@ func (s *Service) AssignCollateralAccount(ctx context.Context, facilityID, accou
 			return err
 		}
 		if err := assignCollateralAccountTx(ctx, tx, facilityID, accountID, now); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE valuation_snapshots SET valid = 0 WHERE valid = 1`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE performance_snapshots SET valid = 0 WHERE valid = 1`); err != nil {
 			return err
 		}
 		_, err := db.BumpInputRevisionTx(ctx, tx)

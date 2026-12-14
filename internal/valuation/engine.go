@@ -58,15 +58,19 @@ type ValuedPosition struct {
 }
 
 type CreditSummary struct {
-	PreviewOnly           bool   `json:"previewOnly"`
-	RuleVersion           string `json:"ruleVersion"`
-	CreditIncluded        bool   `json:"creditIncluded"`
-	CreditLimitEUR        string `json:"creditLimitEur"`
-	CreditUsedEUR         string `json:"creditUsedEur"`
-	EligibleCollateralEUR string `json:"eligibleCollateralEur"`
-	AvailableCoverageEUR  string `json:"availableCoverageEur"`
-	CreditHeadroomEUR     string `json:"creditHeadroomEur"`
-	CreditUtilizationPct  string `json:"creditUtilizationPct"`
+	PreviewOnly             bool   `json:"previewOnly"`
+	RuleVersion             string `json:"ruleVersion"`
+	CreditIncluded          bool   `json:"creditIncluded"`
+	CreditLimitEUR          string `json:"creditLimitEur"`
+	CreditUsedEUR           string `json:"creditUsedEur"`
+	OpenOrdersReservedEUR   string `json:"openOrdersReservedEur,omitempty"`
+	OtherRestrictionsEUR    string `json:"otherRestrictionsEur,omitempty"`
+	EligibleCollateralEUR   string `json:"eligibleCollateralEur"`
+	AvailableCoverageEUR    string `json:"availableCoverageEur"`
+	CreditHeadroomEUR       string `json:"creditHeadroomEur"`
+	CreditUtilizationPct    string `json:"creditUtilizationPct"`
+	CommittedUtilizationPct string `json:"committedUtilizationPct,omitempty"`
+	MissingFactorCount      int    `json:"missingFactorCount,omitempty"`
 }
 
 type SummaryResponse struct {
@@ -964,9 +968,12 @@ func (e *Engine) computePositionsInReadTx(ctx context.Context, rtx *sql.Tx, sf s
 		}
 
 		lendingRatio := "0.00"
-		isCollat := acct.Provider == account.ProviderFlatex && acct.CollateralEligible && posStatus == "OPEN" && qResolved.Quality != marketdata.QualityMissing
+		isCollat := acct.Provider == account.ProviderFlatex && acct.CollateralEligible && inst.AssetClass != account.AssetClassCrypto && posStatus == "OPEN" && qResolved.Quality != marketdata.QualityMissing
 		if isCollat {
-			lendingRatio = "60.00"
+			if fDec, ok := resolveLendingFactorValTx(ctx, rtx, inst.ID, qResolved.Venue, asOfDate); ok {
+				pctDec, _ := fDec.Mul(money.MustParse("100"))
+				lendingRatio, _ = pctDec.FormatAmount2()
+			}
 		}
 
 		srcLabel := qResolved.Source
@@ -1301,13 +1308,15 @@ func computeCreditSummaryTx(ctx context.Context, q marketdata.Queryable, sf scop
 		return zero, err
 	}
 
-	var configuredFactorCount int
-	_ = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM instrument_lending_factors`).Scan(&configuredFactorCount)
-
-	fallbackRatio := money.MustParse("0.60")
+	// K12 / R10: NEVER use a fallback lending factor (e.g. 60%) when lending rules are absent!
+	// Missing lending factors conservatively contribute 0.00 EUR collateral.
 	eligibleCollat := money.Zero()
+	missingFactors := 0
 	for iid, qty := range qtyByInst {
 		if !qty.IsPositive() {
+			continue
+		}
+		if strings.EqualFold(clsByInst[iid], string(account.AssetClassCrypto)) {
 			continue
 		}
 		rq, err := marketdata.ResolveEURPriceTx(ctx, q, iid, clsByInst[iid], asOfDate)
@@ -1317,24 +1326,10 @@ func computeCreditSummaryTx(ctx context.Context, q marketdata.Queryable, sf scop
 		mv, _ := qty.Mul(*rq.PriceEUR)
 		mv, _ = mv.Quantize(money.ScaleSettlement)
 
-		ratio := money.Zero()
-		if configuredFactorCount > 0 {
-			var fStr string
-			v := strings.ToUpper(strings.TrimSpace(rq.Venue))
-			err := q.QueryRowContext(ctx, `
-				SELECT lending_factor FROM instrument_lending_factors
-				WHERE instrument_id = ?
-				  AND valid_from <= ?
-				  AND (valid_to IS NULL OR valid_to = '' OR valid_to >= ?)
-				  AND (venue = ? OR venue = '')
-				ORDER BY CASE WHEN venue = ? AND venue != '' THEN 0 ELSE 1 END ASC, valid_from DESC
-				LIMIT 1
-			`, iid, asOfDate, asOfDate, v, v).Scan(&fStr)
-			if err == nil && fStr != "" {
-				ratio, _ = money.Parse(fStr)
-			}
-		} else {
-			ratio = fallbackRatio
+		ratio, found := resolveLendingFactorValTx(ctx, q, iid, rq.Venue, asOfDate)
+		if !found {
+			missingFactors++
+			continue
 		}
 		lv, _ := mv.Mul(ratio)
 		lv, _ = lv.Quantize(money.ScaleSettlement)
@@ -1346,6 +1341,9 @@ func computeCreditSummaryTx(ctx context.Context, q marketdata.Queryable, sf scop
 	if eligibleCollat.Compare(availCov) < 0 {
 		availCov = eligibleCollat
 	}
+	openRes := money.Zero()
+	otherRestr := money.Zero()
+	hasReported := false
 	var openResStr, otherRestrStr string
 	if err := q.QueryRowContext(ctx, `
 		SELECT open_orders_reserved_eur, other_restrictions_eur
@@ -1353,59 +1351,73 @@ func computeCreditSummaryTx(ctx context.Context, q marketdata.Queryable, sf scop
 		WHERE facility_id = ? AND as_of <= ?
 		ORDER BY as_of DESC, created_at DESC LIMIT 1
 	`, facID, asOfDate).Scan(&openResStr, &otherRestrStr); err == nil {
-		openRes, _ := money.Parse(openResStr)
-		otherRestr, _ := money.Parse(otherRestrStr)
-		usedWithRestr, _ := usedDec.Add(openRes)
-		usedWithRestr, _ = usedWithRestr.Add(otherRestr)
-		headroom, _ := availCov.Sub(usedWithRestr)
-		utilPct := money.Zero()
-		if availCov.IsPositive() {
-			u, _ := usedDec.Div(availCov)
-			utilPct, _ = u.Mul(money.MustParse("100"))
-		}
-		lStr, _ := limitDec.FormatAmount2()
-		uStr, _ := usedDec.FormatAmount2()
-		ecStr, _ := eligibleCollat.FormatAmount2()
-		acStr, _ := availCov.FormatAmount2()
-		hrStr, _ := headroom.FormatAmount2()
-		upStr, _ := utilPct.FormatAmount2()
-		return CreditSummary{
-			PreviewOnly:           false,
-			RuleVersion:           ruleVer,
-			CreditIncluded:        true,
-			CreditLimitEUR:        lStr,
-			CreditUsedEUR:         uStr,
-			EligibleCollateralEUR: ecStr,
-			AvailableCoverageEUR:  acStr,
-			CreditHeadroomEUR:     hrStr,
-			CreditUtilizationPct:  upStr,
-		}, nil
+		openRes, _ = money.Parse(openResStr)
+		otherRestr, _ = money.Parse(otherRestrStr)
+		hasReported = true
 	}
-	headroom, _ := availCov.Sub(usedDec)
-	utilPct := money.Zero()
-	if availCov.IsPositive() {
-		u, _ := usedDec.Div(availCov)
-		utilPct, _ = u.Mul(money.MustParse("100"))
+
+	totRestr, _ := openRes.Add(otherRestr)
+	obligation, _ := usedDec.Add(totRestr)
+	headroom, _ := availCov.Sub(obligation)
+
+	computeUtil := func(num, den money.Decimal) string {
+		if !den.IsPositive() {
+			if num.IsPositive() {
+				return "100.00"
+			}
+			return "0.00"
+		}
+		u, _ := num.Div(den)
+		u, _ = u.Mul(money.MustParse("100"))
+		s, _ := u.FormatAmount2()
+		return s
 	}
 
 	lStr, _ := limitDec.FormatAmount2()
 	uStr, _ := usedDec.FormatAmount2()
+	orStr, _ := openRes.FormatAmount2()
+	otStr, _ := otherRestr.FormatAmount2()
 	ecStr, _ := eligibleCollat.FormatAmount2()
 	acStr, _ := availCov.FormatAmount2()
 	hrStr, _ := headroom.FormatAmount2()
-	upStr, _ := utilPct.FormatAmount2()
 
 	return CreditSummary{
-		PreviewOnly:           true,
-		RuleVersion:           ruleVer,
-		CreditIncluded:        true,
-		CreditLimitEUR:        lStr,
-		CreditUsedEUR:         uStr,
-		EligibleCollateralEUR: ecStr,
-		AvailableCoverageEUR:  acStr,
-		CreditHeadroomEUR:     hrStr,
-		CreditUtilizationPct:  upStr,
+		PreviewOnly:             !hasReported,
+		RuleVersion:             ruleVer,
+		CreditIncluded:          true,
+		CreditLimitEUR:          lStr,
+		CreditUsedEUR:           uStr,
+		OpenOrdersReservedEUR:   orStr,
+		OtherRestrictionsEUR:    otStr,
+		EligibleCollateralEUR:   ecStr,
+		AvailableCoverageEUR:    acStr,
+		CreditHeadroomEUR:       hrStr,
+		CreditUtilizationPct:    computeUtil(usedDec, availCov),
+		CommittedUtilizationPct: computeUtil(obligation, availCov),
+		MissingFactorCount:      missingFactors,
 	}, nil
+}
+
+func resolveLendingFactorValTx(ctx context.Context, q marketdata.Queryable, instrumentID, venue, asOfDate string) (money.Decimal, bool) {
+	v := strings.ToUpper(strings.TrimSpace(venue))
+	var fStr string
+	err := q.QueryRowContext(ctx, `
+		SELECT lending_factor FROM instrument_lending_factors
+		WHERE instrument_id = ?
+		  AND valid_from <= ?
+		  AND (valid_to IS NULL OR valid_to = '' OR valid_to >= ?)
+		  AND (venue = ? OR venue = '')
+		ORDER BY CASE WHEN venue = ? AND venue != '' THEN 0 ELSE 1 END ASC, valid_from DESC
+		LIMIT 1
+	`, instrumentID, asOfDate, asOfDate, v, v).Scan(&fStr)
+	if err != nil || fStr == "" {
+		return money.Zero(), false
+	}
+	d, err := money.Parse(fStr)
+	if err != nil {
+		return money.Zero(), false
+	}
+	return d, true
 }
 
 // GetAllocation builds gross asset-class and account breakdowns with explicit denominator & missing count.
@@ -2123,28 +2135,32 @@ func (e *Engine) GetIncome(ctx context.Context, rawScope string) (IncomeResponse
 	return resp, err
 }
 
-// GetCreditDetail returns the Flatex credit overview with eligible Flatex collateral vs excluded Coinbase assets.
+// GetCreditDetail returns the Flatex credit overview scoped strictly to rawScope,
+// using configured historical lending factors without any silent 60% fallback (K12).
 func (e *Engine) GetCreditDetail(ctx context.Context, rawScope, asOfDate string) (CreditDetailResponse, error) {
-	allPos, allSum, err := e.EvaluatePositions(ctx, "all", asOfDate)
-	if err != nil {
-		return CreditDetailResponse{}, err
+	sc := strings.ToLower(strings.TrimSpace(rawScope))
+	if sc == "" {
+		sc = "all"
 	}
-	_, cbSum, err := e.EvaluatePositions(ctx, "coinbase", asOfDate)
+	scopedPos, scopedSum, err := e.EvaluatePositions(ctx, sc, asOfDate)
 	if err != nil {
 		return CreditDetailResponse{}, err
 	}
 
-	var eligible []CreditCollateralItem
-	var excluded []ExcludedCollateralItem
+	eligible := []CreditCollateralItem{}
+	excluded := []ExcludedCollateralItem{}
+	hundred := money.MustParse("100")
 
-	ratio := money.MustParse("0.60")
-	for _, p := range allPos {
+	for _, p := range scopedPos {
 		if p.Status != "OPEN" || p.MarketValueEUR == nil {
 			continue
 		}
-		if p.CollateralEligible && p.Provider == account.ProviderFlatex {
+		if scopedSum.Credit.CreditIncluded && p.CollateralEligible && p.Provider == account.ProviderFlatex {
 			mv, _ := money.Parse(*p.MarketValueEUR)
+			pct, _ := money.Parse(p.LendingRatioPct)
+			ratio, _ := pct.Div(hundred)
 			cv, _ := mv.Mul(ratio)
+			cv, _ = cv.Quantize(money.ScaleSettlement)
 			cvStr, _ := cv.FormatAmount2()
 			eligible = append(eligible, CreditCollateralItem{
 				InstrumentID:       p.InstrumentID,
@@ -2163,24 +2179,24 @@ func (e *Engine) GetCreditDetail(ctx context.Context, rawScope, asOfDate string)
 			})
 		}
 	}
-	cbCash, _ := money.Parse(cbSum.CashEUR)
-	if cbCash.IsPositive() {
-		excluded = append(excluded, ExcludedCollateralItem{
-			Name:        "Coinbase EUR Cash",
-			AccountName: "Coinbase",
-			ValueEUR:    cbSum.CashEUR,
-			Reason:      "Coinbase · Nicht beleihbar",
-		})
+	if sc == "all" || sc == "coinbase" {
+		if _, cbSum, err := e.EvaluatePositions(ctx, "coinbase", asOfDate); err == nil {
+			cbCash, _ := money.Parse(cbSum.CashEUR)
+			if cbCash.IsPositive() {
+				excluded = append(excluded, ExcludedCollateralItem{
+					Name:        "Coinbase EUR Cash",
+					AccountName: "Coinbase",
+					ValueEUR:    cbSum.CashEUR,
+					Reason:      "Coinbase · Nicht beleihbar",
+				})
+			}
+		}
 	}
 
-	sc := strings.ToLower(strings.TrimSpace(rawScope))
-	if sc == "" {
-		sc = "all"
-	}
 	return CreditDetailResponse{
-		Scope:             sc,
-		AsOf:              allSum.AsOf,
-		Summary:           allSum.Credit,
+		Scope:             scopedSum.Scope,
+		AsOf:              scopedSum.AsOf,
+		Summary:           scopedSum.Credit,
 		EligiblePositions: eligible,
 		ExcludedAssets:    excluded,
 	}, nil

@@ -62,6 +62,8 @@ type BrokerReportedSnapshot struct {
 	FacilityID            string  `json:"facilityId,omitempty"`
 	Available             bool    `json:"available"`
 	AsOf                  string  `json:"asOf,omitempty"`
+	SnapshotAgeDays       int     `json:"snapshotAgeDays,omitempty"`
+	SnapshotStale         bool    `json:"snapshotStale,omitempty"`
 	ReportedAvailableEUR  *string `json:"reportedAvailableEur"`
 	OpenOrdersReservedEUR string  `json:"openOrdersReservedEur"`
 	OtherRestrictionsEUR  string  `json:"otherRestrictionsEur"`
@@ -98,7 +100,7 @@ type CollateralPosition struct {
 	QuoteDate            string                  `json:"quoteDate,omitempty"`
 	QuoteQuality         marketdata.QuoteQuality `json:"quoteQuality"`
 	MarketValueEUR       *string                 `json:"marketValueEur"`
-	LendingFactorStatus  string                  `json:"lendingFactorStatus"` // CONFIGURED | UNCONFIRMED | MISSING | EXCLUDED
+	LendingFactorStatus  string                  `json:"lendingFactorStatus"` // CONTRACT_CONFIRMED | USER_CONFIGURED | UNCONFIRMED | MISSING | EXCLUDED
 	LendingFactorPct     *string                 `json:"lendingFactorPct"`
 	LendingFactorSource  string                  `json:"lendingFactorSource,omitempty"`
 	LendingFactorValidAt string                  `json:"lendingFactorValidFrom,omitempty"`
@@ -144,6 +146,7 @@ type CalculatedCreditModel struct {
 	ContractHeadroomEUR      string  `json:"contractHeadroomEur"`
 	ShortfallEUR             string  `json:"shortfallEur"`
 	CreditUtilizationPct     string  `json:"creditUtilizationPct"`
+	CommittedUtilizationPct  string  `json:"committedUtilizationPct"`
 	CriticalDropPct          *string `json:"criticalDropPct"`
 	RiskStatus               string  `json:"riskStatus"` // SAFE | WARNING | CRITICAL | SHORTFALL
 	WeightedAvgLendingPct    string  `json:"weightedAvgLendingPct"`
@@ -215,6 +218,7 @@ type CreditHistoryResponse struct {
 // StressRequest defines a strictly read-only, non-binding risk stress simulation input.
 // Backs POST /api/v1/credit/stress (and future MCP tool portfolio_stress_test).
 type StressRequest struct {
+	FacilityID                  string            `json:"facilityId,omitempty"`
 	AsOf                        string            `json:"asOf,omitempty"`
 	ScenarioName                string            `json:"scenarioName,omitempty"`
 	GlobalDropPct               string            `json:"globalDropPct,omitempty"`               // 0..70
@@ -257,6 +261,7 @@ type StressResultSummary struct {
 	SafetyBufferEUR             string  `json:"safetyBufferEur"`
 	ShortfallEUR                string  `json:"shortfallEur"`
 	CreditUtilizationPct        string  `json:"creditUtilizationPct"`
+	CommittedUtilizationPct     string  `json:"committedUtilizationPct"`
 	RemainingCriticalDropPct    *string `json:"remainingCriticalDropPct"`
 	RiskStatus                  string  `json:"riskStatus"` // SAFE | WARNING | CRITICAL | SHORTFALL
 	EffectiveAnnualRatePct      *string `json:"effectiveAnnualRatePct"`
@@ -280,6 +285,7 @@ type StressResponse struct {
 // TradeSimulationRequest models a strictly read-only buy/sell impact on Flatex collateral & credit headroom.
 // Backs POST /api/v1/credit/simulate-trade (and future MCP tool portfolio_simulate_trade).
 type TradeSimulationRequest struct {
+	FacilityID              string  `json:"facilityId,omitempty"`
 	AsOf                    string  `json:"asOf,omitempty"`
 	Side                    string  `json:"side"`                    // BUY | SELL
 	InstrumentID            string  `json:"instrumentId"`            // Flatex-eligible instrument
@@ -305,8 +311,9 @@ type TradeSimulationResponse struct {
 	CreditBalanceDeltaEUR  string              `json:"creditBalanceDeltaEur"`
 	AvailableCreditDeltaEUR string             `json:"availableCreditDeltaEur"`
 	SafetyBufferDeltaEUR   string              `json:"safetyBufferDeltaEur"`
-	AnnualInterestDeltaEUR *string             `json:"annualInterestDeltaEur"`
-	Feasible               bool                `json:"feasible"`
+	AnnualInterestDeltaEUR  *string             `json:"annualInterestDeltaEur"`
+	ExcessCashProceedsEUR   string              `json:"excessCashProceedsEur,omitempty"`
+	Feasible                bool                `json:"feasible"`
 	Before                 StressResultSummary `json:"before"`
 	After                  StressResultSummary `json:"after"`
 	Warnings               []string            `json:"warnings"`

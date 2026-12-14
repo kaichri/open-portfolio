@@ -2,9 +2,9 @@ package credit
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
-	"time"
 
 	"dev.openportfolio/app/internal/account"
 	"dev.openportfolio/app/internal/domain"
@@ -15,9 +15,9 @@ import (
 // SimulateStress runs a strictly read-only, non-binding combined price, lending-factor, credit-delta,
 // and interest-rate stress simulation in exact apd/v3 arithmetic. It NEVER modifies SQLite state.
 func (s *Service) SimulateStress(ctx context.Context, req StressRequest) (StressResponse, error) {
-	asOf := strings.TrimSpace(req.AsOf)
-	if asOf == "" {
-		asOf = time.Now().UTC().Format("2006-01-02")
+	asOf, err := normalizeOptionalAsOfDate(req.AsOf)
+	if err != nil {
+		return StressResponse{}, err
 	}
 
 	globalDrop, err := parseRangeDecimal(req.GlobalDropPct, "globalDropPct", "0", "70")
@@ -30,14 +30,14 @@ func (s *Service) SimulateStress(ctx context.Context, req StressRequest) (Stress
 	}
 	creditDelta := money.Zero()
 	if strings.TrimSpace(req.CreditDeltaEUR) != "" {
-		creditDelta, err = money.Parse(req.CreditDeltaEUR)
+		creditDelta, err = money.ParseMaxScale(req.CreditDeltaEUR, 4)
 		if err != nil {
 			return StressResponse{}, domain.ValidationError("INVALID_CREDIT_DELTA", "creditDeltaEur must be valid decimal")
 		}
 	}
 	rateDelta := money.Zero()
 	if strings.TrimSpace(req.InterestRateDeltaPct) != "" {
-		rateDelta, err = money.Parse(req.InterestRateDeltaPct)
+		rateDelta, err = money.ParseMaxScale(req.InterestRateDeltaPct, 4)
 		if err != nil {
 			return StressResponse{}, domain.ValidationError("INVALID_INTEREST_DELTA", "interestRateDeltaPct must be valid decimal")
 		}
@@ -78,11 +78,11 @@ func (s *Service) SimulateStress(ctx context.Context, req StressRequest) (Stress
 		instFactors[k] = d
 	}
 
-	risk, err := s.GetCreditRisk(ctx, asOf)
+	risk, err := s.GetCreditRiskForFacility(ctx, req.FacilityID, asOf)
 	if err != nil {
 		return StressResponse{}, err
 	}
-	col, err := s.GetCollateral(ctx, asOf)
+	col, err := s.GetCollateralForFacility(ctx, req.FacilityID, asOf)
 	if err != nil {
 		return StressResponse{}, err
 	}
@@ -92,7 +92,6 @@ func (s *Service) SimulateStress(ctx context.Context, req StressRequest) (Stress
 	openRes, _ := money.Parse(risk.CalculatedModel.OpenOrdersReservedEUR)
 	otherRestr, _ := money.Parse(risk.CalculatedModel.OtherRestrictionsEUR)
 
-	// Build baseline summary.
 	baseline := buildStressSummary(
 		parseZeroable(risk.CalculatedModel.EligibleMarketValueEUR),
 		parseZeroable(risk.CalculatedModel.TotalCollateralValueEUR),
@@ -112,7 +111,6 @@ func (s *Service) SimulateStress(ctx context.Context, req StressRequest) (Stress
 	hundred := money.MustParse("100")
 
 	for _, p := range col.EligiblePositions {
-		// Effective drop priority: per-instrument override > asset-class override > global drop.
 		dropPct := globalDrop
 		if d, ok := classDrops[strings.ToUpper(p.AssetClass)]; ok {
 			dropPct = d
@@ -122,7 +120,7 @@ func (s *Service) SimulateStress(ctx context.Context, req StressRequest) (Stress
 		}
 
 		// Effective lending factor: per-instrument override > (base factor - global reduction, floored at 0).
-		// If base factor is missing and no explicit override was provided, collateral stays conservatively 0.00!
+		// Missing base factor without explicit override remains conservatively 0.00!
 		var stressedFactorPct *money.Decimal
 		if ov, ok := instFactors[p.InstrumentID]; ok {
 			ovCopy := ov
@@ -137,12 +135,10 @@ func (s *Service) SimulateStress(ctx context.Context, req StressRequest) (Stress
 		}
 
 		var stressedMVPtr *string
-		var stressedColDec money.Decimal
-		stressedColDec = money.Zero()
+		stressedColDec := money.Zero()
 
 		if p.MarketValueEUR != nil && p.QuoteQuality != marketdata.QualityMissing {
 			baseMV, _ := money.Parse(*p.MarketValueEUR)
-			// multiplier = (100 - dropPct) / 100
 			remPct, _ := hundred.Sub(dropPct)
 			mult, _ := remPct.Div(hundred)
 			sMV, _ := baseMV.Mul(mult)
@@ -240,12 +236,13 @@ func (s *Service) SimulateStress(ctx context.Context, req StressRequest) (Stress
 	}, nil
 }
 
-// SimulateTrade runs a strictly read-only simulation of a Flatex BUY or SELL order (including fees and funding source)
-// and computes its exact impact on Flatex collateral, available credit headroom, critical drop, and annual interest.
+// SimulateTrade runs a strictly read-only simulation of a Flatex BUY or SELL order (including fees and funding source),
+// verifying actual Flatex EUR cash liquidity for CASH buys, actual held Flatex positions for SELL orders,
+// credit repayment caps & excess cash proceeds, and zero DB mutation (K24 / R15).
 func (s *Service) SimulateTrade(ctx context.Context, req TradeSimulationRequest) (TradeSimulationResponse, error) {
-	asOf := strings.TrimSpace(req.AsOf)
-	if asOf == "" {
-		asOf = time.Now().UTC().Format("2006-01-02")
+	asOf, err := normalizeOptionalAsOfDate(req.AsOf)
+	if err != nil {
+		return TradeSimulationResponse{}, err
 	}
 	side := strings.ToUpper(strings.TrimSpace(req.Side))
 	if side != "BUY" && side != "SELL" {
@@ -263,17 +260,21 @@ func (s *Service) SimulateTrade(ctx context.Context, req TradeSimulationRequest)
 			"Crypto / Coinbase instruments are strictly excluded from Flatex credit collateral simulations")
 	}
 
-	grossDec, err := money.Parse(req.GrossAmountEUR)
+	grossDec, err := money.ParseMaxScale(req.GrossAmountEUR, 4)
 	if err != nil || !grossDec.IsPositive() {
 		return TradeSimulationResponse{}, domain.ValidationError("INVALID_GROSS_AMOUNT", "grossAmountEur must be positive")
 	}
 	grossDec, _ = grossDec.Quantize(money.ScaleSettlement)
 
-	feeDec := parseZeroable(req.FeeEUR)
-	if feeDec.IsNegative() {
-		return TradeSimulationResponse{}, domain.ValidationError("INVALID_FEE", "feeEur cannot be negative")
+	// K24: Strictly validate FeeEUR — never silently coerce invalid text to 0.00!
+	feeDec := money.Zero()
+	if strings.TrimSpace(req.FeeEUR) != "" {
+		feeDec, err = money.ParseMaxScale(req.FeeEUR, 4)
+		if err != nil || feeDec.IsNegative() {
+			return TradeSimulationResponse{}, domain.ValidationError("INVALID_FEE", "feeEur must be a non-negative decimal")
+		}
+		feeDec, _ = feeDec.Quantize(money.ScaleSettlement)
 	}
-	feeDec, _ = feeDec.Quantize(money.ScaleSettlement)
 
 	funding := strings.ToUpper(strings.TrimSpace(req.FundingSource))
 	if funding == "" {
@@ -283,16 +284,20 @@ func (s *Service) SimulateTrade(ctx context.Context, req TradeSimulationRequest)
 		return TradeSimulationResponse{}, domain.ValidationError("INVALID_FUNDING_SOURCE", "fundingSource must be CREDIT or CASH")
 	}
 
-	risk, err := s.GetCreditRisk(ctx, asOf)
+	risk, err := s.GetCreditRiskForFacility(ctx, req.FacilityID, asOf)
 	if err != nil {
 		return TradeSimulationResponse{}, err
 	}
-	col, err := s.GetCollateral(ctx, asOf)
+	col, err := s.GetCollateralForFacility(ctx, req.FacilityID, asOf)
+	if err != nil {
+		return TradeSimulationResponse{}, err
+	}
+	flatexCashEUR, err := s.queryFlatexEURCashBalance(ctx, asOf)
 	if err != nil {
 		return TradeSimulationResponse{}, err
 	}
 
-	// Determine applied lending factor: explicit override or configured rule for this instrument.
+	// Determine applied lending factor: explicit override or configured rule for this instrument (never silent 60%!).
 	var factorPct money.Decimal
 	var warnings []string
 	if req.OverrideLendingPct != nil && strings.TrimSpace(*req.OverrideLendingPct) != "" {
@@ -340,36 +345,81 @@ func (s *Service) SimulateTrade(ctx context.Context, req TradeSimulationRequest)
 	before := buildStressSummary(baseMV, baseCol, contractLimit, baseBooked, openRes, otherRestr, risk.InterestAndCosts.ConfiguredAnnualRatePct)
 
 	var mvDelta, colDelta, creditDelta money.Decimal
+	excessProceeds := money.Zero()
+	feasible := true
+
 	if side == "BUY" {
 		mvDelta = grossDec
 		colDelta = colDeltaMag
+		totalCost, _ := grossDec.Add(feeDec)
 		if funding == "CREDIT" {
-			creditDelta, _ = grossDec.Add(feeDec)
+			creditDelta = totalCost
 		} else {
 			creditDelta = money.Zero()
+			// K24 / R15: CASH buy requires sufficient Flatex EUR cash (Coinbase cash strictly excluded!).
+			if flatexCashEUR.Compare(totalCost) < 0 {
+				feasible = false
+				fcStr, _ := flatexCashEUR.FormatAmount2()
+				tcStr, _ := totalCost.FormatAmount2()
+				warnings = append(warnings, fmt.Sprintf("Unzureichendes Flatex-EUR-Guthaben für CASH-Kauf (%s € verfügbar, %s € benötigt; Coinbase-Cash ausgeschlossen).", fcStr, tcStr))
+			}
 		}
 	} else {
-		// SELL: validate against current Flatex holding market value if present (warning only if exceeds current holding).
+		// K24 / R15: SELL requires an existing eligible Flatex holding with sufficient market value!
+		heldMV := money.Zero()
+		foundPos := false
+		missingHeldQuote := false
 		for _, ep := range col.EligiblePositions {
-			if ep.InstrumentID == inst.ID && ep.MarketValueEUR != nil {
-				curMV := parseZeroable(*ep.MarketValueEUR)
-				if grossDec.Compare(curMV) > 0 {
-					warnings = append(warnings, fmt.Sprintf("Simulierter Verkauf (%s €) übersteigt den aktuellen Bestandswert (%s €).", req.GrossAmountEUR, *ep.MarketValueEUR))
+			if ep.InstrumentID == inst.ID {
+				foundPos = true
+				if ep.MarketValueEUR == nil || ep.QuoteQuality == marketdata.QualityMissing {
+					missingHeldQuote = true
+				} else {
+					curMV := parseZeroable(*ep.MarketValueEUR)
+					heldMV, _ = heldMV.Add(curMV)
 				}
 			}
 		}
+		if !foundPos || missingHeldQuote {
+			feasible = false
+			warnings = append(warnings, fmt.Sprintf("Verkauf nicht darstellbar: Kein bewertbarer Flatex-Bestand für %s vorhanden.", inst.Name))
+		} else if grossDec.Compare(heldMV) > 0 {
+			feasible = false
+			hmvStr, _ := heldMV.FormatAmount2()
+			warnings = append(warnings, fmt.Sprintf("Simulierter Verkauf (%s €) übersteigt den aktuellen Flatex-Bestandswert (%s €).", req.GrossAmountEUR, hmvStr))
+		}
+
 		mvDelta = grossDec.Neg()
 		colDelta = colDeltaMag.Neg()
+		netProceeds, _ := grossDec.Sub(feeDec)
 		if funding == "CREDIT" {
-			// Net proceeds (gross - fee) repay booked credit balance.
-			netProceeds, _ := grossDec.Sub(feeDec)
 			if netProceeds.IsPositive() {
-				creditDelta = netProceeds.Neg()
+				if netProceeds.Compare(baseBooked) > 0 {
+					// Repay full booked credit; remaining proceeds flow as Flatex cash surplus (not silently truncated).
+					creditDelta = baseBooked.Neg()
+					excessProceeds, _ = netProceeds.Sub(baseBooked)
+					exStr, _ := excessProceeds.FormatAmount2()
+					warnings = append(warnings, fmt.Sprintf("Verkaufserlös übersteigt den Kreditsaldo — Überschuss von %s € fließt als Flatex-Cash-Guthaben zu.", exStr))
+				} else {
+					creditDelta = netProceeds.Neg()
+				}
+			} else if netProceeds.IsNegative() {
+				// Fee exceeds gross proceeds -> additional credit draw required!
+				creditDelta = netProceeds.Abs()
 			} else {
 				creditDelta = money.Zero()
 			}
 		} else {
 			creditDelta = money.Zero()
+			if netProceeds.IsNegative() {
+				shortFee := netProceeds.Abs()
+				if flatexCashEUR.Compare(shortFee) < 0 {
+					feasible = false
+					fcStr, _ := flatexCashEUR.FormatAmount2()
+					sfStr, _ := shortFee.FormatAmount2()
+					warnings = append(warnings, fmt.Sprintf("Verkaufsgebühr übersteigt Verkaufserlös und Flatex-Cash-Deckung (%s € verfügbar, %s € benötigt).", fcStr, sfStr))
+				}
+			}
 		}
 	}
 
@@ -405,8 +455,8 @@ func (s *Service) SimulateTrade(ctx context.Context, req TradeSimulationRequest)
 		intDeltaPtr = &idStr
 	}
 
-	feasible := !availAfter.IsNegative()
-	if !feasible {
+	if availAfter.IsNegative() {
+		feasible = false
 		warnings = append(warnings, fmt.Sprintf("Trade nicht innerhalb des berechneten Kreditrahmens darstellbar (Unterdeckung %s €).", after.ShortfallEUR))
 	}
 
@@ -418,6 +468,10 @@ func (s *Service) SimulateTrade(ctx context.Context, req TradeSimulationRequest)
 	cbdStr, _ := cbDelta.FormatAmount2()
 	adStr, _ := availDelta.FormatAmount2()
 	bdStr, _ := bufDelta.FormatAmount2()
+	exStr := ""
+	if excessProceeds.IsPositive() {
+		exStr, _ = excessProceeds.FormatAmount2()
+	}
 	if warnings == nil {
 		warnings = []string{}
 	}
@@ -439,11 +493,53 @@ func (s *Service) SimulateTrade(ctx context.Context, req TradeSimulationRequest)
 		AvailableCreditDeltaEUR: adStr,
 		SafetyBufferDeltaEUR:    bdStr,
 		AnnualInterestDeltaEUR:  intDeltaPtr,
+		ExcessCashProceedsEUR:   exStr,
 		Feasible:                feasible,
 		Before:                  before,
 		After:                   after,
 		Warnings:                warnings,
 	}, nil
+}
+
+// queryFlatexEURCashBalance computes the total Flatex EUR cash balance as of asOfDate (strictly excluding Coinbase cash!).
+func (s *Service) queryFlatexEURCashBalance(ctx context.Context, asOfDate string) (money.Decimal, error) {
+	total := money.Zero()
+	err := s.store.WithReadTx(ctx, func(ctx context.Context, rtx *sql.Tx) error {
+		rows, err := rtx.QueryContext(ctx, `
+			SELECT l.amount
+			FROM ledger_legs l
+			JOIN ledger_events e ON e.id = l.event_id
+			JOIN accounts a ON a.id = l.account_id
+			WHERE a.provider = 'FLATEX'
+			  AND a.account_type = 'CASH'
+			  AND l.leg_role = 'CASH'
+			  AND l.currency = 'EUR'
+			  AND e.trade_date <= ?
+		`, asOfDate)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var aStr string
+			if err := rows.Scan(&aStr); err != nil {
+				return err
+			}
+			d, err := money.Parse(aStr)
+			if err != nil {
+				return err
+			}
+			total, err = total.Add(d)
+			if err != nil {
+				return err
+			}
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return money.Zero(), err
+	}
+	return total, nil
 }
 
 func buildStressSummary(
@@ -466,8 +562,9 @@ func buildStressSummary(
 		shortfall = available.Abs()
 	}
 	util := computeUtilizationPct(bookedCredit, effLine)
+	committedUtil := computeUtilizationPct(obligation, effLine)
 	crit := computeCriticalDropPct(totalCol, obligation)
-	status := classifyRiskStatus(available, util)
+	status := classifyRiskStatus(available, obligation, util, committedUtil)
 
 	var annPtr, monPtr *string
 	if annualRatePct != nil {
@@ -500,6 +597,7 @@ func buildStressSummary(
 		SafetyBufferEUR:             sbStr,
 		ShortfallEUR:                sfStr,
 		CreditUtilizationPct:        util,
+		CommittedUtilizationPct:     committedUtil,
 		RemainingCriticalDropPct:    crit,
 		RiskStatus:                  status,
 		EffectiveAnnualRatePct:      annualRatePct,
@@ -512,7 +610,7 @@ func parseRangeDecimal(raw, field, minS, maxS string) (money.Decimal, error) {
 	if strings.TrimSpace(raw) == "" {
 		return money.Zero(), nil
 	}
-	d, err := money.Parse(raw)
+	d, err := money.ParseMaxScale(raw, 4)
 	if err != nil {
 		return money.Zero(), domain.ValidationError("INVALID_DECIMAL", fmt.Sprintf("%s must be valid decimal", field))
 	}

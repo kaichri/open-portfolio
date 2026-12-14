@@ -2,6 +2,7 @@ package valuation_test
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 
@@ -241,9 +242,30 @@ func TestVenuePriorityStaleMissingQuotesAndSnapshotInvalidation(t *testing.T) {
 	if summary.AssetsEUR != "18500.00" || summary.CashEUR != "7000.00" || summary.LiabilitiesEUR != "3000.00" || summary.NetEUR != "22500.00" {
 		t.Fatalf("unexpected EUR balance: %+v", summary)
 	}
-	// Verify Coinbase BTC (6000 EUR) is NOT counted in Flatex collateral: only Flatex ETF (12500 * 60% = 7500.00) counts!
+	// K12: Without any configured lending factor rule, collateral MUST be 0.00 and headroom -3000.00 (NEVER 60% fallback!).
+	if summary.Credit.EligibleCollateralEUR != "0.00" || summary.Credit.CreditHeadroomEUR != "-3000.00" || summary.Credit.MissingFactorCount != 1 {
+		t.Fatalf("K12: without lending rule expected 0.00 collateral / -3000.00 headroom, got %+v", summary.Credit)
+	}
+	// Now explicitly configure a 60% lending factor for the Flatex ETF -> 12500 * 60% = 7500.00 collateral, 4500.00 headroom (Coinbase BTC still 0.00)!
+	if err := store.WithWriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO instrument_lending_factors (id, instrument_id, venue, lending_factor, rule_source, valid_from, notes, created_at)
+			VALUES ('val-test-lf-60', ?, '', '0.6000', 'USER_CONFIGURED', '2026-01-01', 'Explicit 60% test rule', '2026-01-01T00:00:00Z')
+		`, instETF.ID); err != nil {
+			return err
+		}
+		_, _ = tx.ExecContext(ctx, `UPDATE valuation_snapshots SET valid = 0 WHERE valid = 1`)
+		_, err := db.BumpInputRevisionTx(ctx, tx)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	positions, summary, err = eng.EvaluatePositions(ctx, "all", "2026-02-01")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if summary.Credit.EligibleCollateralEUR != "7500.00" || summary.Credit.CreditHeadroomEUR != "4500.00" {
-		t.Fatalf("expected Flatex-only collateral 7500.00 / headroom 4500.00, got %+v", summary.Credit)
+		t.Fatalf("expected Flatex-only collateral 7500.00 / headroom 4500.00 with explicit 60%% rule, got %+v", summary.Credit)
 	}
 	for _, p := range positions {
 		if p.InstrumentID == instETF.ID && p.Venue != marketdata.VenueBoerseStuttgart {
