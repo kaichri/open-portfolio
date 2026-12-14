@@ -17,7 +17,8 @@ var (
 
 // ParseCoinbaseCSV parses a Coinbase transaction history CSV export (fallback for missing API history or App-track gaps).
 // Supports standard Coinbase statement headers (with optional preamble lines), comma or semicolon delimiter,
-// and exact apd/v3 decimal parsing for buys, recurring buys, sells, swaps/converts, staking rewards, deposits, withdrawals, and transfers.
+// exact apd/v3 decimal parsing, UTC timestamp normalization, strict EUR quote-currency enforcement (K15),
+// and explicit distinction between AUTHORITATIVE_TX_ID and CSV_DERIVED_ID (K04).
 func ParseCoinbaseCSV(raw []byte, filename string) ([]ExternalTransaction, error) {
 	text := strings.TrimPrefix(string(raw), "\ufeff")
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
@@ -71,6 +72,7 @@ func ParseCoinbaseCSV(raw []byte, filename string) ([]ExternalTransaction, error
 	}
 
 	var out []ExternalTransaction
+	occCounter := map[string]int{}
 	rowNum := headerIdx + 1
 	for {
 		row, err := r.Read()
@@ -93,19 +95,27 @@ func ParseCoinbaseCSV(raw []byte, filename string) ([]ExternalTransaction, error
 		asset := strings.ToUpper(get(row, "asset"))
 		qtyRaw := get(row, "quantity transacted")
 		if ts == "" || txTypeRaw == "" || asset == "" || qtyRaw == "" {
-			continue
+			return nil, domain.ValidationError("INCOMPLETE_CSV_ROW",
+				fmt.Sprintf("row %d: missing required Timestamp, Transaction Type, Asset, or Quantity Transacted", rowNum))
 		}
 
-		tradeDate := extractISODate(ts)
-		if tradeDate == "" {
+		obsTime, observedAtUTC, err := NormalizeTimestampUTC(ts)
+		if err != nil {
 			return nil, domain.ValidationError("INVALID_TIMESTAMP", fmt.Sprintf("row %d: invalid timestamp", rowNum))
 		}
-		if _, err := domain.ParseISODate(tradeDate); err != nil {
-			return nil, domain.ValidationError("INVALID_TIMESTAMP", fmt.Sprintf("row %d: invalid calendar date in timestamp", rowNum))
+		tradeDate := obsTime.Format("2006-01-02")
+
+		// K15: Reject non-EUR fiat assets (e.g. USD/GBP/CHF) rather than silently booking into EUR cash.
+		if isNonEURFiat(asset) {
+			return nil, domain.ValidationError("UNSUPPORTED_FIAT_CURRENCY",
+				fmt.Sprintf("row %d: non-EUR fiat asset %s is not supported in EUR cash accounts without explicit FX conversion", rowNum, asset))
 		}
-		observedAt := ts
-		if len(observedAt) == 10 {
-			observedAt = observedAt + "T00:00:00Z"
+
+		// K15: Reject non-EUR quote currency columns rather than silently misinterpreting foreign amounts as EUR.
+		quoteCcy := strings.ToUpper(strings.TrimSpace(get(row, "spot price currency", "price currency", "currency")))
+		if quoteCcy != "" && quoteCcy != "EUR" {
+			return nil, domain.ValidationError("UNSUPPORTED_QUOTE_CURRENCY",
+				fmt.Sprintf("row %d: spot price currency %s is not EUR; convert with explicit FX before import", rowNum, quoteCcy))
 		}
 
 		kind, ok := mapCSVTxKind(txTypeRaw)
@@ -119,7 +129,10 @@ func ParseCoinbaseCSV(raw []byte, filename string) ([]ExternalTransaction, error
 			return nil, domain.ValidationError("INVALID_QUANTITY", fmt.Sprintf("row %d: invalid quantity", rowNum))
 		}
 		qtyAbs := qtyDec.Abs()
-		qtyStr, _ := qtyAbs.FormatQuantity12()
+		qtyStr, err := qtyAbs.FormatQuantity12()
+		if err != nil {
+			return nil, domain.ValidationError("INVALID_QUANTITY", fmt.Sprintf("row %d: quantity exceeds 12 decimals", rowNum))
+		}
 
 		spotRaw := get(row, "spot price at transaction", "price at transaction")
 		subRaw := get(row, "subtotal")
@@ -136,18 +149,18 @@ func ParseCoinbaseCSV(raw []byte, filename string) ([]ExternalTransaction, error
 		}
 		subDec := subDecRaw.Abs()
 		feeDecRaw, err := parseOptionalCleanDecimal(feeRaw)
-		if err != nil {
+		if err != nil || feeDecRaw.IsNegative() {
 			return nil, domain.ValidationError("INVALID_FEE", fmt.Sprintf("row %d: invalid fee", rowNum))
 		}
-		feeDec := feeDecRaw.Abs()
+		feeDec := feeDecRaw
 		totalDecRaw, err := parseOptionalCleanDecimal(totRaw)
 		if err != nil {
 			return nil, domain.ValidationError("INVALID_TOTAL", fmt.Sprintf("row %d: invalid total", rowNum))
 		}
 		totalDec := totalDecRaw.Abs()
 
-		// K31: When subtotal, fee, and total are all explicitly supplied for BUY/SELL, verify consistency.
-		if subRaw != "" && totRaw != "" && (kind == KindBuy || kind == KindRecurringBuy || kind == KindSell) {
+		// K15/K31: When subtotal and total are both explicitly supplied, verify arithmetic consistency.
+		if subRaw != "" && totRaw != "" && (kind == KindBuy || kind == KindRecurringBuy || kind == KindSell || kind == KindSwap || kind == KindStakingReward) {
 			var expectedTot money.Decimal
 			if kind == KindBuy || kind == KindRecurringBuy {
 				expectedTot, _ = subDec.Add(feeDec)
@@ -155,7 +168,7 @@ func ParseCoinbaseCSV(raw []byte, filename string) ([]ExternalTransaction, error
 				expectedTot, _ = subDec.Sub(feeDec)
 			}
 			diff, _ := expectedTot.Sub(totalDec)
-			if diff.Abs().Compare(money.MustParse("0.02")) > 0 {
+			if diff.Abs().Compare(money.MustParse("0.01")) > 0 {
 				return nil, domain.ValidationError("SETTLEMENT_MISMATCH",
 					fmt.Sprintf("row %d: subtotal/fee/total are inconsistent", rowNum))
 			}
@@ -176,7 +189,7 @@ func ParseCoinbaseCSV(raw []byte, filename string) ([]ExternalTransaction, error
 		if totalDec.IsZero() && !subDec.IsZero() {
 			if kind == KindBuy || kind == KindRecurringBuy {
 				totalDec, _ = subDec.Add(feeDec)
-			} else if kind == KindSell || kind == KindSwap {
+			} else if kind == KindSell || kind == KindSwap || kind == KindStakingReward {
 				totalDec, _ = subDec.Sub(feeDec)
 			} else {
 				totalDec = subDec
@@ -192,12 +205,20 @@ func ParseCoinbaseCSV(raw []byte, filename string) ([]ExternalTransaction, error
 		feeDec, _ = feeDec.Quantize(money.ScaleSettlement)
 		totalDec, _ = totalDec.Quantize(money.ScaleSettlement)
 
+		notes := get(row, "notes")
 		extID := get(row, "id", "reference id", "external id")
+		idKind := IDKindAuthoritative
 		if extID == "" {
-			extID = fmt.Sprintf("CB-CSV-%s-%s-%s-%s", tradeDate, string(kind), asset, domain.SHA256Hex([]byte(fmt.Sprintf("%s|%s|%s|%s|%s|%s", ts, txTypeRaw, asset, qtyStr, subDec.CanonicalString(), get(row, "notes"))))[:12])
+			idKind = IDKindCSVDerived
+			baseSig := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s",
+				observedAtUTC, string(kind), asset, qtyStr, subDec.CanonicalString(), feeDec.CanonicalString(), notes)
+			occCounter[baseSig]++
+			occ := occCounter[baseSig]
+			extID = fmt.Sprintf("CB-CSV-%s-%s-%s-%s",
+				tradeDate, string(kind), asset,
+				domain.SHA256Hex([]byte(fmt.Sprintf("%s#%d", baseSig, occ)))[:16])
 		}
 
-		notes := get(row, "notes")
 		statusRaw := strings.ToLower(strings.TrimSpace(get(row, "status")))
 		var status TxStatus
 		switch statusRaw {
@@ -211,15 +232,21 @@ func ParseCoinbaseCSV(raw []byte, filename string) ([]ExternalTransaction, error
 			return nil, domain.ValidationError("INVALID_COINBASE_STATUS", fmt.Sprintf("row %d: unsupported Coinbase status %q", rowNum, statusRaw))
 		}
 
+		network := strings.ToUpper(strings.TrimSpace(get(row, "crypto network", "network")))
+		if network == "" {
+			network = defaultCryptoNetwork(asset)
+		}
+
 		tx := ExternalTransaction{
 			ExternalID:    extID,
+			IDKind:        idKind,
 			Kind:          kind,
 			Status:        status,
 			TradeDate:     tradeDate,
-			ObservedAt:    observedAt,
+			ObservedAt:    observedAtUTC,
 			AssetSymbol:   asset,
 			AssetName:     defaultAssetName(asset),
-			CryptoNetwork: defaultCryptoNetwork(asset),
+			CryptoNetwork: network,
 			Quantity:      qtyStr,
 			UnitPriceEUR:  mustFormatPrice(spotDec),
 			GrossEUR:      mustFormatAmount2(subDec),
@@ -241,6 +268,10 @@ func ParseCoinbaseCSV(raw []byte, filename string) ([]ExternalTransaction, error
 				return nil, domain.ValidationError("INVALID_SWAP_ROW",
 					fmt.Sprintf("row %d: Convert/Swap requires To Asset and To Quantity (columns or Notes)", rowNum))
 			}
+			if isNonEURFiat(toSym) || toSym == "EUR" {
+				return nil, domain.ValidationError("INVALID_SWAP_TARGET",
+					fmt.Sprintf("row %d: Convert/Swap target %s must be a crypto asset", rowNum, toSym))
+			}
 			toQtyDec, err := parseCleanDecimal(toQtyRaw)
 			if err != nil || !toQtyDec.IsPositive() {
 				return nil, domain.ValidationError("INVALID_SWAP_QTY", fmt.Sprintf("row %d: invalid swap target quantity %q", rowNum, toQtyRaw))
@@ -251,9 +282,14 @@ func ParseCoinbaseCSV(raw []byte, filename string) ([]ExternalTransaction, error
 			toUnit, _ := acqEUR.Div(toQtyDec)
 			toUnit, _ = toUnit.Quantize(money.ScalePrice)
 
+			toNet := strings.ToUpper(strings.TrimSpace(get(row, "to crypto network", "to network")))
+			if toNet == "" {
+				toNet = defaultCryptoNetwork(toSym)
+			}
+
 			tx.ToAssetSymbol = toSym
 			tx.ToAssetName = defaultAssetName(toSym)
-			tx.ToCryptoNetwork = defaultCryptoNetwork(toSym)
+			tx.ToCryptoNetwork = toNet
 			tx.ToQuantity, _ = toQtyDec.FormatQuantity12()
 			tx.ToUnitPriceEUR = mustFormatPrice(toUnit)
 			tx.ToGrossEUR = mustFormatAmount2(acqEUR)
@@ -271,14 +307,6 @@ func ParseCoinbaseCSV(raw []byte, filename string) ([]ExternalTransaction, error
 
 func normalizeCSVCol(s string) string {
 	return strings.ToLower(strings.TrimSpace(strings.TrimPrefix(s, "\ufeff")))
-}
-
-func extractISODate(ts string) string {
-	ts = strings.TrimSpace(ts)
-	if len(ts) >= 10 && ts[4] == '-' && ts[7] == '-' {
-		return ts[:10]
-	}
-	return ""
 }
 
 func mapCSVTxKind(raw string) (TxKind, bool) {
@@ -306,12 +334,24 @@ func mapCSVTxKind(raw string) (TxKind, bool) {
 	}
 }
 
+func isNonEURFiat(sym string) bool {
+	switch strings.ToUpper(strings.TrimSpace(sym)) {
+	case "USD", "GBP", "CHF", "JPY", "CAD", "AUD", "NZD", "SEK", "NOK", "DKK", "PLN", "CZK", "HUF", "TRY", "CNY", "HKD", "SGD":
+		return true
+	default:
+		return false
+	}
+}
+
 func parseCleanDecimal(s string) (money.Decimal, error) {
 	cleaned := strings.TrimSpace(s)
 	cleaned = strings.TrimPrefix(cleaned, "€")
 	cleaned = strings.TrimPrefix(cleaned, "EUR")
-	cleaned = strings.TrimPrefix(cleaned, "$")
 	cleaned = strings.TrimSpace(cleaned)
+	// Reject explicit foreign currency symbol prefixes like "$100" so USD amounts never silently pass as EUR.
+	if strings.HasPrefix(cleaned, "$") || strings.HasPrefix(cleaned, "£") || strings.HasPrefix(cleaned, "¥") {
+		return money.Zero(), domain.ValidationError("UNSUPPORTED_QUOTE_CURRENCY", "non-EUR currency prefix is not allowed")
+	}
 	return money.ParseGermanOrISO(cleaned)
 }
 
@@ -348,6 +388,8 @@ func defaultAssetName(sym string) string {
 		return "Solana (SOL)"
 	case "USDC":
 		return "USD Coin (USDC)"
+	case "USDT":
+		return "Tether (USDT)"
 	case "EUR":
 		return "Coinbase EUR Cash"
 	default:
@@ -363,8 +405,14 @@ func defaultCryptoNetwork(sym string) string {
 		return "ETHEREUM"
 	case "SOL":
 		return "SOLANA"
-	case "USDC":
+	case "USDC", "USDT", "LINK", "DAI":
 		return "ETHEREUM"
+	case "ADA":
+		return "CARDANO"
+	case "DOT":
+		return "POLKADOT"
+	case "AVAX":
+		return "AVALANCHE"
 	case "EUR":
 		return ""
 	default:

@@ -169,6 +169,14 @@ func isObservedAfterDate(observedAt, asOfDate string) bool {
 }
 
 func (s *Service) UpsertListing(ctx context.Context, in ListingInput) error {
+	return s.store.WithWriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return s.UpsertListingTx(ctx, tx, in)
+	})
+}
+
+// UpsertListingTx upserts an instrument listing inside an existing write transaction,
+// invalidating cached snapshots and bumping input_revision atomically.
+func (s *Service) UpsertListingTx(ctx context.Context, tx *sql.Tx, in ListingInput) error {
 	if strings.TrimSpace(in.InstrumentID) == "" || strings.TrimSpace(in.Venue) == "" {
 		return domain.ValidationError("INVALID_LISTING", "instrumentId and venue are required")
 	}
@@ -214,28 +222,26 @@ func (s *Service) UpsertListing(ctx context.Context, in ListingInput) error {
 		isCrypto = 1
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	return s.store.WithWriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO instrument_listings (id, instrument_id, venue, currency, provider_symbol, priority, quote_kind, is_crypto_24_7, valid_from, valid_to, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(instrument_id, venue, currency, quote_kind) DO UPDATE SET
-				provider_symbol = excluded.provider_symbol,
-				priority = excluded.priority,
-				is_crypto_24_7 = excluded.is_crypto_24_7,
-				valid_from = excluded.valid_from,
-				valid_to = excluded.valid_to
-		`, uuid.NewString(), in.InstrumentID, strings.ToUpper(strings.TrimSpace(in.Venue)), ccy, strings.TrimSpace(in.ProviderSymbol), prio, qk, isCrypto, vf, vt, now); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE valuation_snapshots SET valid = 0 WHERE valid = 1`); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE performance_snapshots SET valid = 0 WHERE valid = 1`); err != nil {
-			return err
-		}
-		_, err := db.BumpInputRevisionTx(ctx, tx)
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO instrument_listings (id, instrument_id, venue, currency, provider_symbol, priority, quote_kind, is_crypto_24_7, valid_from, valid_to, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(instrument_id, venue, currency, quote_kind) DO UPDATE SET
+			provider_symbol = excluded.provider_symbol,
+			priority = excluded.priority,
+			is_crypto_24_7 = excluded.is_crypto_24_7,
+			valid_from = excluded.valid_from,
+			valid_to = excluded.valid_to
+	`, uuid.NewString(), in.InstrumentID, strings.ToUpper(strings.TrimSpace(in.Venue)), ccy, strings.TrimSpace(in.ProviderSymbol), prio, qk, isCrypto, vf, vt, now); err != nil {
 		return err
-	})
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE valuation_snapshots SET valid = 0 WHERE valid = 1`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE performance_snapshots SET valid = 0 WHERE valid = 1`); err != nil {
+		return err
+	}
+	_, err := db.BumpInputRevisionTx(ctx, tx)
+	return err
 }
 
 // UpsertPriceQuotes atomically inserts historical price quotes with 8-decimal precision,

@@ -377,6 +377,25 @@ func formatDisplayPrice(d money.Decimal) string {
 	return s2
 }
 
+// formatPositionQuantity formats position quantities without ever losing 12-decimal crypto precision (K15):
+// when qty fits exactly in displayScale (8 for crypto, or inst.QuantityScale), it formats cleanly to displayScale;
+// when qty carries non-zero digits beyond displayScale (e.g. 0.123456789012 ETH), it preserves full 12-decimal precision.
+func formatPositionQuantity(qty money.Decimal, quantityScale int) string {
+	displayScale := int32(quantityScale)
+	if displayScale > 8 {
+		displayScale = 8
+	}
+	if q, err := qty.Quantize(displayScale); err == nil && qty.Equal(q) {
+		if s, err := qty.FixedString(displayScale); err == nil {
+			return s
+		}
+	}
+	if s12, err := qty.FormatQuantity12(); err == nil {
+		return s12
+	}
+	return qty.CanonicalString()
+}
+
 // EvaluatePositions evaluates all open and closed positions in scope as of asOfDate using exact apd/v3 arithmetic,
 // a single consistent read transaction, historical as-of FIFO (K01), EUR FX resolution (K18/K19),
 // event-attributed net dividends (K45), and revision-guarded snapshot publication (K11/R9).
@@ -925,7 +944,7 @@ func (e *Engine) computePositionsInReadTx(ctx context.Context, rtx *sql.Tx, sf s
 			unrealPctStr = &zeroStr
 		}
 
-		qtyStr, _ := qty.FixedString(int32(inst.QuantityScale))
+		qtyStr := formatPositionQuantity(qty, inst.QuantityScale)
 		cbStr, _ := costBasisDec.FormatAmount2()
 		avgStr := "0.00"
 		if qty.IsPositive() {

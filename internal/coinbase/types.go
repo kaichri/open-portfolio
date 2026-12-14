@@ -3,6 +3,7 @@ package coinbase
 import (
 	"context"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -12,6 +13,14 @@ import (
 const (
 	ProviderAPI = "COINBASE_API"
 	ProviderCSV = "COINBASE_CSV"
+)
+
+// IDKind distinguishes authoritative external Coinbase transaction IDs from deterministic CSV-derived IDs (K04).
+type IDKind string
+
+const (
+	IDKindAuthoritative IDKind = "AUTHORITATIVE_TX_ID"
+	IDKindCSVDerived    IDKind = "CSV_DERIVED_ID"
 )
 
 type TxKind string
@@ -36,21 +45,45 @@ const (
 	TxStatusCancelled TxStatus = "CANCELLED"
 )
 
+// NormalizeTimestampUTC parses RFC3339/RFC3339Nano (any offset), Coinbase CSV UTC timestamps,
+// or YYYY-MM-DD dates into a canonical UTC time.Time and RFC3339Nano UTC string (K42).
+func NormalizeTimestampUTC(raw string) (time.Time, string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, "", domain.ValidationError("INVALID_TIMESTAMP", "timestamp is required")
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05 UTC",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			u := t.UTC()
+			return u, u.Format(time.RFC3339Nano), nil
+		}
+	}
+	return time.Time{}, "", domain.ValidationError("INVALID_TIMESTAMP", "timestamp must be RFC3339 or YYYY-MM-DD")
+}
+
 // ExternalTransaction is the canonical normalized record returned by the read-only Coinbase API or CSV fallback.
 // All amounts and quantities are canonical decimal strings (never float64).
 type ExternalTransaction struct {
 	ExternalID      string   `json:"externalId"`
+	IDKind          IDKind   `json:"idKind,omitempty"`
 	Kind            TxKind   `json:"kind"`
 	Status          TxStatus `json:"status"`
-	TradeDate       string   `json:"tradeDate"`       // YYYY-MM-DD
+	TradeDate       string   `json:"tradeDate"`       // YYYY-MM-DD (UTC)
 	ObservedAt      string   `json:"observedAt"`      // RFC3339 UTC
-	AssetSymbol     string   `json:"assetSymbol"`     // e.g. BTC, ETH, SOL, EUR
+	AssetSymbol     string   `json:"assetSymbol"`     // e.g. BTC, ETH, SOL, USDC, EUR
 	AssetName       string   `json:"assetName"`       // e.g. Bitcoin (BTC)
 	CryptoNetwork   string   `json:"cryptoNetwork"`   // e.g. BITCOIN, ETHEREUM, SOLANA
-	Quantity        string   `json:"quantity"`        // positive canonical decimal string
-	UnitPriceEUR    string   `json:"unitPriceEur"`    // EUR per unit
+	Quantity        string   `json:"quantity"`        // positive canonical decimal string (up to 12 decimals)
+	UnitPriceEUR    string   `json:"unitPriceEur"`    // EUR per unit (up to 8 decimals)
 	GrossEUR        string   `json:"grossEur"`        // gross EUR value (before fee)
-	FeeEUR          string   `json:"feeEur"`          // fee in EUR (positive or 0.00)
+	FeeEUR          string   `json:"feeEur"`          // fee in EUR (non-negative)
 	NetEUR          string   `json:"netEur"`          // net EUR settlement / fair value
 	ToAssetSymbol   string   `json:"toAssetSymbol,omitempty"`
 	ToAssetName     string   `json:"toAssetName,omitempty"`
@@ -80,6 +113,20 @@ type ReadOnlyClient interface {
 	IsSynthetic() bool
 	FetchTransactions(ctx context.Context, cursorFrom string) (txs []ExternalTransaction, nextCursor string, err error)
 	FetchBalances(ctx context.Context) (balances []ExternalBalance, asOf string, err error)
+}
+
+// TransactionPage represents one deterministic page from a paginated read-only Coinbase provider (K42).
+type TransactionPage struct {
+	Transactions  []ExternalTransaction
+	NextPageToken string
+	NextCursor    string
+	HasMore       bool
+}
+
+// PagedReadOnlyClient is an optional extension of ReadOnlyClient enabling atomic per-page sync and recovery.
+type PagedReadOnlyClient interface {
+	ReadOnlyClient
+	FetchTransactionsPage(ctx context.Context, cursorFrom string, pageToken string) (TransactionPage, error)
 }
 
 // ReadOnlyHTTPClient is intentionally locked in M4.1 (K14 / IN-05) until real signed
@@ -119,7 +166,7 @@ func (c *ReadOnlyHTTPClient) FetchBalances(_ context.Context) ([]ExternalBalance
 }
 
 // SyntheticFixtureClient provides deterministic synthetic Coinbase transactions and balances
-// for M3 testing and local development (never accesses real Coinbase endpoints or private data).
+// for testing and local development (never accesses real Coinbase endpoints or private data).
 type SyntheticFixtureClient struct {
 	Transactions []ExternalTransaction
 	Balances     []ExternalBalance
@@ -132,6 +179,7 @@ func NewDefaultSyntheticClient() *SyntheticFixtureClient {
 		Transactions: []ExternalTransaction{
 			{
 				ExternalID:    "CB-SYN-2026-REC-001",
+				IDKind:        IDKindAuthoritative,
 				Kind:          KindRecurringBuy,
 				Status:        TxStatusCompleted,
 				TradeDate:     "2026-11-25",
@@ -148,6 +196,7 @@ func NewDefaultSyntheticClient() *SyntheticFixtureClient {
 			},
 			{
 				ExternalID:      "CB-SYN-2026-SWAP-001",
+				IDKind:          IDKindAuthoritative,
 				Kind:            KindSwap,
 				Status:          TxStatusCompleted,
 				TradeDate:       "2026-12-03",
@@ -170,6 +219,7 @@ func NewDefaultSyntheticClient() *SyntheticFixtureClient {
 			},
 			{
 				ExternalID:    "CB-SYN-2026-STAKE-001",
+				IDKind:        IDKindAuthoritative,
 				Kind:          KindStakingReward,
 				Status:        TxStatusCompleted,
 				TradeDate:     "2026-12-08",
@@ -186,6 +236,7 @@ func NewDefaultSyntheticClient() *SyntheticFixtureClient {
 			},
 			{
 				ExternalID:    "CB-SYN-2026-PEND-001",
+				IDKind:        IDKindAuthoritative,
 				Kind:          KindTransferIn,
 				Status:        TxStatusPending,
 				TradeDate:     "2026-12-11",
@@ -217,22 +268,74 @@ func (c *SyntheticFixtureClient) ProviderName() string { return "COINBASE_SYNTHE
 func (c *SyntheticFixtureClient) IsConfigured() bool   { return true }
 func (c *SyntheticFixtureClient) IsSynthetic() bool    { return true }
 
+// FetchTransactions normalizes timestamps to UTC, uses an inclusive >= cursor boundary (K42)
+// so identical-timestamp ties and timezone offsets are never dropped, and sorts deterministically
+// by (observedAtUTC, externalID).
 func (c *SyntheticFixtureClient) FetchTransactions(_ context.Context, cursorFrom string) ([]ExternalTransaction, string, error) {
-	out := make([]ExternalTransaction, 0, len(c.Transactions))
-	nextCursor := cursorFrom
-	for _, tx := range c.Transactions {
-		if cursorFrom != "" && tx.ObservedAt <= cursorFrom && tx.Status != TxStatusPending {
+	var hasCursor bool
+	var cursorTime time.Time
+	var cursorNorm string
+	if strings.TrimSpace(cursorFrom) != "" {
+		t, norm, err := NormalizeTimestampUTC(cursorFrom)
+		if err != nil {
+			return nil, "", err
+		}
+		hasCursor = true
+		cursorTime = t
+		cursorNorm = norm
+	}
+
+	type sortableTx struct {
+		tx      ExternalTransaction
+		obsTime time.Time
+		obsNorm string
+		origIdx int
+	}
+
+	items := make([]sortableTx, 0, len(c.Transactions))
+	for i, tx := range c.Transactions {
+		obsTime, obsNorm, err := NormalizeTimestampUTC(tx.ObservedAt)
+		if err != nil {
+			// Pass through invalid timestamp so service pre-validation rejects it cleanly.
+			items = append(items, sortableTx{tx: tx, origIdx: i})
 			continue
 		}
-		out = append(out, tx)
-		if tx.ObservedAt > nextCursor {
-			nextCursor = tx.ObservedAt
+		if hasCursor && obsTime.Before(cursorTime) && tx.Status != TxStatusPending {
+			continue
+		}
+		items = append(items, sortableTx{
+			tx:      tx,
+			obsTime: obsTime,
+			obsNorm: obsNorm,
+			origIdx: i,
+		})
+	}
+
+	sort.SliceStable(items, func(i, j int) bool {
+		if !items[i].obsTime.Equal(items[j].obsTime) {
+			return items[i].obsTime.Before(items[j].obsTime)
+		}
+		if items[i].tx.ExternalID != items[j].tx.ExternalID {
+			return items[i].tx.ExternalID < items[j].tx.ExternalID
+		}
+		return items[i].origIdx < items[j].origIdx
+	})
+
+	out := make([]ExternalTransaction, 0, len(items))
+	var maxTime time.Time
+	var maxNorm string
+	if hasCursor {
+		maxTime = cursorTime
+		maxNorm = cursorNorm
+	}
+	for _, it := range items {
+		out = append(out, it.tx)
+		if !it.obsTime.IsZero() && (maxTime.IsZero() || it.obsTime.After(maxTime)) {
+			maxTime = it.obsTime
+			maxNorm = it.obsNorm
 		}
 	}
-	if nextCursor == "" {
-		nextCursor = c.AsOf
-	}
-	return out, nextCursor, nil
+	return out, maxNorm, nil
 }
 
 func (c *SyntheticFixtureClient) FetchBalances(_ context.Context) ([]ExternalBalance, string, error) {
@@ -258,6 +361,24 @@ type SyncRun struct {
 	ErrorMessage   *string `json:"errorMessage,omitempty"`
 	StartedAt      string  `json:"startedAt"`
 	FinishedAt     *string `json:"finishedAt,omitempty"`
+}
+
+// SyncConflict represents a persisted identity or cross-source matching conflict requiring explicit review (K04).
+type SyncConflict struct {
+	ID                  string  `json:"id"`
+	SyncRunID           *string `json:"syncRunId,omitempty"`
+	Provider            string  `json:"provider"`
+	AccountID           string  `json:"accountId"`
+	IDKind              string  `json:"idKind"`
+	ExternalID          string  `json:"externalId"`
+	ReasonCode          string  `json:"reasonCode"`
+	ReasonMessage       string  `json:"reasonMessage"`
+	PayloadHash         string  `json:"payloadHash"`
+	SemanticFingerprint string  `json:"semanticFingerprint"`
+	ExistingEventID     *string `json:"existingEventId,omitempty"`
+	Status              string  `json:"status"`
+	CreatedAt           string  `json:"createdAt"`
+	ResolvedAt          *string `json:"resolvedAt,omitempty"`
 }
 
 // ReconciliationRow represents a per-asset balance comparison between OpenPortfolio's ledger and Coinbase.
@@ -297,9 +418,10 @@ type PendingTransfer struct {
 
 // SyncResult is returned after triggering a Coinbase API sync or CSV fallback import.
 type SyncResult struct {
-	Run            SyncRun              `json:"run"`
-	Reconciliation []ReconciliationRow  `json:"reconciliation"`
-	Pending        []PendingTransfer    `json:"pendingTransfers"`
+	Run            SyncRun             `json:"run"`
+	Reconciliation []ReconciliationRow `json:"reconciliation"`
+	Pending        []PendingTransfer   `json:"pendingTransfers"`
+	Conflicts      []SyncConflict      `json:"conflicts,omitempty"`
 }
 
 // StatusResponse aggregates Coinbase integration status for GET /api/v1/integrations/coinbase.
@@ -315,4 +437,5 @@ type StatusResponse struct {
 	Runs                   []SyncRun           `json:"runs"`
 	Reconciliation         []ReconciliationRow `json:"reconciliation"`
 	PendingTransfers       []PendingTransfer   `json:"pendingTransfers"`
+	Conflicts              []SyncConflict      `json:"conflicts,omitempty"`
 }
