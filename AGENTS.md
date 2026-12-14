@@ -1,5 +1,13 @@
 # OpenPortfolio · Projektanweisungen
 
+## Betrieb und Veröffentlichung
+
+Originalbelege, Finanzdaten, Datenbankinhalte und Secrets verbleiben auf der NAS. Die lokalen Docker-Prüfungen bleiben Entwicklungstests.
+
+Die private Verwaltungs-CLI liegt außerhalb dieses Repositories. SSH-Schlüssel, Hostschlüssel und Zugangsparameter bleiben ausschließlich in der lokalen Betreiberkonfiguration.
+
+
+
 ## Ziel und Architektur
 
 OpenPortfolio ist eine selbst gehostete persönliche Single-User-PWA für Flatex und Coinbase. Sie zeigt Konten separat und konsolidiert, historische EUR-Bewertungen, Brutto- und Nettovermögen sowie den Wertpapierkredit mit konfigurierter Beleihung und Stressrechnung.
