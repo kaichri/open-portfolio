@@ -329,7 +329,7 @@ func (s *Service) postEventTx(ctx context.Context, tx *sql.Tx, in PostEventInput
 
 	// Deterministically rebuild FIFO cost basis lots inside the same atomic transaction
 	// unless caller defers rebuild until after a paired Storno+Ersatz sequence completes.
-	if rebuildFIFO && (in.EventType == EventBuy || in.EventType == EventSell || in.EventType == EventReversal) {
+	if rebuildFIFO && len(affectedFIFO) > 0 {
 		for k := range affectedFIFO {
 			if err := costbasis.RebuildAccountInstrumentTx(ctx, tx, k.accountID, k.instrumentID); err != nil {
 				return Event{}, err
@@ -1137,8 +1137,9 @@ func normalizeAndValidateLegs(eventType EventType, in []LegInput) ([]LegInput, e
 		}
 
 	case EventDividend:
-		if !hasGrossIncome || !hasCash {
-			return nil, domain.ValidationError("DIVIDEND_REQUIRES_GROSS_AND_CASH", "DIVIDEND requires GROSS_INCOME and CASH legs")
+		// Cash dividends require GROSS_INCOME + CASH; crypto staking rewards require GROSS_INCOME + positive POSITION.
+		if !hasGrossIncome || (!hasCash && !hasPosition) {
+			return nil, domain.ValidationError("DIVIDEND_REQUIRES_GROSS_AND_SETTLEMENT", "DIVIDEND requires GROSS_INCOME and either CASH or POSITION leg")
 		}
 		net, err := grossIncome.Sub(taxes)
 		if err != nil {
@@ -1148,10 +1149,62 @@ func normalizeAndValidateLegs(eventType EventType, in []LegInput) ([]LegInput, e
 		if err != nil {
 			return nil, err
 		}
-		if !net.Equal(cashSum) {
+		if hasCash {
+			if !net.Equal(cashSum) {
+				return nil, domain.ValidationError("SETTLEMENT_MISMATCH",
+					fmt.Sprintf("DIVIDEND cash leg %s does not match (gross %s - taxes %s - fees %s) = %s",
+						cashSum.CanonicalString(), grossIncome.CanonicalString(), taxes.CanonicalString(), fees.CanonicalString(), net.CanonicalString()))
+			}
+		} else {
+			if !posQty.IsPositive() {
+				return nil, domain.ValidationError("STAKING_REWARD_REQUIRES_POSITIVE_QTY", "crypto staking reward position quantity must be positive")
+			}
+			if !net.Equal(posGross) {
+				return nil, domain.ValidationError("SETTLEMENT_MISMATCH",
+					fmt.Sprintf("STAKING_REWARD position value %s does not match (gross %s - taxes %s - fees %s) = %s",
+						posGross.CanonicalString(), grossIncome.CanonicalString(), taxes.CanonicalString(), fees.CanonicalString(), net.CanonicalString()))
+			}
+		}
+
+	case EventCryptoSwap:
+		var negCount, posCount int
+		disposeGross := money.Zero()
+		acquireGross := money.Zero()
+		for _, nl := range out {
+			if nl.LegRole != LegPosition || nl.Quantity == nil {
+				continue
+			}
+			q, err := money.Parse(*nl.Quantity)
+			if err != nil {
+				return nil, err
+			}
+			a, err := money.Parse(nl.Amount)
+			if err != nil {
+				return nil, err
+			}
+			if q.IsNegative() {
+				negCount++
+				disposeGross, _ = disposeGross.Add(a.Abs())
+			} else if q.IsPositive() {
+				posCount++
+				acquireGross, _ = acquireGross.Add(a.Abs())
+			}
+		}
+		if negCount != 1 || posCount != 1 {
+			return nil, domain.ValidationError("CRYPTO_SWAP_REQUIRES_TWO_POSITIONS", "CRYPTO_SWAP requires exactly one outgoing (negative qty) and one incoming (positive qty) POSITION leg")
+		}
+		expectedAcquire, err := disposeGross.Sub(fees)
+		if err != nil {
+			return nil, err
+		}
+		expectedAcquire, err = expectedAcquire.Sub(taxes)
+		if err != nil {
+			return nil, err
+		}
+		if !expectedAcquire.Equal(acquireGross) {
 			return nil, domain.ValidationError("SETTLEMENT_MISMATCH",
-				fmt.Sprintf("DIVIDEND cash leg %s does not match (gross %s - taxes %s - fees %s) = %s",
-					cashSum.CanonicalString(), grossIncome.CanonicalString(), taxes.CanonicalString(), fees.CanonicalString(), net.CanonicalString()))
+				fmt.Sprintf("CRYPTO_SWAP acquired value %s does not match (disposal %s - fees %s - taxes %s) = %s",
+					acquireGross.CanonicalString(), disposeGross.CanonicalString(), fees.CanonicalString(), taxes.CanonicalString(), expectedAcquire.CanonicalString()))
 		}
 
 	case EventCreditDraw, EventCreditRepay:

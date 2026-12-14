@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"dev.openportfolio/app/internal/account"
+	"dev.openportfolio/app/internal/coinbase"
 	"dev.openportfolio/app/internal/db"
 	"dev.openportfolio/app/internal/imports"
 	"dev.openportfolio/app/internal/ledger"
@@ -408,6 +409,57 @@ func SeedSyntheticPortfolio(ctx context.Context, store *db.Store, extractor impo
 			{Filename: "parqet-synthetic-example.csv", ContentType: "text/csv", Content: []byte(parqetCSV)},
 		},
 	}); err != nil {
+		return err
+	}
+
+	// M3: Seed 2 default custom saved views (separate from Gesamt / Flatex AT / Coinbase)
+	if _, err := acctSvc.CreateSavedView(ctx, account.CreateSavedViewInput{
+		Name:       "Nur Wertpapiere (Flatex)",
+		AccountIDs: []string{flatexDepot.ID},
+	}); err != nil {
+		return err
+	}
+	if _, err := acctSvc.CreateSavedView(ctx, account.CreateSavedViewInput{
+		Name:       "Liquidität & Krypto",
+		AccountIDs: []string{flatexCash.ID, coinbaseCrypto.ID, coinbaseCash.ID},
+	}); err != nil {
+		return err
+	}
+
+	// M3: Seed historical Parqet cutover policies (format_verified stays false -> IN-02)
+	if _, err := impSvc.UpsertCutoverPolicy(ctx, imports.UpsertCutoverPolicyInput{
+		PolicyKey:        "PARQET_TO_FLATEX",
+		HistoricalSource: imports.SourceParqetSyntheticExample,
+		PrimarySource:    imports.SourceFlatexPDF,
+		TargetAccountID:  &flatexDepot.ID,
+		CutoverDate:      "2025-01-01",
+		Notes:            "Historische Parqet-Übernahme bis 31.12.2024; ab 01.01.2025 sind Flatex-AT-PDFs alleinige Primärquelle.",
+	}); err != nil {
+		return err
+	}
+	if _, err := impSvc.UpsertCutoverPolicy(ctx, imports.UpsertCutoverPolicyInput{
+		PolicyKey:        "PARQET_TO_COINBASE",
+		HistoricalSource: imports.SourceParqetSyntheticExample,
+		PrimarySource:    coinbase.ProviderAPI,
+		TargetAccountID:  &coinbaseCrypto.ID,
+		CutoverDate:      "2025-06-01",
+		Notes:            "Ab 01.06.2025 synchronisiert der lesende Coinbase-Adapter (inkl. CSV-Fallback) alle Krypto-Vorgänge.",
+	}); err != nil {
+		return err
+	}
+
+	// M3: Seed an initial matched balance reconciliation snapshot for the base synthetic Coinbase holdings
+	// (without changing the canonical M2 net worth of 110.000,00 EUR before user triggers live M3 sync!).
+	baseCBClient := &coinbase.SyntheticFixtureClient{
+		AsOf: "2026-12-11T09:00:00Z",
+		Balances: []coinbase.ExternalBalance{
+			{AssetSymbol: "BTC", AssetName: "Bitcoin (BTC)", CryptoNetwork: "BITCOIN", Quantity: "0.24501875", AsOf: "2026-12-11T09:00:00Z"},
+			{AssetSymbol: "ETH", AssetName: "Ethereum (ETH)", CryptoNetwork: "ETHEREUM", Quantity: "2.50000000", AsOf: "2026-12-11T09:00:00Z"},
+			{AssetSymbol: "EUR", AssetName: "Coinbase EUR Cash", IsCash: true, Quantity: "5000.00", AsOf: "2026-12-11T09:00:00Z"},
+		},
+	}
+	baseCBSvc := coinbase.NewService(store, acctSvc, ledgerSvc, mdSvc, baseCBClient)
+	if _, err := baseCBSvc.ReconcileBalances(ctx, ""); err != nil {
 		return err
 	}
 

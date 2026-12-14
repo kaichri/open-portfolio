@@ -19,8 +19,12 @@ function eventLabel(ev: ActivityDTO): string {
       return ev.revisionNumber > 1 ? 'KORREKTUR (KAUF)' : 'KAUF';
     case 'SELL':
       return 'VERKAUF';
-    case 'DIVIDEND':
-      return 'DIVIDENDE';
+    case 'DIVIDEND': {
+      const isStaking = ev.legs.some((l) => l.subtype === 'STAKING_REWARD');
+      return isStaking ? 'STAKING' : 'DIVIDENDE';
+    }
+    case 'CRYPTO_SWAP':
+      return 'SWAP';
     case 'TRANSFER_IN':
     case 'TRANSFER_OUT':
     case 'TRANSFER':
@@ -117,7 +121,8 @@ export function ActivityPage({ scope }: { scope: PortfolioScope }) {
             <option value="ALL">Alle Typen</option>
             <option value="BUY">Kauf</option>
             <option value="SELL">Verkauf</option>
-            <option value="DIVIDEND">Dividende</option>
+            <option value="DIVIDEND">Dividende / Staking</option>
+            <option value="CRYPTO_SWAP">Krypto-Swap</option>
             <option value="TRANSFER">Transfer</option>
             <option value="CREDIT">Kredit</option>
             <option value="REVERSAL">Storno</option>
@@ -151,7 +156,7 @@ export function ActivityPage({ scope }: { scope: PortfolioScope }) {
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--op-divider)] bg-[var(--op-surface-subtle)]/50 px-4 py-2.5">
                 <h2 className="text-[14px] font-semibold">{g.label}</h2>
                 <span className="text-[12.5px] text-[var(--op-muted)] tabular-nums">
-                  {g.items.length} Buchungen · Cash-Summe (aktiv):{' '}
+                  {g.items.length} {g.items.length === 1 ? 'Buchung' : 'Buchungen'} · Cash-Summe (aktiv):{' '}
                   <strong className="text-[var(--op-text)]">{formatEUR(g.netSum, { signed: true })}</strong>
                 </span>
               </div>

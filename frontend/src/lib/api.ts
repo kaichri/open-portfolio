@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
-export type PortfolioScope = 'all' | 'flatex' | 'coinbase';
+export type PortfolioScope = 'all' | 'flatex' | 'coinbase' | `view:${string}`;
 export type TimeRange = '1M' | '3M' | 'YTD' | '1J' | 'MAX';
 export type QuoteQuality = 'CURRENT' | 'STALE' | 'MISSING';
 
@@ -42,6 +42,9 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       // keep default
     }
     throw new ApiProblemError(res.status, code, detail, requestId);
+  }
+  if (res.status === 204) {
+    return undefined as T;
   }
   return (await res.json()) as T;
 }
@@ -474,6 +477,232 @@ export function useUploadImportBatch() {
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['imports'] });
+      void qc.invalidateQueries({ queryKey: ['migration-plan'] });
+    },
+  });
+}
+
+// --- M3: Saved Custom Portfolio Views ---
+
+export interface SavedViewDTO {
+  id: string;
+  name: string;
+  filterJson?: string | null;
+  accountIds: string[];
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function useSavedViews() {
+  return useQuery({
+    queryKey: ['views'],
+    queryFn: () => apiFetch<{ items: SavedViewDTO[] }>('/api/v1/views'),
+  });
+}
+
+export function useCreateSavedView() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { name: string; accountIds: string[] }) =>
+      apiFetch<SavedViewDTO>('/api/v1/views', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['views'] });
+    },
+  });
+}
+
+export function useDeleteSavedView() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      apiFetch<void>(`/api/v1/views/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['views'] });
+    },
+  });
+}
+
+// --- M3: Coinbase Read-Only Integration, CSV Fallback & Per-Asset Balance Reconciliation ---
+
+export interface SyncRunDTO {
+  id: string;
+  provider: string;
+  mode: string;
+  status: string;
+  cursorFrom?: string | null;
+  cursorTo?: string | null;
+  coverageStart?: string | null;
+  coverageEnd?: string | null;
+  itemsSeen: number;
+  itemsImported: number;
+  itemsDuplicate: number;
+  itemsPending: number;
+  itemsConflict: number;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  startedAt: string;
+  finishedAt?: string | null;
+}
+
+export interface ReconciliationRowDTO {
+  id: string;
+  syncRunId?: string | null;
+  accountId: string;
+  instrumentId?: string | null;
+  assetSymbol: string;
+  asOf: string;
+  ledgerQuantity: string;
+  externalQuantity: string;
+  pendingQuantity: string;
+  deltaQuantity: string;
+  status: 'MATCHED' | 'PENDING_TRANSFER' | 'DISCREPANCY';
+  note?: string;
+  createdAt: string;
+}
+
+export interface PendingTransferDTO {
+  id: string;
+  provider: string;
+  externalReference: string;
+  accountId: string;
+  instrumentId?: string | null;
+  assetSymbol: string;
+  direction: 'IN' | 'OUT';
+  quantity: string;
+  estimatedEur?: string | null;
+  observedAt: string;
+  status: string;
+  note?: string;
+  updatedAt: string;
+}
+
+export interface CoinbaseStatusDTO {
+  providerName: string;
+  readOnly: boolean;
+  apiConfigured: boolean;
+  syntheticMode: boolean;
+  csvFallbackReady: boolean;
+  lastCursor?: string | null;
+  latestRun?: SyncRunDTO | null;
+  runs: SyncRunDTO[];
+  reconciliation: ReconciliationRowDTO[];
+  pendingTransfers: PendingTransferDTO[];
+}
+
+export interface SyncResultDTO {
+  run: SyncRunDTO;
+  reconciliation: ReconciliationRowDTO[];
+  pendingTransfers: PendingTransferDTO[];
+}
+
+export function useCoinbaseStatus() {
+  return useQuery({
+    queryKey: ['coinbase-status'],
+    queryFn: () => apiFetch<CoinbaseStatusDTO>('/api/v1/integrations/coinbase'),
+  });
+}
+
+export function useTriggerCoinbaseSync() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (mode: 'INCREMENTAL' | 'BACKFILL' | 'RECONCILE') =>
+      apiFetch<SyncResultDTO>('/api/v1/integrations/coinbase/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      }),
+    onSuccess: () => {
+      void qc.invalidateQueries();
+    },
+  });
+}
+
+export function useImportCoinbaseCSV() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (file: File) => {
+      const fd = new FormData();
+      fd.set('file', file);
+      return apiFetch<SyncResultDTO>('/api/v1/integrations/coinbase/csv-import', {
+        method: 'POST',
+        body: fd,
+      });
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries();
+    },
+  });
+}
+
+// --- M3: Historical Parqet Migration & Cutover Strategy ---
+
+export interface CutoverPolicyDTO {
+  id: string;
+  policyKey: string;
+  historicalSource: string;
+  primarySource: string;
+  targetAccountId?: string | null;
+  cutoverDate: string;
+  formatVerified: boolean;
+  notes?: string;
+  updatedAt: string;
+}
+
+export interface SourceCoverageDTO {
+  sourceType: string;
+  eventCount: number;
+  earliestDate?: string | null;
+  latestDate?: string | null;
+}
+
+export interface MigrationChecklistItemDTO {
+  id: string;
+  title: string;
+  status: 'READY' | 'BLOCKED_EXTERNAL' | 'ACTION_REQUIRED';
+  detail: string;
+}
+
+export interface MigrationPlanDTO {
+  parqetFormatVerified: boolean;
+  parqetParserProfile: string;
+  unresolvedConflicts: number;
+  policies: CutoverPolicyDTO[];
+  sourceCoverage: SourceCoverageDTO[];
+  checklist: MigrationChecklistItemDTO[];
+}
+
+export function useMigrationPlan() {
+  return useQuery({
+    queryKey: ['migration-plan'],
+    queryFn: () => apiFetch<MigrationPlanDTO>('/api/v1/imports/migration/plan'),
+  });
+}
+
+export function useUpsertCutoverPolicy() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: {
+      policyKey: string;
+      historicalSource: string;
+      primarySource: string;
+      targetAccountId?: string | null;
+      cutoverDate: string;
+      notes?: string;
+    }) =>
+      apiFetch<CutoverPolicyDTO>('/api/v1/imports/migration/policies', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['migration-plan'] });
     },
   });
 }

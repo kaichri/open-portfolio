@@ -148,15 +148,27 @@ func (s *Service) CreatePreviewBatch(ctx context.Context, in CreateBatchInput) (
 	batchID := uuid.NewString()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	parserVer := ParserVersionFlatexSynthetic
+	cutoverDate := in.CutoverDate
 	if in.SourceType == SourceParqetSyntheticExample {
 		parserVer = ParserVersionParqetSynthetic
+		if cutoverDate == nil || strings.TrimSpace(*cutoverDate) == "" {
+			var policyCutover string
+			if err := s.store.ReadDB().QueryRowContext(ctx, `
+				SELECT cutover_date FROM source_cutover_policies
+				WHERE target_account_id = ? AND historical_source = ?
+				ORDER BY updated_at DESC LIMIT 1
+			`, in.TargetAccountID, SourceParqetSyntheticExample).Scan(&policyCutover); err == nil && policyCutover != "" {
+				c := policyCutover
+				cutoverDate = &c
+			}
+		}
 	}
 
 	err := s.store.WithWriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO import_batches (id, source_type, target_account_id, cash_account_id, status, cutover_date, version, created_at, updated_at)
 			VALUES (?, ?, ?, ?, 'PREVIEW_READY', ?, 0, ?, ?)
-		`, batchID, in.SourceType, in.TargetAccountID, cashAcctID, in.CutoverDate, now, now); err != nil {
+		`, batchID, in.SourceType, in.TargetAccountID, cashAcctID, cutoverDate, now, now); err != nil {
 			return err
 		}
 
@@ -276,10 +288,10 @@ func (s *Service) CreatePreviewBatch(ctx context.Context, in CreateBatchInput) (
 					}
 
 					// Historical cutover check (for Parqet synthetic historical export)
-					if status == "READY" && in.CutoverDate != nil && *in.CutoverDate != "" && rec.TradeDate > *in.CutoverDate {
+					if status == "READY" && cutoverDate != nil && *cutoverDate != "" && rec.TradeDate > *cutoverDate {
 						status = "CONFLICT_REVIEW"
 						reasonCode = "AFTER_CUTOVER_DATE"
-						reasonMsg = fmt.Sprintf("Trade date %s is after historical cutover date %s; explicit decision required", rec.TradeDate, *in.CutoverDate)
+						reasonMsg = fmt.Sprintf("Trade date %s is after historical cutover date %s; explicit decision required", rec.TradeDate, *cutoverDate)
 					}
 
 					if rec.ExternalReference != "" {

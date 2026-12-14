@@ -404,7 +404,15 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
               </>
             ) : (
               <div className="mt-4 rounded-[6px] bg-[var(--op-surface-subtle)] p-3 text-[12.5px] text-[var(--op-muted)]">
-                Im Kontext <strong>Coinbase</strong> bestehen keine Wertpapierkredite. Coinbase-Bestände und Coinbase-Cash sind vertraglich und datenbankseitig von Flatex-Sicherheiten ausgeschlossen.
+                {scope === 'coinbase' ? (
+                  <>
+                    Im Kontext <strong>Coinbase</strong> bestehen keine Wertpapierkredite. Coinbase-Bestände und Coinbase-Cash sind vertraglich und datenbankseitig von Flatex-Sicherheiten ausgeschlossen.
+                  </>
+                ) : (
+                  <>
+                    In dieser benutzerdefinierten Ansicht ist kein Flatex-Wertpapierkreditkonto enthalten. Flatex-Sicherheiten und Kreditpuffer bleiben im Kontext <strong>Gesamt</strong> oder <strong>Flatex AT</strong> sichtbar.
+                  </>
+                )}
               </div>
             )}
           </div>

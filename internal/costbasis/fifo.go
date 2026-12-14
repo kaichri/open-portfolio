@@ -97,13 +97,13 @@ func RebuildAccountInstrumentTx(ctx context.Context, tx *sql.Tx, accountID, inst
 		return fmt.Errorf("clear realized_pnl_entries: %w", err)
 	}
 
-	// Deterministic chronological order over active (non-reversed) events.
+	// Deterministic chronological order over active (non-reversed) position-affecting events.
 	rows, err := tx.QueryContext(ctx, `
 		SELECT e.id, e.event_type, e.trade_date, l.quantity, l.amount
 		FROM ledger_events e
 		JOIN ledger_legs l ON l.event_id = e.id
 		WHERE e.status = 'POSTED'
-		  AND e.event_type IN ('BUY', 'SELL')
+		  AND e.event_type IN ('BUY', 'SELL', 'CRYPTO_SWAP', 'DIVIDEND', 'TRANSFER_IN', 'TRANSFER_OUT')
 		  AND l.leg_role = 'POSITION'
 		  AND l.account_id = ?
 		  AND l.instrument_id = ?
@@ -179,17 +179,32 @@ func RebuildAccountInstrumentTx(ctx context.Context, tx *sql.Tx, accountID, inst
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
 	for _, ev := range events {
-		switch ev.eventType {
-		case "BUY":
+		effective := ev.eventType
+		if ev.eventType == "CRYPTO_SWAP" {
+			if ev.qty.IsPositive() {
+				effective = "SWAP_ACQUIRE"
+			} else {
+				effective = "SWAP_DISPOSE"
+			}
+		}
+
+		switch effective {
+		case "BUY", "DIVIDEND", "SWAP_ACQUIRE", "TRANSFER_IN":
 			if !ev.qty.IsPositive() {
-				return domain.ValidationError("INVALID_BUY_QTY", "BUY position quantity must be positive")
+				return domain.ValidationError("INVALID_ACQUIRE_QTY", "acquiring position quantity must be positive")
 			}
-			// Acquisition cost includes acquisition fees (M0 contract).
-			totalCost, err := ev.grossEUR.Add(ev.feesEUR)
-			if err != nil {
-				return err
+			// Acquisition cost:
+			// - BUY adds acquisition fees (M0 contract).
+			// - SWAP_ACQUIRE / DIVIDEND (staking reward) / TRANSFER_IN use exact fair/net EUR value without double-counting swap disposal fees.
+			totalCost := ev.grossEUR
+			if effective == "BUY" {
+				var err error
+				totalCost, err = ev.grossEUR.Add(ev.feesEUR)
+				if err != nil {
+					return err
+				}
 			}
-			totalCost, err = totalCost.Quantize(money.ScaleAmount)
+			totalCost, err := totalCost.Quantize(money.ScaleAmount)
 			if err != nil {
 				return err
 			}
@@ -212,10 +227,10 @@ func RebuildAccountInstrumentTx(ctx context.Context, tx *sql.Tx, accountID, inst
 				unitCost:     unitCost,
 			})
 
-		case "SELL":
+		case "SELL", "SWAP_DISPOSE", "TRANSFER_OUT":
 			sellQty := ev.qty.Abs()
 			if !sellQty.IsPositive() {
-				return domain.ValidationError("INVALID_SELL_QTY", "SELL position quantity must be non-zero")
+				return domain.ValidationError("INVALID_SELL_QTY", "SELL/disposal position quantity must be non-zero")
 			}
 			toConsume := sellQty
 			consumedCost := money.Zero()
@@ -269,7 +284,12 @@ func RebuildAccountInstrumentTx(ctx context.Context, tx *sql.Tx, accountID, inst
 
 			if !toConsume.IsZero() {
 				return domain.ValidationError("INSUFFICIENT_POSITION_FOR_SELL",
-					fmt.Sprintf("cannot sell %s units: short by %s units", sellQty.CanonicalString(), toConsume.CanonicalString()))
+					fmt.Sprintf("cannot dispose %s units: short by %s units", sellQty.CanonicalString(), toConsume.CanonicalString()))
+			}
+
+			if effective == "TRANSFER_OUT" {
+				// Pure self-transfer reduces lots without creating a realized gain/loss entry.
+				continue
 			}
 
 			// Net proceeds before personal tax = gross - disposal fees.

@@ -16,6 +16,7 @@ import { AllocationPage } from '@/pages/AllocationPage';
 import { ActivityPage } from '@/pages/ActivityPage';
 import { IncomePage } from '@/pages/IncomePage';
 import { ImportsPage } from '@/pages/ImportsPage';
+import { IntegrationsPage } from '@/pages/IntegrationsPage';
 import { FinancingPage } from '@/pages/FinancingPage';
 
 interface GlobalSearch {
@@ -25,6 +26,9 @@ interface GlobalSearch {
 
 function validateScope(raw: unknown): PortfolioScope {
   if (raw === 'flatex' || raw === 'coinbase' || raw === 'all') return raw;
+  if (typeof raw === 'string' && raw.startsWith('view:') && raw.length > 5) {
+    return raw as PortfolioScope;
+  }
   return 'all';
 }
 
@@ -124,6 +128,15 @@ const importsRoute = createRoute({
   },
 });
 
+const integrationsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/integrations',
+  component: function IntegrationsRouteComponent() {
+    const { scope } = useSearch({ from: rootRoute.id });
+    return <IntegrationsPage scope={scope} />;
+  },
+});
+
 const financingRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/financing',
@@ -142,6 +155,7 @@ const routeTree = rootRoute.addChildren([
   activityRoute,
   incomeRoute,
   importsRoute,
+  integrationsRoute,
   financingRoute,
 ]);
 

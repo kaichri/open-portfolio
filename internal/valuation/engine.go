@@ -229,7 +229,32 @@ func (e *Engine) resolveScope(ctx context.Context, rawScope string) (scopeFilter
 			}
 		}
 	default:
-		return scopeFilter{}, domain.ValidationError("INVALID_SCOPE", "scope must be all, flatex, or coinbase")
+		if strings.HasPrefix(sc, "view:") {
+			viewID := strings.TrimSpace(rawScope)[5:]
+			sv, err := e.accounts.GetSavedView(ctx, viewID)
+			if err != nil {
+				return scopeFilter{}, err
+			}
+			sf.key = "view:" + sv.ID
+			sf.label = sv.Name
+			acctByID := make(map[string]account.Account, len(allAccts))
+			for _, a := range allAccts {
+				acctByID[a.ID] = a
+			}
+			seen := map[string]bool{}
+			for _, aid := range sv.AccountIDs {
+				if seen[aid] {
+					continue
+				}
+				if a, ok := acctByID[aid]; ok {
+					seen[aid] = true
+					sf.accounts = append(sf.accounts, a)
+				}
+			}
+			sf.subtitle = fmt.Sprintf("%d Konten · Benutzerdefinierte Ansicht", len(sf.accounts))
+		} else {
+			return scopeFilter{}, domain.ValidationError("INVALID_SCOPE", "scope must be all, flatex, coinbase, or view:<id>")
+		}
 	}
 	for _, a := range sf.accounts {
 		sf.accountSet[a.ID] = a
@@ -330,6 +355,13 @@ func (e *Engine) EvaluatePositions(ctx context.Context, rawScope, asOfDate strin
 				qtyByPos[k], err = cur.Add(q)
 				if err != nil {
 					return nil, SummaryResponse{}, err
+				}
+				// Crypto staking rewards are booked as DIVIDEND with a positive POSITION leg (no cash leg).
+				if statusStr == "POSTED" && ledger.EventType(evTypeStr) == ledger.EventDividend && ccy == "EUR" && q.IsPositive() {
+					divNetTotal, err = divNetTotal.Add(amt.Abs())
+					if err != nil {
+						return nil, SummaryResponse{}, err
+					}
 				}
 			}
 		case ledger.LegCash:
@@ -832,6 +864,12 @@ func (e *Engine) computeCreditSummary(ctx context.Context, sf scopeFilter, asOfD
 	}
 	if err != nil {
 		return zero, err
+	}
+	// If this is a custom view that does not include the Flatex credit account, do not include credit.
+	if strings.HasPrefix(sf.key, "view:") {
+		if _, hasCredit := sf.accountSet[creditAcctID]; !hasCredit {
+			return zero, nil
+		}
 	}
 
 	limitDec, _ := money.Parse(limitStr)
@@ -1467,6 +1505,10 @@ func (e *Engine) GetIncome(ctx context.Context, rawScope string) (IncomeResponse
 		case ledger.LegCash:
 			agg.net, _ = agg.net.Add(d)
 			agg.months[m], _ = agg.months[m].Add(d)
+		case ledger.LegPosition:
+			// Crypto staking rewards settled in crypto (EUR fair value on reward date)
+			agg.net, _ = agg.net.Add(d.Abs())
+			agg.months[m], _ = agg.months[m].Add(d.Abs())
 		}
 	}
 	if err := rows.Err(); err != nil {

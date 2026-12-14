@@ -14,6 +14,7 @@ import (
 
 	"dev.openportfolio/app/internal/account"
 	"dev.openportfolio/app/internal/backup"
+	"dev.openportfolio/app/internal/coinbase"
 	"dev.openportfolio/app/internal/costbasis"
 	"dev.openportfolio/app/internal/db"
 	"dev.openportfolio/app/internal/domain"
@@ -26,11 +27,13 @@ import (
 )
 
 type Config struct {
-	Environment string // "production" (default, fail-closed) or "development"
-	AuthToken   string // Required in production; when set, all /api/v1/* calls require Authorization: Bearer <token>
-	BackupDir   string
-	ReceiptsDir string
-	Timezone    string
+	Environment    string // "production" (default, fail-closed) or "development"
+	AuthToken      string // Required in production; when set, all /api/v1/* calls require Authorization: Bearer <token>
+	BackupDir      string
+	ReceiptsDir    string
+	Timezone       string
+	SyntheticMode  bool // Only honored in development mode for opt-in synthetic Coinbase fixture client
+	CoinbaseClient coinbase.ReadOnlyClient
 }
 
 type Server struct {
@@ -42,6 +45,7 @@ type Server struct {
 	marketdata *marketdata.Service
 	valuation  *valuation.Engine
 	imports    *imports.Service
+	coinbase   *coinbase.Service
 	extractor  imports.PdfTextExtractor
 	handler    http.Handler
 }
@@ -64,6 +68,15 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 	mdSvc := marketdata.NewService(store)
 	valEng := valuation.NewEngine(store, acctSvc, ledgerSvc, cbSvc, mdSvc)
 	impSvc := imports.NewService(store, acctSvc, ledgerSvc, extractor)
+	cbClient := cfg.CoinbaseClient
+	if cbClient == nil {
+		if env == "development" && cfg.SyntheticMode {
+			cbClient = coinbase.NewDefaultSyntheticClient()
+		} else {
+			cbClient = coinbase.NewReadOnlyHTTPClient("", "")
+		}
+	}
+	cbSyncSvc := coinbase.NewService(store, acctSvc, ledgerSvc, mdSvc, cbClient)
 
 	s := &Server{
 		cfg:        cfg,
@@ -74,18 +87,21 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 		marketdata: mdSvc,
 		valuation:  valEng,
 		imports:    impSvc,
+		coinbase:   cbSyncSvc,
 		extractor:  extractor,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 
-	// Portfolios & Views
+	// Portfolios & Saved Views (separate, consolidated & custom)
 	mux.HandleFunc("GET /api/v1/portfolios", s.handleListPortfolios)
 	mux.HandleFunc("POST /api/v1/portfolios", s.handleCreatePortfolio)
 	mux.HandleFunc("PATCH /api/v1/portfolios/{id}", s.handleUpdatePortfolio)
 	mux.HandleFunc("GET /api/v1/views", s.handleListViews)
 	mux.HandleFunc("POST /api/v1/views", s.handleCreateView)
+	mux.HandleFunc("PUT /api/v1/views/{id}", s.handleUpdateView)
+	mux.HandleFunc("DELETE /api/v1/views/{id}", s.handleDeleteView)
 
 	// Accounts, Instruments & Credit Facilities
 	mux.HandleFunc("GET /api/v1/accounts", s.handleListAccounts)
@@ -115,11 +131,19 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 	mux.HandleFunc("POST /api/v1/market-data/fx", s.handleUpsertFX)
 	mux.HandleFunc("GET /api/v1/costs", s.handleGetCosts)
 
-	// Two-phase Imports (Preview -> Atomic Commit)
+	// Two-phase Imports & Historical Parqet Migration Preparation
 	mux.HandleFunc("GET /api/v1/imports", s.handleListImports)
 	mux.HandleFunc("POST /api/v1/imports", s.handleCreateImport)
+	mux.HandleFunc("GET /api/v1/imports/migration/plan", s.handleGetMigrationPlan)
+	mux.HandleFunc("PUT /api/v1/imports/migration/policies", s.handleUpsertCutoverPolicy)
 	mux.HandleFunc("GET /api/v1/imports/{batchId}", s.handleGetImport)
 	mux.HandleFunc("POST /api/v1/imports/{batchId}/commit", s.handleCommitImport)
+
+	// Coinbase Read-Only Integration, CSV Fallback & Per-Asset Balance Reconciliation (M3)
+	mux.HandleFunc("GET /api/v1/integrations/coinbase", s.handleCoinbaseStatus)
+	mux.HandleFunc("POST /api/v1/integrations/coinbase/sync", s.handleCoinbaseSync)
+	mux.HandleFunc("POST /api/v1/integrations/coinbase/reconcile", s.handleCoinbaseReconcile)
+	mux.HandleFunc("POST /api/v1/integrations/coinbase/csv-import", s.handleCoinbaseCSVImport)
 
 	// Admin Backup & Verification
 	mux.HandleFunc("POST /api/v1/admin/backups", s.handleCreateBackup)
@@ -172,7 +196,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":       "ok",
 		"service":      "openportfolio",
-		"milestone":    "M2",
+		"milestone":    "M3",
 		"pdfExtractor": s.extractor.BackendName(),
 		"timezone":     s.cfg.Timezone,
 		"timestampUtc": time.Now().UTC().Format(time.RFC3339),
@@ -249,6 +273,37 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, v)
+}
+
+func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
+	var in account.UpdateSavedViewInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	expectedVer := int64(-1)
+	if ifMatch := strings.Trim(strings.TrimSpace(r.Header.Get("If-Match")), `"`); ifMatch != "" {
+		parsed, err := strconv.ParseInt(ifMatch, 10, 64)
+		if err != nil {
+			writeDomainError(w, r, domain.ValidationError("INVALID_IF_MATCH", "If-Match must contain numeric version"))
+			return
+		}
+		expectedVer = parsed
+	}
+	v, err := s.accounts.UpdateSavedView(r.Context(), r.PathValue("id"), expectedVer, in)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) handleDeleteView(w http.ResponseWriter, r *http.Request) {
+	if err := s.accounts.DeleteSavedView(r.Context(), r.PathValue("id")); err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
@@ -351,7 +406,20 @@ func (s *Server) handleAssignCollateral(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleListActivities(w http.ResponseWriter, r *http.Request) {
 	acctID := r.URL.Query().Get("accountId")
-	scope := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
+	rawScope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	scope := strings.ToLower(rawScope)
+	var viewAcctSet map[string]bool
+	if strings.HasPrefix(scope, "view:") {
+		sv, err := s.accounts.GetSavedView(r.Context(), rawScope[5:])
+		if err != nil {
+			writeDomainError(w, r, err)
+			return
+		}
+		viewAcctSet = map[string]bool{}
+		for _, aid := range sv.AccountIDs {
+			viewAcctSet[aid] = true
+		}
+	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	items, err := s.ledger.ListActivities(r.Context(), acctID, limit)
 	if err != nil {
@@ -383,6 +451,9 @@ func (s *Server) handleListActivities(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if scope == "coinbase" && a.Provider != account.ProviderCoinbase {
+			continue
+		}
+		if viewAcctSet != nil && !viewAcctSet[ev.PrimaryAccountID] {
 			continue
 		}
 		ea := enrichedActivity{

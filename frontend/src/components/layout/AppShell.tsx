@@ -8,22 +8,41 @@ import {
   Coins,
   FileUp,
   Landmark,
+  Layers,
   LayoutDashboard,
   Menu,
   Monitor,
   Moon,
   PieChart,
+  Plus,
+  RefreshCw,
   Sun,
+  Trash2,
   X,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useTheme, type ThemeMode } from '@/lib/theme';
-import { DEFAULT_AS_OF, type PortfolioScope } from '@/lib/api';
+import {
+  DEFAULT_AS_OF,
+  useAccounts,
+  useCreateSavedView,
+  useDeleteSavedView,
+  useSavedViews,
+  type PortfolioScope,
+} from '@/lib/api';
 import { formatDateAT } from '@/lib/format';
 import { StatusBadge } from '@/components/ui/primitives';
 
 export interface NavItem {
-  to: '/overview' | '/positions' | '/activity' | '/allocation' | '/income' | '/imports' | '/financing';
+  to:
+    | '/overview'
+    | '/positions'
+    | '/activity'
+    | '/allocation'
+    | '/income'
+    | '/imports'
+    | '/integrations'
+    | '/financing';
   label: string;
   shortLabel: string;
   icon: React.ComponentType<{ className?: string }>;
@@ -38,6 +57,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/allocation', label: 'Allokation & Treemap', shortLabel: 'Allokation', icon: PieChart },
   { to: '/income', label: 'Dividenden & Erträge', shortLabel: 'Erträge', icon: Calendar },
   { to: '/imports', label: 'Importvorschau', shortLabel: 'Imports', icon: FileUp },
+  { to: '/integrations', label: 'Integrationen', shortLabel: 'Sync', icon: RefreshCw },
   { to: '/financing', label: 'Finanzierung', shortLabel: 'Finanzierung', icon: Landmark, primaryMobile: true, badge: 'Vorschau' },
 ];
 
@@ -58,9 +78,19 @@ export function AppShell({
 }) {
   const { mode, setMode } = useTheme();
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [viewModalOpen, setViewModalOpen] = useState(false);
+  const [newViewName, setNewViewName] = useState('');
+  const [selectedAcctIds, setSelectedAcctIds] = useState<string[]>([]);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
+
+  const viewsQ = useSavedViews();
+  const accountsQ = useAccounts();
+  const createViewMut = useCreateSavedView();
+  const deleteViewMut = useDeleteSavedView();
+  const savedViews = viewsQ.data?.items ?? [];
+  const allAccounts = accountsQ.data?.items ?? [];
 
   // Close drawer on route change or desktop resize
   useEffect(() => {
@@ -93,12 +123,44 @@ export function AppShell({
     };
   }, [drawerOpen]);
 
-  const scopeMeta: Record<PortfolioScope, { label: string; subtitle: string }> = {
+  const baseScopeMeta: Record<string, { label: string; subtitle: string }> = {
     all: { label: 'Gesamtvermögen', subtitle: 'Flatex AT + Coinbase konsolidiert' },
     flatex: { label: 'Flatex AT', subtitle: 'Wertpapierdepot, Cash & Kreditrahmen' },
     coinbase: { label: 'Coinbase', subtitle: 'Krypto-Bestände & EUR-Cash (keine Flatex-Sicherheit)' },
   };
-  const activeSummary = scopeMeta[scope];
+  const activeCustomView = scope.startsWith('view:')
+    ? savedViews.find((v) => `view:${v.id}` === scope)
+    : undefined;
+  const activeSummary = activeCustomView
+    ? {
+        label: activeCustomView.name,
+        subtitle: `${activeCustomView.accountIds.length} ${activeCustomView.accountIds.length === 1 ? 'Konto' : 'Konten'} · Benutzerdefinierte Ansicht`,
+      }
+    : (baseScopeMeta[scope] ?? baseScopeMeta.all);
+
+  const toggleAcctSelection = (id: string) => {
+    setSelectedAcctIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const handleCreateView = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newViewName.trim() || selectedAcctIds.length === 0) return;
+    const created = await createViewMut.mutateAsync({
+      name: newViewName.trim(),
+      accountIds: selectedAcctIds,
+    });
+    setNewViewName('');
+    setSelectedAcctIds([]);
+    setViewModalOpen(false);
+    onScopeChange(`view:${created.id}`);
+  };
+
+  const handleDeleteView = async (id: string) => {
+    await deleteViewMut.mutateAsync(id);
+    if (scope === `view:${id}`) {
+      onScopeChange('all');
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[var(--op-bg)] text-[var(--op-text)]">
@@ -143,6 +205,56 @@ export function AppShell({
                 </button>
               );
             })}
+          </div>
+
+          {/* Saved custom portfolio views */}
+          <div className="mt-2.5 border-t border-[var(--op-divider)]/60 pt-2.5">
+            <div className="mb-1 flex items-center justify-between px-1">
+              <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--op-muted)]">
+                Eigene Ansichten
+              </span>
+              <button
+                type="button"
+                onClick={() => setViewModalOpen(true)}
+                aria-label="Neu – Portfolioansicht erstellen"
+                className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--op-accent)] hover:bg-[var(--op-accent-soft)]"
+              >
+                <Plus className="h-3 w-3" aria-hidden="true" />
+                Neu
+              </button>
+            </div>
+            <div className="space-y-0.5">
+              {savedViews.map((sv) => {
+                const viewScope: PortfolioScope = `view:${sv.id}`;
+                const active = scope === viewScope;
+                return (
+                  <div key={sv.id} className="group flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => onScopeChange(viewScope)}
+                      aria-pressed={active}
+                      className={cn(
+                        'flex min-h-[32px] flex-1 items-center gap-1.5 truncate rounded-[6px] px-2 py-1 text-left text-[12px] font-medium transition-colors',
+                        active
+                          ? 'bg-[var(--op-accent-soft)] text-[var(--op-accent)]'
+                          : 'text-[var(--op-muted)] hover:bg-[var(--op-surface-subtle)] hover:text-[var(--op-text)]',
+                      )}
+                    >
+                      <Layers className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span className="truncate">{sv.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteView(sv.id)}
+                      aria-label={`Ansicht ${sv.name} löschen`}
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-[var(--op-muted)] opacity-0 transition-opacity hover:bg-[var(--op-negative-soft)] hover:text-[var(--op-negative)] focus:opacity-100 group-hover:opacity-100"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         </div>
 
@@ -323,6 +435,119 @@ export function AppShell({
           {children}
         </main>
       </div>
+
+      {/* Custom Portfolio View creation modal */}
+      <AnimatePresence>
+        {viewModalOpen && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="new-view-title"
+          >
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setViewModalOpen(false)}
+              className="fixed inset-0 bg-black/55 backdrop-blur-[1px]"
+            />
+            <motion.form
+              initial={{ opacity: 0, scale: 0.96, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              transition={{ duration: 0.16 }}
+              onSubmit={(e) => void handleCreateView(e)}
+              className="relative z-10 w-full max-w-md rounded-[12px] border border-[var(--op-divider)] bg-[var(--op-surface)] p-5 shadow-2xl"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h2 id="new-view-title" className="text-[16px] font-bold">
+                  Neue Portfolioansicht erstellen
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setViewModalOpen(false)}
+                  aria-label="Dialog schließen"
+                  className="flex h-8 w-8 items-center justify-center rounded-[6px] text-[var(--op-muted)] hover:bg-[var(--op-surface-subtle)]"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+              <p className="mt-1 text-[12.5px] text-[var(--op-muted)]">
+                Kombiniere beliebige Konten dedupliziert. Flatex-Kreditsicherheiten bleiben stets strikt auf Flatex begrenzt.
+              </p>
+
+              <div className="mt-4 space-y-3">
+                <div>
+                  <label htmlFor="custom-view-name" className="mb-1 block text-[12.5px] font-medium">
+                    Name der Ansicht
+                  </label>
+                  <input
+                    id="custom-view-name"
+                    type="text"
+                    required
+                    value={newViewName}
+                    onChange={(e) => setNewViewName(e.target.value)}
+                    placeholder="z. B. Langfrist-ETFs + Bitcoin"
+                    className="min-h-[38px] w-full rounded-[6px] border border-[var(--op-divider)] bg-[var(--op-bg)] px-3 text-[13.5px]"
+                  />
+                </div>
+
+                <div>
+                  <div className="mb-1.5 text-[12.5px] font-medium">Konten auswählen</div>
+                  <div className="max-h-64 space-y-1.5 overflow-y-auto rounded-[8px] border border-[var(--op-divider)] bg-[var(--op-bg)] p-2">
+                    {allAccounts.map((a) => {
+                      const checked = selectedAcctIds.includes(a.id);
+                      return (
+                        <label
+                          key={a.id}
+                          className="flex cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2 py-1.5 text-[13px] hover:bg-[var(--op-surface-subtle)]"
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleAcctSelection(a.id)}
+                              className="h-4 w-4 rounded accent-[var(--op-accent)]"
+                            />
+                            <span className="truncate font-medium">{a.name}</span>
+                          </span>
+                          <StatusBadge variant={a.provider === 'COINBASE' ? 'neutral' : 'accent'}>
+                            {a.provider}
+                          </StatusBadge>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {createViewMut.isError && (
+                <p role="alert" className="mt-2 text-[12.5px] text-[var(--op-negative)]">
+                  {(createViewMut.error as Error).message}
+                </p>
+              )}
+
+              <div className="mt-5 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setViewModalOpen(false)}
+                  className="min-h-[38px] rounded-[6px] border border-[var(--op-divider)] px-3.5 text-[13px] font-medium hover:bg-[var(--op-surface-subtle)]"
+                >
+                  Abbrechen
+                </button>
+                <button
+                  type="submit"
+                  disabled={!newViewName.trim() || selectedAcctIds.length === 0 || createViewMut.isPending}
+                  className="min-h-[38px] rounded-[6px] bg-[#2563EB] px-4 text-[13px] font-medium text-white transition-colors hover:bg-[#1D4ED8] disabled:opacity-45"
+                >
+                  {createViewMut.isPending ? 'Speichere…' : 'Ansicht speichern'}
+                </button>
+              </div>
+            </motion.form>
+          </div>
+        )}
+      </AnimatePresence>
 
       {/* Mobile Bottom Navigation Bar (< 768px): 4 primary targets + Mehr */}
       <nav

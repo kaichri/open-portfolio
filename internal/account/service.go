@@ -450,23 +450,139 @@ func (s *Service) ListSavedViews(ctx context.Context) ([]SavedView, error) {
 		if err := rows.Scan(&v.ID, &v.Name, &v.FilterJSON, &v.Version, &v.CreatedAt, &v.UpdatedAt); err != nil {
 			return nil, err
 		}
-		acctRows, err := s.store.ReadDB().QueryContext(ctx, `SELECT account_id FROM saved_view_accounts WHERE view_id = ? ORDER BY account_id ASC`, v.ID)
+		ids, err := s.listSavedViewAccountIDs(ctx, v.ID)
 		if err != nil {
 			return nil, err
 		}
-		v.AccountIDs = []string{}
-		for acctRows.Next() {
-			var aid string
-			if err := acctRows.Scan(&aid); err != nil {
-				acctRows.Close()
-				return nil, err
-			}
-			v.AccountIDs = append(v.AccountIDs, aid)
-		}
-		acctRows.Close()
+		v.AccountIDs = ids
 		out = append(out, v)
 	}
 	return out, rows.Err()
+}
+
+func (s *Service) GetSavedView(ctx context.Context, id string) (SavedView, error) {
+	var v SavedView
+	err := s.store.ReadDB().QueryRowContext(ctx, `
+		SELECT id, name, filter_json, version, created_at, updated_at FROM saved_views WHERE id = ?
+	`, id).Scan(&v.ID, &v.Name, &v.FilterJSON, &v.Version, &v.CreatedAt, &v.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SavedView{}, domain.NotFoundError("VIEW_NOT_FOUND", "saved portfolio view not found")
+	}
+	if err != nil {
+		return SavedView{}, err
+	}
+	ids, err := s.listSavedViewAccountIDs(ctx, v.ID)
+	if err != nil {
+		return SavedView{}, err
+	}
+	v.AccountIDs = ids
+	return v, nil
+}
+
+type UpdateSavedViewInput struct {
+	Name       *string  `json:"name,omitempty"`
+	AccountIDs []string `json:"accountIds,omitempty"`
+	FilterJSON *string  `json:"filterJson,omitempty"`
+}
+
+func (s *Service) UpdateSavedView(ctx context.Context, id string, expectedVersion int64, in UpdateSavedViewInput) (SavedView, error) {
+	var updated SavedView
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	err := s.store.WithWriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var cur SavedView
+		err := tx.QueryRowContext(ctx, `
+			SELECT id, name, filter_json, version, created_at, updated_at FROM saved_views WHERE id = ?
+		`, id).Scan(&cur.ID, &cur.Name, &cur.FilterJSON, &cur.Version, &cur.CreatedAt, &cur.UpdatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.NotFoundError("VIEW_NOT_FOUND", "saved portfolio view not found")
+		}
+		if err != nil {
+			return err
+		}
+		if expectedVersion >= 0 && cur.Version != expectedVersion {
+			return domain.PreconditionError("VERSION_MISMATCH", fmt.Sprintf("expected version %d, current version %d", expectedVersion, cur.Version))
+		}
+		if in.Name != nil {
+			trimmed := strings.TrimSpace(*in.Name)
+			if trimmed == "" {
+				return domain.ValidationError("INVALID_VIEW_NAME", "view name cannot be empty")
+			}
+			cur.Name = trimmed
+		}
+		if in.FilterJSON != nil {
+			cur.FilterJSON = in.FilterJSON
+		}
+		cur.Version++
+		cur.UpdatedAt = now
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE saved_views SET name = ?, filter_json = ?, version = ?, updated_at = ?
+			WHERE id = ?
+		`, cur.Name, cur.FilterJSON, cur.Version, cur.UpdatedAt, cur.ID); err != nil {
+			return err
+		}
+		if in.AccountIDs != nil {
+			uniqueIDs := dedupeStrings(in.AccountIDs)
+			if len(uniqueIDs) == 0 {
+				return domain.ValidationError("EMPTY_VIEW_ACCOUNTS", "a saved view must select at least one account")
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM saved_view_accounts WHERE view_id = ?`, cur.ID); err != nil {
+				return err
+			}
+			for _, aid := range uniqueIDs {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO saved_view_accounts (view_id, account_id) VALUES (?, ?)`, cur.ID, aid); err != nil {
+					return domain.ValidationError("INVALID_ACCOUNT_REFERENCE", "referenced account does not exist")
+				}
+			}
+			cur.AccountIDs = uniqueIDs
+		}
+		// Invalidate any cached valuation snapshots for this custom view scope.
+		_, _ = tx.ExecContext(ctx, `UPDATE valuation_snapshots SET valid = 0 WHERE scope_key = ? AND valid = 1`, "view:"+cur.ID)
+		updated = cur
+		return nil
+	})
+	if err != nil {
+		return SavedView{}, err
+	}
+	if updated.AccountIDs == nil {
+		ids, err := s.listSavedViewAccountIDs(ctx, updated.ID)
+		if err != nil {
+			return SavedView{}, err
+		}
+		updated.AccountIDs = ids
+	}
+	return updated, nil
+}
+
+func (s *Service) DeleteSavedView(ctx context.Context, id string) error {
+	return s.store.WithWriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM saved_views WHERE id = ?`, id)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return domain.NotFoundError("VIEW_NOT_FOUND", "saved portfolio view not found")
+		}
+		_, _ = tx.ExecContext(ctx, `UPDATE valuation_snapshots SET valid = 0 WHERE scope_key = ? AND valid = 1`, "view:"+id)
+		return nil
+	})
+}
+
+func (s *Service) listSavedViewAccountIDs(ctx context.Context, viewID string) ([]string, error) {
+	acctRows, err := s.store.ReadDB().QueryContext(ctx, `SELECT account_id FROM saved_view_accounts WHERE view_id = ? ORDER BY account_id ASC`, viewID)
+	if err != nil {
+		return nil, err
+	}
+	defer acctRows.Close()
+	ids := []string{}
+	for acctRows.Next() {
+		var aid string
+		if err := acctRows.Scan(&aid); err != nil {
+			return nil, err
+		}
+		ids = append(ids, aid)
+	}
+	return ids, acctRows.Err()
 }
 
 type CreateInstrumentInput struct {

@@ -7,8 +7,8 @@ data/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
-openportfolio
-openportfolio.exe
+/openportfolio
+/openportfolio.exe
 frontend/test-results/
 frontend/playwright-report/
 

@@ -47,6 +47,11 @@ Schreiboperationen für Kontostammdaten und fachliche Regelsätze werden beim Sp
 
 **OpenClaw Market Monitor.** Im Projektordner lag kein Code des bestehenden Monitors vor. Wiederverwendung bleibt eine Entscheidung nach Vertragsprüfung. Vorzugsweise liest ein Adapter dessen dokumentierte API oder Exporte. Ein Testuniversum aus EUR-ETF, Fremdwährungsaktie, ETC und Krypto prüft ID-Mapping, EUR-Historie, FX, Zeitstempel, Lücken, Aktualität und Nutzungsrechte. Bei funktionierender Teilabdeckung Monitor nur dafür nutzen. Ansonsten entsprechendes Quellmodul separat betreiben. OpenPortfolio speichert die zur Reproduktion verwendeten Marktdatensätze und führt keine doppelten Abrufe für denselben Feed ein.
 
+- **M3 Endpunkte (implementiert):**
+  - Benutzerdefinierte Ansichten: `GET/POST /api/v1/views`, `PUT/DELETE /api/v1/views/{id}` (adressierbar als `scope=view:<id>` auf allen Bewertungs-, Performance-, Allokations-, Ertrags- und Aktivitätsendpunkten).
+  - Coinbase Read-Only Integration & Bestandsabgleich: `GET /api/v1/integrations/coinbase`, `POST /api/v1/integrations/coinbase/sync`, `POST /api/v1/integrations/coinbase/reconcile`, `POST /api/v1/integrations/coinbase/csv-import`.
+  - Historische Parqet-Migrationsvorbereitung: `GET /api/v1/imports/migration/plan`, `PUT /api/v1/imports/migration/policies`.
+
 ## MCP-Endpunkt & optionale CK-MCP-Integration (M6)
 
 Privater **Streamable-HTTP-Endpunkt `/mcp`** als integraler Bestandteil desselben OpenPortfolio-Go-Binarys und Single-Containers (kein zusätzlicher OpenPortfolio-Container). Direkte MCP-Anbindung sowie optionaler **CK-MCP-Adapter**, damit externe KI-Clients (z. B. ChatGPT, Gemini, OpenClaw) das Portfolio abfragen, abgleichen und nach entsprechender Autorisierung aktualisieren können. OpenPortfolio bleibt jederzeit vollständig unabhängig von externen KI-Diensten funktionsfähig.
