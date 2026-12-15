@@ -54,17 +54,38 @@ func main() {
 		_ = json.NewEncoder(os.Stdout).Encode(m)
 	case "restore":
 		if len(os.Args) < 4 {
-			fmt.Fprintln(os.Stderr, "usage: openportfolio restore <backup-dir> <target-db-path>")
+			fmt.Fprintln(os.Stderr, "usage: openportfolio restore <backup-dir> <target-db-path> [target-receipts-dir] [target-config-dir]")
 			os.Exit(2)
 		}
-		m, err := backup.RestoreBackup(context.Background(), os.Args[2], os.Args[3])
+		opts := backup.RestoreOptions{
+			BackupDir:    os.Args[2],
+			TargetDBPath: os.Args[3],
+		}
+		if len(os.Args) >= 5 {
+			opts.TargetReceiptsDir = os.Args[4]
+		}
+		if len(os.Args) >= 6 {
+			opts.TargetConfigDir = os.Args[5]
+		}
+		m, err := backup.RestoreFull(context.Background(), opts)
 		if err != nil {
 			slog.Error("restore failed", "error", err.Error())
 			os.Exit(1)
 		}
 		_ = json.NewEncoder(os.Stdout).Encode(m)
+	case "recover-restore":
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: openportfolio recover-restore <target-data-dir>")
+			os.Exit(2)
+		}
+		action, err := backup.RecoverInterruptedRestore(context.Background(), os.Args[2])
+		if err != nil {
+			slog.Error("restore recovery failed", "error", err.Error())
+			os.Exit(1)
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"action": action})
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q (supported: serve, backup, verify-backup, restore)\n", cmd)
+		fmt.Fprintf(os.Stderr, "unknown command %q (supported: serve, backup, verify-backup, restore, recover-restore)\n", cmd)
 		os.Exit(2)
 	}
 }
@@ -92,6 +113,19 @@ func runServe() error {
 		return errors.New("refusing OPENPORTFOLIO_SEED_SYNTHETIC=true outside explicit development mode")
 	}
 
+	// Acquire exclusive OS lock on target DB directory and recover any interrupted offline restore BEFORE opening SQLite (K13).
+	dbDir := filepath.Dir(dbPath)
+	dataLock, err := backup.AcquireDataDirLock(dbDir)
+	if err != nil {
+		return fmt.Errorf("lock data directory: %w", err)
+	}
+	defer func() { _ = dataLock.Release() }()
+	if action, err := backup.RecoverInterruptedRestoreLocked(ctx, dbDir); err != nil {
+		return fmt.Errorf("recover interrupted restore: %w", err)
+	} else if action != "NONE" {
+		slog.Warn("recovered interrupted restore before startup", "action", action)
+	}
+
 	store, err := db.Open(ctx, dbPath)
 	if err != nil {
 		return fmt.Errorf("open sqlite store: %w", err)
@@ -111,6 +145,7 @@ func runServe() error {
 		AuthToken:     authToken,
 		BackupDir:     backupDir,
 		ReceiptsDir:   receiptsDir,
+		ConfigFiles:   parseConfigFilesEnv(),
 		Timezone:      tz,
 		SyntheticMode: syntheticEnabled,
 	}, extractor)
@@ -159,6 +194,19 @@ func runBackup() error {
 	backupDir := envOr("OPENPORTFOLIO_BACKUP_DIR", filepath.Join(dataDir, "backups"))
 	receiptsDir := envOr("OPENPORTFOLIO_RECEIPTS_DIR", filepath.Join(dataDir, "receipts"))
 
+	// Acquire exclusive OS lock on target DB directory and recover any interrupted offline restore BEFORE opening SQLite (K13).
+	dbDir := filepath.Dir(dbPath)
+	dataLock, err := backup.AcquireDataDirLock(dbDir)
+	if err != nil {
+		return fmt.Errorf("lock data directory: %w", err)
+	}
+	defer func() { _ = dataLock.Release() }()
+	if action, err := backup.RecoverInterruptedRestoreLocked(ctx, dbDir); err != nil {
+		return fmt.Errorf("recover interrupted restore: %w", err)
+	} else if action != "NONE" {
+		slog.Warn("recovered interrupted restore before startup", "action", action)
+	}
+
 	store, err := db.Open(ctx, dbPath)
 	if err != nil {
 		return err
@@ -168,11 +216,24 @@ func runBackup() error {
 	res, err := backup.CreateBackup(ctx, store, backup.Options{
 		BackupRootDir: backupDir,
 		ReceiptsDir:   receiptsDir,
+		ConfigFiles:   parseConfigFilesEnv(),
 	})
 	if err != nil {
 		return err
 	}
 	return json.NewEncoder(os.Stdout).Encode(res)
+}
+
+func parseConfigFilesEnv() []string {
+	var cfgFiles []string
+	if rawCfg := strings.TrimSpace(os.Getenv("OPENPORTFOLIO_CONFIG_FILES")); rawCfg != "" {
+		for _, part := range strings.Split(rawCfg, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				cfgFiles = append(cfgFiles, p)
+			}
+		}
+	}
+	return cfgFiles
 }
 
 func envOr(key, fallback string) string {

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -20,12 +22,13 @@ import (
 )
 
 type Service struct {
-	store      *db.Store
-	accounts   *account.Service
-	ledger     *ledger.Service
-	marketdata *marketdata.Service
-	client     ReadOnlyClient
-	syncMu     sync.Mutex
+	store       *db.Store
+	accounts    *account.Service
+	ledger      *ledger.Service
+	marketdata  *marketdata.Service
+	client      ReadOnlyClient
+	receiptsDir string
+	syncMu      sync.Mutex
 }
 
 func NewService(store *db.Store, acctSvc *account.Service, ledgerSvc *ledger.Service, mdSvc *marketdata.Service, client ReadOnlyClient) *Service {
@@ -47,6 +50,61 @@ func (s *Service) SetClient(c ReadOnlyClient) {
 	if c != nil {
 		s.client = c
 	}
+}
+
+// SetReceiptsDir configures persistent content-addressed storage for uploaded Coinbase fallback CSVs (K13).
+func (s *Service) SetReceiptsDir(dir string) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	s.receiptsDir = strings.TrimSpace(dir)
+}
+
+func (s *Service) persistOriginalCSV(csvBytes []byte) error {
+	if s.receiptsDir == "" || len(csvBytes) == 0 {
+		return nil
+	}
+	docHash := domain.SHA256Hex(csvBytes)
+	subDir := filepath.Join(s.receiptsDir, "by-hash", docHash[:2])
+	if err := os.MkdirAll(subDir, 0o750); err != nil {
+		return fmt.Errorf("create receipts dir: %w", err)
+	}
+	finalPath := filepath.Join(subDir, docHash)
+	if st, err := os.Stat(finalPath); err == nil && st.Mode().IsRegular() && st.Size() == int64(len(csvBytes)) {
+		return nil
+	}
+	tmp, err := os.CreateTemp(subDir, ".cbcsv-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(csvBytes); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o640); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, finalPath); err != nil {
+		if st, sErr := os.Stat(finalPath); sErr == nil && st.Mode().IsRegular() && st.Size() == int64(len(csvBytes)) {
+			return nil
+		}
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 type checkpointState struct {
@@ -285,6 +343,9 @@ func (s *Service) ImportCSVFallback(ctx context.Context, filename string, csvByt
 	// Pre-validate EVERY transaction before creating accounts or sync_runs so invalid rows leave zero side effects (K48).
 	if _, err := prepareTransactions(ProviderCSV, txs); err != nil {
 		return SyncResult{}, err
+	}
+	if err := s.persistOriginalCSV(csvBytes); err != nil {
+		return SyncResult{}, fmt.Errorf("persist coinbase csv receipt: %w", err)
 	}
 
 	cryptoAcct, cashAcct, err := s.findOrCreateCoinbaseAccounts(ctx)

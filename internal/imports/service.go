@@ -15,6 +15,8 @@ import (
 	"dev.openportfolio/app/internal/ledger"
 	"dev.openportfolio/app/internal/money"
 	"github.com/google/uuid"
+	"os"
+	"path/filepath"
 )
 
 type UploadedFile struct {
@@ -98,12 +100,13 @@ type CommitResult struct {
 }
 
 type Service struct {
-	store      *db.Store
-	accounts   *account.Service
-	ledger     *ledger.Service
-	extractor  PdfTextExtractor
-	maxFileLen int
-	backupDir  string
+	store       *db.Store
+	accounts    *account.Service
+	ledger      *ledger.Service
+	extractor   PdfTextExtractor
+	maxFileLen  int
+	backupDir   string
+	receiptsDir string
 }
 
 func NewService(store *db.Store, accounts *account.Service, ledgerSvc *ledger.Service, extractor PdfTextExtractor) *Service {
@@ -121,6 +124,61 @@ func NewService(store *db.Store, accounts *account.Service, ledgerSvc *ledger.Se
 
 func (s *Service) SetBackupDir(dir string) {
 	s.backupDir = strings.TrimSpace(dir)
+}
+
+// SetReceiptsDir configures persistent content-addressed storage for original uploaded PDFs/CSVs (K13).
+func (s *Service) SetReceiptsDir(dir string) {
+	s.receiptsDir = strings.TrimSpace(dir)
+}
+
+// persistOriginalReceipt writes the exact original uploaded document bytes immutably under
+// <receiptsDir>/by-hash/<sha256[:2]>/<sha256> using temp-file + fsync + atomic rename (K13).
+func (s *Service) persistOriginalReceipt(docHash string, content []byte) error {
+	if s.receiptsDir == "" || len(docHash) != 64 {
+		return nil
+	}
+	subDir := filepath.Join(s.receiptsDir, "by-hash", docHash[:2])
+	if err := os.MkdirAll(subDir, 0o750); err != nil {
+		return fmt.Errorf("create receipts dir: %w", err)
+	}
+	finalPath := filepath.Join(subDir, docHash)
+	if st, err := os.Stat(finalPath); err == nil && st.Mode().IsRegular() && st.Size() == int64(len(content)) {
+		return nil
+	}
+	tmp, err := os.CreateTemp(subDir, ".receipt-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp receipt: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(content); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o640); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, finalPath); err != nil {
+		// On Windows, if another concurrent upload just published the identical immutable hash, verify size.
+		if st, sErr := os.Stat(finalPath); sErr == nil && st.Mode().IsRegular() && st.Size() == int64(len(content)) {
+			return nil
+		}
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // CreatePreviewBatch validates, extracts, classifies duplicates/conflicts, and persists a preview batch
@@ -185,6 +243,11 @@ func (s *Service) CreatePreviewBatch(ctx context.Context, in CreateBatchInput) (
 			records, parseStatus, errCode = ParseFlatexSyntheticPDF(ctx, s.extractor, f.Content, f.Filename)
 		} else {
 			records, parseStatus, errCode = ParseParqetSyntheticCSV(f.Content, f.Filename)
+		}
+		if s.receiptsDir != "" {
+			if err := s.persistOriginalReceipt(docHash, f.Content); err != nil {
+				return BatchView{}, fmt.Errorf("persist original receipt: %w", err)
+			}
 		}
 		extracted = append(extracted, extractedFile{
 			file:        f,

@@ -25,10 +25,12 @@ var migrationsFS embed.FS
 
 // Store manages a single-writer + concurrent-reader SQLite WAL database with strict PRAGMAs.
 type Store struct {
-	path    string
-	writeDB *sql.DB
-	readDB  *sql.DB
-	writeMu sync.Mutex // Coordinates Go-level BEGIN IMMEDIATE transactions cleanly across goroutines
+	path      string
+	writeDB   *sql.DB
+	readDB    *sql.DB
+	writeMu   sync.Mutex // Coordinates Go-level BEGIN IMMEDIATE transactions cleanly across goroutines
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // Open opens (or creates) a local SQLite database with WAL, FULL sync, foreign_keys, and runs migrations.
@@ -243,6 +245,43 @@ func (s *Store) WithReadTx(ctx context.Context, fn func(ctx context.Context, tx 
 	return fn(ctx, tx)
 }
 
+// WithWriterLock serializes non-transactional writer operations (such as VACUUM INTO + receipt snapshotting)
+// against all active WithWriteTx callers so backup snapshots stay consistent with committed metadata (K13).
+func (s *Store) WithWriterLock(ctx context.Context, fn func(writeDB *sql.DB) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fn(s.writeDB)
+}
+
+// MaxSupportedMigrationVersion returns the highest versioned SQL migration embedded in this binary (K13).
+func MaxSupportedMigrationVersion() (int, error) {
+	entries, err := fs.ReadDir(migrationsFS, "migrations")
+	if err != nil {
+		return 0, err
+	}
+	maxVer := 0
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".sql") {
+			continue
+		}
+		parts := strings.SplitN(e.Name(), "_", 2)
+		v, err := strconv.Atoi(parts[0])
+		if err != nil {
+			continue
+		}
+		if v > maxVer {
+			maxVer = v
+		}
+	}
+	return maxVer, nil
+}
+
 // InputRevision returns the current persistent domain input_revision.
 func (s *Store) InputRevision(ctx context.Context) (int64, error) {
 	return InputRevisionTx(ctx, s.readDB)
@@ -258,25 +297,29 @@ func (s *Store) ReadDB() *sql.DB { return s.readDB }
 func (s *Store) WriteDB() *sql.DB { return s.writeDB }
 
 // Close cleanly closes read and write pools after inspecting a TRUNCATE WAL checkpoint.
+// Repeated calls are idempotent and return the first error.
 func (s *Store) Close() error {
-	var firstErr error
-	if s.readDB != nil {
-		if err := s.readDB.Close(); err != nil && firstErr == nil {
-			firstErr = err
+	s.closeOnce.Do(func() {
+		var firstErr error
+		if s.readDB != nil {
+			if err := s.readDB.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
-	}
-	if s.writeDB != nil {
-		var busy, logFrames, checkpointed int
-		if err := s.writeDB.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
-			slog.Warn("wal checkpoint on close failed", "errorType", fmt.Sprintf("%T", err))
-		} else if busy != 0 {
-			slog.Warn("wal checkpoint on close was busy", "busy", busy, "logFrames", logFrames, "checkpointedFrames", checkpointed)
+		if s.writeDB != nil {
+			var busy, logFrames, checkpointed int
+			if err := s.writeDB.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
+				slog.Warn("wal checkpoint on close failed", "errorType", fmt.Sprintf("%T", err))
+			} else if busy != 0 {
+				slog.Warn("wal checkpoint on close was busy", "busy", busy, "logFrames", logFrames, "checkpointedFrames", checkpointed)
+			}
+			if err := s.writeDB.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
-		if err := s.writeDB.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+		s.closeErr = firstErr
+	})
+	return s.closeErr
 }
 
 // WithWriteTx runs fn inside an atomic BEGIN IMMEDIATE transaction with controlled SQLITE_BUSY retries.

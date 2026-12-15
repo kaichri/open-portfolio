@@ -34,6 +34,7 @@ type Config struct {
 	AuthToken      string // Required in production; when set, all /api/v1/* calls require Authorization: Bearer <token>
 	BackupDir      string
 	ReceiptsDir    string
+	ConfigFiles    []string
 	Timezone       string
 	SyntheticMode  bool // Only honored in development mode for opt-in synthetic Coinbase fixture client
 	CoinbaseClient coinbase.ReadOnlyClient
@@ -80,6 +81,7 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 	valEng := valuation.NewEngine(store, acctSvc, ledgerSvc, cbSvc, mdSvc)
 	impSvc := imports.NewService(store, acctSvc, ledgerSvc, extractor)
 	impSvc.SetBackupDir(cfg.BackupDir)
+	impSvc.SetReceiptsDir(cfg.ReceiptsDir)
 	cbClient := cfg.CoinbaseClient
 	if cbClient == nil {
 		if env == "development" && cfg.SyntheticMode {
@@ -89,6 +91,7 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 		}
 	}
 	cbSyncSvc := coinbase.NewService(store, acctSvc, ledgerSvc, mdSvc, cbClient)
+	cbSyncSvc.SetReceiptsDir(cfg.ReceiptsDir)
 	creditSvc := credit.NewService(store, acctSvc, mdSvc)
 
 	s := &Server{
@@ -1006,6 +1009,7 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 	res, err := backup.CreateBackup(r.Context(), s.store, backup.Options{
 		BackupRootDir: s.cfg.BackupDir,
 		ReceiptsDir:   s.cfg.ReceiptsDir,
+		ConfigFiles:   s.cfg.ConfigFiles,
 	})
 	if err != nil {
 		writeDomainError(w, r, err)
