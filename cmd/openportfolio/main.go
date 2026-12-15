@@ -213,10 +213,12 @@ func runBackup() error {
 	}
 	defer store.Close()
 
+	reqAllReceipts := strings.EqualFold(strings.TrimSpace(os.Getenv("OPENPORTFOLIO_BACKUP_REQUIRE_ALL_RECEIPTS")), "true")
 	res, err := backup.CreateBackup(ctx, store, backup.Options{
-		BackupRootDir: backupDir,
-		ReceiptsDir:   receiptsDir,
-		ConfigFiles:   parseConfigFilesEnv(),
+		BackupRootDir:            backupDir,
+		ReceiptsDir:              receiptsDir,
+		ConfigFiles:              parseConfigFilesEnv(),
+		RequireAllImportReceipts: reqAllReceipts,
 	})
 	if err != nil {
 		return err

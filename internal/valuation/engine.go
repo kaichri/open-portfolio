@@ -61,6 +61,10 @@ type CreditSummary struct {
 	PreviewOnly             bool   `json:"previewOnly"`
 	RuleVersion             string `json:"ruleVersion"`
 	CreditIncluded          bool   `json:"creditIncluded"`
+	CreditStatus            string `json:"creditStatus,omitempty"` // COMPUTED | AMBIGUOUS_CREDIT_FACILITY | NO_FACILITY | OUT_OF_SCOPE
+	FacilityID              string `json:"facilityId,omitempty"`
+	FacilityCount           int    `json:"facilityCount,omitempty"`
+	AmbiguousFacility       bool   `json:"ambiguousFacility,omitempty"`
 	CreditLimitEUR          string `json:"creditLimitEur"`
 	CreditUsedEUR           string `json:"creditUsedEur"`
 	OpenOrdersReservedEUR   string `json:"openOrdersReservedEur,omitempty"`
@@ -404,6 +408,13 @@ func formatPositionQuantity(qty money.Decimal, quantityScale int) string {
 // a single consistent read transaction, historical as-of FIFO (K01), EUR FX resolution (K18/K19),
 // event-attributed net dividends (K45), and revision-guarded snapshot publication (K11/R9).
 func (e *Engine) EvaluatePositions(ctx context.Context, rawScope, asOfDate string) ([]ValuedPosition, SummaryResponse, error) {
+	return e.EvaluatePositionsWithFacility(ctx, rawScope, asOfDate, "")
+}
+
+// EvaluatePositionsWithFacility behaves like EvaluatePositions with an optional explicit Flatex facilityId
+// for unambiguous credit summary selection when multiple Flatex credit facilities exist (N-06).
+func (e *Engine) EvaluatePositionsWithFacility(ctx context.Context, rawScope, asOfDate, facilityID string) ([]ValuedPosition, SummaryResponse, error) {
+	facilityID = strings.TrimSpace(facilityID)
 	if strings.TrimSpace(asOfDate) == "" {
 		asOfDate = e.defaultToday()
 	} else {
@@ -417,11 +428,12 @@ func (e *Engine) EvaluatePositions(ctx context.Context, rawScope, asOfDate strin
 	const maxAttempts = 2
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		var (
-			inputRev  int64
-			scopeHash string
-			cacheHit  bool
-			valued    []ValuedPosition
-			summary   SummaryResponse
+			inputRev      int64
+			scopeHash     string
+			cacheScopeKey string
+			cacheHit      bool
+			valued        []ValuedPosition
+			summary       SummaryResponse
 		)
 
 		err := e.store.WithReadTx(ctx, func(ctx context.Context, rtx *sql.Tx) error {
@@ -435,15 +447,20 @@ func (e *Engine) EvaluatePositions(ctx context.Context, rawScope, asOfDate strin
 				return err
 			}
 			scopeHash = sf.scopeHash
+			cacheScopeKey = sf.key
+			if facilityID != "" {
+				cacheScopeKey = sf.key + "|facility:" + facilityID
+				scopeHash = domain.SHA256Hex([]byte(sf.scopeHash + "|facility:" + facilityID))[:12]
+			}
 			revKey := fmt.Sprintf("%d:%s", inputRev, scopeHash)
 
-			// Fast path: return valid cached snapshot ONLY if both input_revision and scopeHash match exactly (K11).
-			if cachedPos, cachedSum, ok := loadSnapshotTx(ctx, rtx, sf.key, asOfDate, revKey); ok {
+			// Fast path: return valid cached snapshot ONLY if both input_revision and scopeHash+facility match (K11/N-06).
+			if cachedPos, cachedSum, ok := loadSnapshotTx(ctx, rtx, cacheScopeKey, asOfDate, revKey); ok {
 				valued, summary, cacheHit = cachedPos, cachedSum, true
 				return nil
 			}
 
-			valued, summary, err = e.computePositionsInReadTx(ctx, rtx, sf, asOfDate, inputRev)
+			valued, summary, err = e.computePositionsInReadTx(ctx, rtx, sf, asOfDate, inputRev, facilityID)
 			return err
 		})
 		if err != nil {
@@ -455,7 +472,7 @@ func (e *Engine) EvaluatePositions(ctx context.Context, rawScope, asOfDate strin
 
 		// K11 / R9: Publish ONLY if input_revision is still identical inside the writer transaction!
 		revKey := fmt.Sprintf("%d:%s", inputRev, scopeHash)
-		published, pubErr := e.publishSnapshotIfCurrent(ctx, inputRev, revKey, valued, summary)
+		published, pubErr := e.publishSnapshotIfCurrent(ctx, inputRev, cacheScopeKey, revKey, valued, summary)
 		if pubErr != nil {
 			slog.Warn("valuation snapshot cache publish failed", "errorType", fmt.Sprintf("%T", pubErr))
 			return valued, summary, nil
@@ -468,7 +485,7 @@ func (e *Engine) EvaluatePositions(ctx context.Context, rawScope, asOfDate strin
 	return nil, SummaryResponse{}, domain.ValidationError("VALUATION_RETRY_EXHAUSTED", "concurrent state changed during valuation")
 }
 
-func (e *Engine) computePositionsInReadTx(ctx context.Context, rtx *sql.Tx, sf scopeFilter, asOfDate string, inputRev int64) ([]ValuedPosition, SummaryResponse, error) {
+func (e *Engine) computePositionsInReadTx(ctx context.Context, rtx *sql.Tx, sf scopeFilter, asOfDate string, inputRev int64, facilityID string) ([]ValuedPosition, SummaryResponse, error) {
 	instruments, err := listInstrumentsTx(ctx, rtx)
 	if err != nil {
 		return nil, SummaryResponse{}, err
@@ -1059,7 +1076,7 @@ func (e *Engine) computePositionsInReadTx(ctx context.Context, rtx *sql.Tx, sf s
 		return valued[i].Name < valued[j].Name
 	})
 
-	creditSummary, err := computeCreditSummaryTx(ctx, rtx, sf, asOfDate)
+	creditSummary, err := computeCreditSummaryTx(ctx, rtx, sf, asOfDate, facilityID)
 	if err != nil {
 		return nil, SummaryResponse{}, err
 	}
@@ -1099,8 +1116,8 @@ func (e *Engine) computePositionsInReadTx(ctx context.Context, rtx *sql.Tx, sf s
 	taxStr, _ := taxesTotal.FormatAmount2()
 
 	// K11: Revision embeds persistent monotonic input_revision + scopeHash + exact composition digest!
-	revHash := domain.SHA256Hex([]byte(fmt.Sprintf("%d|%s|%s|%s|%s|%s|%d|%d",
-		inputRev, sf.scopeHash, asOfDate, assetsStr, cashStr, netStr, missingCount, staleCount)))[:10]
+	revHash := domain.SHA256Hex([]byte(fmt.Sprintf("%d|%s|%s|%s|%s|%s|%d|%d|%s|%s",
+		inputRev, sf.scopeHash, asOfDate, assetsStr, cashStr, netStr, missingCount, staleCount, facilityID, creditSummary.CreditStatus)))[:10]
 
 	summary := SummaryResponse{
 		Scope:             sf.key,
@@ -1155,7 +1172,7 @@ func loadSnapshotTx(ctx context.Context, q marketdata.Queryable, scopeKey, asOfD
 
 // publishSnapshotIfCurrent atomically checks persistent input_revision inside WithWriteTx BEFORE writing (K11/R9).
 // If any concurrent commit advanced input_revision, publication is aborted cleanly and false is returned!
-func (e *Engine) publishSnapshotIfCurrent(ctx context.Context, readRev int64, revKey string, positions []ValuedPosition, s SummaryResponse) (bool, error) {
+func (e *Engine) publishSnapshotIfCurrent(ctx context.Context, readRev int64, cacheScopeKey, revKey string, positions []ValuedPosition, s SummaryResponse) (bool, error) {
 	payload, err := json.Marshal(snapshotPayload{Positions: positions, Summary: s})
 	if err != nil {
 		return false, err
@@ -1175,7 +1192,7 @@ func (e *Engine) publishSnapshotIfCurrent(ctx context.Context, readRev int64, re
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE valuation_snapshots SET valid = 0
 			WHERE scope_key = ? AND as_of_date = ? AND method_version = ? AND valid = 1
-		`, s.Scope, s.AsOf, s.MethodVersion); err != nil {
+		`, cacheScopeKey, s.AsOf, s.MethodVersion); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
@@ -1185,7 +1202,7 @@ func (e *Engine) publishSnapshotIfCurrent(ctx context.Context, readRev int64, re
 				assets_eur, cash_eur, gross_eur, liabilities_eur, net_eur,
 				payload_json, valid, created_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-		`, uuid.NewString(), s.Scope, s.AsOf, s.MethodVersion, revKey,
+		`, uuid.NewString(), cacheScopeKey, s.AsOf, s.MethodVersion, revKey,
 			s.Status, s.MissingCount, s.StaleCount,
 			s.AssetsEUR, s.CashEUR, s.GrossEUR, s.LiabilitiesEUR, s.NetEUR,
 			string(payload), now); err != nil {
@@ -1213,11 +1230,12 @@ func (e *Engine) GetValidSnapshotCount(ctx context.Context, minDate string) (int
 	return count, err
 }
 
-func computeCreditSummaryTx(ctx context.Context, q marketdata.Queryable, sf scopeFilter, asOfDate string) (CreditSummary, error) {
+func computeCreditSummaryTx(ctx context.Context, q marketdata.Queryable, sf scopeFilter, asOfDate, facilityID string) (CreditSummary, error) {
 	zero := CreditSummary{
 		PreviewOnly:           true,
 		RuleVersion:           "SYNTHETIC_M2_PREVIEW",
 		CreditIncluded:        false,
+		CreditStatus:          "OUT_OF_SCOPE",
 		CreditLimitEUR:        "0.00",
 		CreditUsedEUR:         "0.00",
 		EligibleCollateralEUR: "0.00",
@@ -1229,22 +1247,79 @@ func computeCreditSummaryTx(ctx context.Context, q marketdata.Queryable, sf scop
 		return zero, nil
 	}
 
-	var facID, creditAcctID, limitStr, ruleVer string
-	err := q.QueryRowContext(ctx, `
-		SELECT id, credit_account_id, credit_limit, rule_version
-		FROM credit_facilities WHERE provider = 'FLATEX' ORDER BY created_at ASC, id ASC LIMIT 1
-	`).Scan(&facID, &creditAcctID, &limitStr, &ruleVer)
-	if err == sql.ErrNoRows {
-		return zero, nil
+	type facRow struct {
+		id, creditAcctID, limitStr, ruleVer, contractCurrency string
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if facilityID != "" {
+		rows, err = q.QueryContext(ctx, `
+			SELECT id, credit_account_id, credit_limit, rule_version, contract_currency
+			FROM credit_facilities WHERE id = ? AND provider = 'FLATEX'
+		`, facilityID)
+	} else {
+		rows, err = q.QueryContext(ctx, `
+			SELECT id, credit_account_id, credit_limit, rule_version, contract_currency
+			FROM credit_facilities WHERE provider = 'FLATEX' ORDER BY created_at ASC, id ASC
+		`)
 	}
 	if err != nil {
 		return zero, err
 	}
+	var facs []facRow
+	for rows.Next() {
+		var f facRow
+		if err := rows.Scan(&f.id, &f.creditAcctID, &f.limitStr, &f.ruleVer, &f.contractCurrency); err != nil {
+			_ = rows.Close()
+			return zero, err
+		}
+		facs = append(facs, f)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return zero, err
+	}
+	_ = rows.Close()
+
+	if facilityID != "" && len(facs) == 0 {
+		return zero, domain.NotFoundError("CREDIT_FACILITY_NOT_FOUND", "specified Flatex credit facility not found")
+	}
+	if len(facs) == 0 {
+		zero.CreditStatus = "NO_FACILITY"
+		return zero, nil
+	}
+
+	// For saved views (view:<id>), filter strictly to facilities whose credit account is inside the view scope.
 	if strings.HasPrefix(sf.key, "view:") {
-		if _, hasCredit := sf.accountSet[creditAcctID]; !hasCredit {
+		var inView []facRow
+		for _, f := range facs {
+			if _, ok := sf.accountSet[f.creditAcctID]; ok {
+				inView = append(inView, f)
+			}
+		}
+		if len(inView) == 0 {
+			zero.CreditStatus = "OUT_OF_SCOPE"
 			return zero, nil
 		}
+		facs = inView
 	}
+
+	// N-06: NEVER silently pick the first facility when multiple Flatex facilities match!
+	if len(facs) > 1 {
+		zero.CreditStatus = "AMBIGUOUS_CREDIT_FACILITY"
+		zero.AmbiguousFacility = true
+		zero.FacilityCount = len(facs)
+		return zero, nil
+	}
+
+	selected := facs[0]
+	if strings.ToUpper(strings.TrimSpace(selected.contractCurrency)) != "EUR" {
+		return zero, domain.ValidationError("UNSUPPORTED_CONTRACT_CURRENCY",
+			fmt.Sprintf("credit facility contract currency %s is not supported (EUR only)", selected.contractCurrency))
+	}
+	facID, creditAcctID, limitStr, ruleVer := selected.id, selected.creditAcctID, selected.limitStr, selected.ruleVer
 
 	limitDec, _ := money.Parse(limitStr)
 
@@ -1385,6 +1460,9 @@ func computeCreditSummaryTx(ctx context.Context, q marketdata.Queryable, sf scop
 		PreviewOnly:             !hasReported,
 		RuleVersion:             ruleVer,
 		CreditIncluded:          true,
+		CreditStatus:            "COMPUTED",
+		FacilityID:              facID,
+		FacilityCount:           1,
 		CreditLimitEUR:          lStr,
 		CreditUsedEUR:           uStr,
 		OpenOrdersReservedEUR:   orStr,
@@ -2155,15 +2233,24 @@ func (e *Engine) GetIncomeAsOf(ctx context.Context, rawScope, rawAsOf string) (I
 }
 
 // GetCreditDetail returns the Flatex credit overview scoped strictly to rawScope,
-// using configured historical lending factors without any silent 60% fallback (K12).
+// using configured historical lending factors without any silent 60% fallback (K12)
+// and refusing silent first-facility selection when multiple facilities exist (N-06).
 func (e *Engine) GetCreditDetail(ctx context.Context, rawScope, asOfDate string) (CreditDetailResponse, error) {
+	return e.GetCreditDetailWithFacility(ctx, rawScope, asOfDate, "")
+}
+
+func (e *Engine) GetCreditDetailWithFacility(ctx context.Context, rawScope, asOfDate, facilityID string) (CreditDetailResponse, error) {
 	sc := strings.ToLower(strings.TrimSpace(rawScope))
 	if sc == "" {
 		sc = "all"
 	}
-	scopedPos, scopedSum, err := e.EvaluatePositions(ctx, sc, asOfDate)
+	scopedPos, scopedSum, err := e.EvaluatePositionsWithFacility(ctx, sc, asOfDate, facilityID)
 	if err != nil {
 		return CreditDetailResponse{}, err
+	}
+	if scopedSum.Credit.AmbiguousFacility {
+		return CreditDetailResponse{}, domain.ConflictError("AMBIGUOUS_CREDIT_FACILITY",
+			fmt.Sprintf("%d Flatex credit facilities exist; specify explicit facilityId", scopedSum.Credit.FacilityCount))
 	}
 
 	eligible := []CreditCollateralItem{}

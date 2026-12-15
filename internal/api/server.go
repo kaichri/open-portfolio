@@ -797,7 +797,8 @@ func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, err)
 		return
 	}
-	_, summary, err := s.valuation.EvaluatePositions(r.Context(), scope, asOf)
+	facilityID := strings.TrimSpace(r.URL.Query().Get("facilityId"))
+	_, summary, err := s.valuation.EvaluatePositionsWithFacility(r.Context(), scope, asOf, facilityID)
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -1012,12 +1013,13 @@ func (s *Server) handleGetIncome(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetCredit(w http.ResponseWriter, r *http.Request) {
 	scope := r.URL.Query().Get("scope")
+	facilityID := strings.TrimSpace(r.URL.Query().Get("facilityId"))
 	asOf, err := s.resolveAsOf(r.URL.Query().Get("asOf"))
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
 	}
-	res, err := s.valuation.GetCreditDetail(r.Context(), scope, asOf)
+	res, err := s.valuation.GetCreditDetailWithFacility(r.Context(), scope, asOf, facilityID)
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -1173,10 +1175,12 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, domain.ValidationError("BACKUP_DIR_NOT_CONFIGURED", "backup directory is not configured"))
 		return
 	}
+	reqAllReceipts := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("requireAllReceipts")), "true")
 	res, err := backup.CreateBackup(r.Context(), s.store, backup.Options{
-		BackupRootDir: s.cfg.BackupDir,
-		ReceiptsDir:   s.cfg.ReceiptsDir,
-		ConfigFiles:   s.cfg.ConfigFiles,
+		BackupRootDir:            s.cfg.BackupDir,
+		ReceiptsDir:              s.cfg.ReceiptsDir,
+		ConfigFiles:              s.cfg.ConfigFiles,
+		RequireAllImportReceipts: reqAllReceipts,
 	})
 	if err != nil {
 		writeDomainError(w, r, err)

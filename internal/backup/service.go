@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -28,7 +29,7 @@ import (
 
 const (
 	CurrentManifestSchemaVersion = "2.0"
-	CurrentAppVersion            = "M4.1e"
+	CurrentAppVersion            = "M4.2"
 	restoreJournalFilename       = ".restore-journal.json"
 )
 
@@ -69,9 +70,11 @@ type Manifest struct {
 	ConfigFileCount         int               `json:"configFileCount,omitempty"`
 	ReceiptFiles            map[string]string `json:"receiptFiles,omitempty"`     // relative path under receipts/ -> sha256
 	ConfigFiles             map[string]string `json:"configFiles,omitempty"`      // relative path under config/ -> sha256
-	DocumentReceipts        map[string]string `json:"documentReceipts,omitempty"` // import_documents.id -> relative path under receipts/
+	DocumentReceipts        map[string]string `json:"documentReceipts,omitempty"`        // import_documents.id -> relative path under receipts/
+	MissingReceiptCount     int               `json:"missingReceiptCount,omitempty"`     // count of import_documents rows lacking an original receipt file
+	MissingReceiptDocuments []string          `json:"missingReceiptDocuments,omitempty"` // sorted import_documents.id values lacking an original receipt file
 	RequiredExternalSecrets []string          `json:"requiredExternalSecrets,omitempty"`
-	BundleComplete          bool              `json:"bundleComplete,omitempty"`
+	BundleComplete          bool              `json:"bundleComplete"`
 }
 
 type Result struct {
@@ -80,22 +83,53 @@ type Result struct {
 	Manifest  Manifest `json:"manifest"`
 }
 
-// RestoreHooks allows tests to inject failures or simulated abrupt crashes (ErrSimulatedCrash)
+// RestoreHooks allows tests to inject failures or abrupt process crashes (os.Exit / ErrSimulatedCrash)
 // at every switch boundary of RestoreFull. Must be nil in production.
 type RestoreHooks struct {
 	AfterStageVerified       func() error
+	AfterJournalPrepared     func() error
+	AfterMovePrevDB          func() error
+	AfterMovePrevWAL         func() error
+	AfterMovePrevSHM         func() error
+	AfterMovePrevJournal     func() error
+	AfterMovePrevReceipts    func() error
+	AfterMovePrevConfig      func() error
 	AfterMovePrevious        func() error
+	AfterJournalSwapping     func() error
 	AfterSwapDB              func() error
 	AfterSwapReceipts        func() error
+	AfterSwapConfig          func() error
 	BeforeCommit             func() error
 	AfterCommitBeforeCleanup func() error
+	OnRename                 func(src, dst string) error
+	OnSyncDir                func(dir string) error
+	OnCleanup                func(path string) error
+}
+
+// RecoveryHooks allows tests to inject crashes (os.Exit / ErrSimulatedCrash) or I/O errors
+// during RecoverInterruptedRestore itself to verify idempotent crash-safe recovery.
+type RecoveryHooks struct {
+	BeforeTransitionRollingBack func() error
+	AfterRestoreDB              func() error
+	AfterRestoreWAL             func() error
+	AfterRestoreSHM             func() error
+	AfterRestoreJournal         func() error
+	AfterRestoreReceipts        func() error
+	AfterRestoreConfig          func() error
+	BeforeCleanup               func() error
+	OnRename                    func(src, dst string) error
+	OnSyncDir                   func(dir string) error
+	OnCleanup                   func(path string) error
 }
 
 // RestoreOptions configures a full offline generation restore (SQLite DB + original receipts + non-secret config).
 // Note on guarantees: replacing multiple filesystem entries (SQLite DB, receipts directory, config directory)
 // is not a single OS-level atomic syscall. Generation consistency is guaranteed by exclusive OS file locking,
-// same-filesystem staging, pre- and post-swap verification, preservation of the complete previous generation
-// (including WAL/SHM sidecars), a fsynced recovery journal (.restore-journal.json), and automatic rollback/recovery.
+// same-filesystem staging, pre- and post-swap verification, ordered journal phases
+// (PREPARING_PREV -> SWAPPING_NEW -> ROLLING_BACK / COMMITTED), non-destructive per-artifact recovery that
+// never deletes an intact active artifact without a verified replacement in PrevDir, preservation of the complete
+// previous generation (including uncheckpointed WAL/SHM/journal sidecars), directory fsyncs, and post-recovery
+// SQLite integrity/foreign-key verification before cleanup.
 type RestoreOptions struct {
 	BackupDir         string
 	TargetDBPath      string
@@ -106,7 +140,7 @@ type RestoreOptions struct {
 
 type restoreJournal struct {
 	ID                string `json:"id"`
-	State             string `json:"state"` // SWAPPING | COMMITTED
+	State             string `json:"state"` // PREPARING_PREV | SWAPPING_NEW | ROLLING_BACK | COMMITTED (legacy: SWAPPING)
 	TargetDir         string `json:"targetDir"`
 	TargetDBPath      string `json:"targetDbPath"`
 	TargetReceiptsDir string `json:"targetReceiptsDir"`
@@ -122,6 +156,7 @@ type restoreJournal struct {
 	HasNewReceipts    bool   `json:"hasNewReceipts"`
 	HasNewConfig      bool   `json:"hasNewConfig"`
 	ExpectedDBSHA256  string `json:"expectedDbSha256"`
+	PrevDBSHA256      string `json:"prevDbSha256,omitempty"`
 	CreatedAtUTC      string `json:"createdAtUtc"`
 }
 
@@ -316,10 +351,13 @@ func CreateBackup(ctx context.Context, store *db.Store, opts Options) (Result, e
 		return Result{}, fmt.Errorf("hash backup db: %w", err)
 	}
 
-	// 3. Cross-check import_documents rows in SQLite against content-addressed receipts (by-hash/<sha[:2]>/<sha>).
+	// 3. Cross-check ALL import_documents rows in SQLite against content-addressed receipts (by-hash/<sha[:2]>/<sha>).
+	// N-04: NEVER report BundleComplete=true when any import_documents row lacks its original receipt file.
 	docReceipts := map[string]string{}
+	var missingReceiptDocs []string
 	for docID, docSHA := range insp.importDocuments {
 		if len(docSHA) != 64 {
+			missingReceiptDocs = append(missingReceiptDocs, docID)
 			continue
 		}
 		rel := path.Join("by-hash", docSHA[:2], docSHA)
@@ -328,10 +366,14 @@ func CreateBackup(ctx context.Context, store *db.Store, opts Options) (Result, e
 				return Result{}, fmt.Errorf("receipt hash mismatch for import document %s", docID)
 			}
 			docReceipts[docID] = rel
-		} else if opts.RequireAllImportReceipts {
-			return Result{}, domain.ValidationError("MISSING_ORIGINAL_RECEIPT",
-				fmt.Sprintf("original receipt file missing for import document %s", docID))
+		} else {
+			missingReceiptDocs = append(missingReceiptDocs, docID)
 		}
+	}
+	sort.Strings(missingReceiptDocs)
+	if len(missingReceiptDocs) > 0 && opts.RequireAllImportReceipts {
+		return Result{}, domain.ValidationError("MISSING_ORIGINAL_RECEIPT",
+			fmt.Sprintf("original receipt file missing for %d import document(s), starting with %s", len(missingReceiptDocs), missingReceiptDocs[0]))
 	}
 
 	// 4. Copy explicitly configured non-secret config files with streaming SHA-256 hashes.
@@ -381,8 +423,10 @@ func CreateBackup(ctx context.Context, store *db.Store, opts Options) (Result, e
 		ReceiptFiles:            receiptHashes,
 		ConfigFiles:             configHashes,
 		DocumentReceipts:        docReceipts,
+		MissingReceiptCount:     len(missingReceiptDocs),
+		MissingReceiptDocuments: missingReceiptDocs,
 		RequiredExternalSecrets: append([]string{}, RequiredExternalSecrets...),
-		BundleComplete:          true,
+		BundleComplete:          len(missingReceiptDocs) == 0,
 	}
 
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
@@ -407,6 +451,7 @@ func CreateBackup(ctx context.Context, store *db.Store, opts Options) (Result, e
 	if err := os.Rename(stageDir, finalDir); err != nil {
 		return Result{}, fmt.Errorf("atomic publish backup dir: %w", err)
 	}
+	_ = syncDir(filepath.Dir(finalDir), fsIOHooks{})
 	published = true
 
 	// Keep live WAL file bounded after backup and log any busy state (K43).
@@ -498,9 +543,6 @@ func verifyBundleRoot(ctx context.Context, bundleRoot *os.Root, absBundleDir str
 	}
 	if m.SchemaVersion != "1.0" && m.SchemaVersion != CurrentManifestSchemaVersion {
 		return Manifest{}, fmt.Errorf("unsupported backup manifest schemaVersion %q", m.SchemaVersion)
-	}
-	if m.SchemaVersion == CurrentManifestSchemaVersion && !m.BundleComplete {
-		return Manifest{}, fmt.Errorf("manifest marks backup bundle as incomplete")
 	}
 	if !strings.EqualFold(m.IntegrityCheck, "ok") || m.ForeignKeyRows != 0 {
 		return Manifest{}, fmt.Errorf("manifest reports failed database integrity")
@@ -610,6 +652,31 @@ func verifyBundleRoot(ctx context.Context, bundleRoot *os.Root, absBundleDir str
 		}
 		if dbDocHash != receiptHash {
 			return Manifest{}, fmt.Errorf("receipt hash disagrees with import_documents row %s", docID)
+		}
+	}
+
+	// N-04: Cross-check BundleComplete and MissingReceiptDocuments against actual import_documents in SQLite.
+	if m.SchemaVersion == CurrentManifestSchemaVersion {
+		var actualMissing []string
+		for docID := range insp.importDocuments {
+			if _, ok := m.DocumentReceipts[docID]; !ok {
+				actualMissing = append(actualMissing, docID)
+			}
+		}
+		sort.Strings(actualMissing)
+		expectedComplete := len(actualMissing) == 0
+		if m.BundleComplete != expectedComplete {
+			return Manifest{}, fmt.Errorf("manifest bundleComplete=%v disagrees with %d missing original receipt document(s)", m.BundleComplete, len(actualMissing))
+		}
+		if m.MissingReceiptCount != len(actualMissing) || len(m.MissingReceiptDocuments) != len(actualMissing) {
+			return Manifest{}, fmt.Errorf("manifest missingReceiptDocuments count (%d/%d) disagrees with actual missing receipts (%d)", m.MissingReceiptCount, len(m.MissingReceiptDocuments), len(actualMissing))
+		}
+		manifestMissing := append([]string{}, m.MissingReceiptDocuments...)
+		sort.Strings(manifestMissing)
+		for i := range actualMissing {
+			if manifestMissing[i] != actualMissing[i] {
+				return Manifest{}, fmt.Errorf("manifest missingReceiptDocuments disagrees with SQLite import_documents")
+			}
 		}
 	}
 
@@ -836,17 +903,29 @@ func RestoreFull(ctx context.Context, opts RestoreOptions) (Manifest, error) {
 		return Manifest{}, err
 	}
 
-	// Phase 4: Record durable recovery journal (SWAPPING) BEFORE mutating any active target path.
+	// Phase 4: Record durable recovery journal (PREPARING_PREV) BEFORE mutating any active target path.
+	// N-01/N-02 guarantee: PREPARING_PREV means ZERO staged files have been moved to active paths yet, so
+	// recovery NEVER deletes an intact active artifact and preserves uncheckpointed WAL/SHM/journal sidecars.
+	ioH := ioHooksFromRestore(opts.Hooks)
+	hadPrevDB := fileExists(absTargetDB)
+	var prevDBSHA string
+	if hadPrevDB {
+		h, err := streamFileSHA256(absTargetDB)
+		if err != nil {
+			return Manifest{}, fmt.Errorf("hash previous db before restore: %w", err)
+		}
+		prevDBSHA = h
+	}
 	j := restoreJournal{
 		ID:                opID,
-		State:             "SWAPPING",
+		State:             "PREPARING_PREV",
 		TargetDir:         targetDir,
 		TargetDBPath:      absTargetDB,
 		TargetReceiptsDir: targetReceipts,
 		TargetConfigDir:   targetConfig,
 		StageDir:          stageDir,
 		PrevDir:           prevDir,
-		HadPrevDB:         fileExists(absTargetDB),
+		HadPrevDB:         hadPrevDB,
 		HadPrevWAL:        fileExists(absTargetDB + "-wal"),
 		HadPrevSHM:        fileExists(absTargetDB + "-shm"),
 		HadPrevJournal:    fileExists(absTargetDB + "-journal"),
@@ -855,12 +934,17 @@ func RestoreFull(ctx context.Context, opts RestoreOptions) (Manifest, error) {
 		HasNewReceipts:    hasNewReceipts,
 		HasNewConfig:      hasNewConfig,
 		ExpectedDBSHA256:  manifest.DatabaseSHA256,
+		PrevDBSHA256:      prevDBSHA,
 		CreatedAtUTC:      time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	if err := os.MkdirAll(prevDir, 0o750); err != nil {
 		return Manifest{}, fmt.Errorf("create previous generation dir: %w", err)
 	}
-	if err := writeJournalAtomic(journalPath, j); err != nil {
+	if err := syncDir(targetDir, ioH); err != nil {
+		_ = os.RemoveAll(prevDir)
+		return Manifest{}, fmt.Errorf("sync target dir after creating prevDir: %w", err)
+	}
+	if err := writeJournalAtomic(journalPath, j, ioH); err != nil {
 		_ = os.RemoveAll(prevDir)
 		return Manifest{}, fmt.Errorf("write restore journal: %w", err)
 	}
@@ -871,38 +955,78 @@ func RestoreFull(ctx context.Context, opts RestoreOptions) (Manifest, error) {
 			// Leave exact on-disk crash state untouched for RecoverInterruptedRestore testing!
 			return Manifest{}, stepErr
 		}
-		if rbErr := rollbackFromJournal(j, journalPath); rbErr != nil {
+		if rbErr := rollbackFromJournal(ctx, j, journalPath, nil); rbErr != nil {
 			return Manifest{}, fmt.Errorf("%w (rollback error: %v)", stepErr, rbErr)
 		}
 		return Manifest{}, stepErr
 	}
 
+	if err := runRestoreHook(opts.Hooks, func(h *RestoreHooks) func() error { return h.AfterJournalPrepared }); err != nil {
+		return handleSwapError(err)
+	}
+
 	// Phase 5: Preserve ENTIRE previous generation (DB + WAL + SHM + journal + receipts + config) into prevDir.
-	if err := moveIfPresent(absTargetDB, filepath.Join(prevDir, "openportfolio.sqlite")); err != nil {
+	if err := moveIfPresentSync(absTargetDB, filepath.Join(prevDir, "openportfolio.sqlite"), ioH); err != nil {
 		return handleSwapError(fmt.Errorf("preserve previous db: %w", err))
 	}
-	if err := moveIfPresent(absTargetDB+"-wal", filepath.Join(prevDir, "openportfolio.sqlite-wal")); err != nil {
+	if err := runRestoreHook(opts.Hooks, func(h *RestoreHooks) func() error { return h.AfterMovePrevDB }); err != nil {
+		return handleSwapError(err)
+	}
+	if err := moveIfPresentSync(absTargetDB+"-wal", filepath.Join(prevDir, "openportfolio.sqlite-wal"), ioH); err != nil {
 		return handleSwapError(fmt.Errorf("preserve previous wal: %w", err))
 	}
-	if err := moveIfPresent(absTargetDB+"-shm", filepath.Join(prevDir, "openportfolio.sqlite-shm")); err != nil {
+	if err := runRestoreHook(opts.Hooks, func(h *RestoreHooks) func() error { return h.AfterMovePrevWAL }); err != nil {
+		return handleSwapError(err)
+	}
+	if err := moveIfPresentSync(absTargetDB+"-shm", filepath.Join(prevDir, "openportfolio.sqlite-shm"), ioH); err != nil {
 		return handleSwapError(fmt.Errorf("preserve previous shm: %w", err))
 	}
-	if err := moveIfPresent(absTargetDB+"-journal", filepath.Join(prevDir, "openportfolio.sqlite-journal")); err != nil {
+	if err := runRestoreHook(opts.Hooks, func(h *RestoreHooks) func() error { return h.AfterMovePrevSHM }); err != nil {
+		return handleSwapError(err)
+	}
+	if err := moveIfPresentSync(absTargetDB+"-journal", filepath.Join(prevDir, "openportfolio.sqlite-journal"), ioH); err != nil {
 		return handleSwapError(fmt.Errorf("preserve previous journal: %w", err))
 	}
-	if err := moveIfPresent(targetReceipts, filepath.Join(prevDir, "receipts")); err != nil {
+	if err := runRestoreHook(opts.Hooks, func(h *RestoreHooks) func() error { return h.AfterMovePrevJournal }); err != nil {
+		return handleSwapError(err)
+	}
+	if err := moveIfPresentSync(targetReceipts, filepath.Join(prevDir, "receipts"), ioH); err != nil {
 		return handleSwapError(fmt.Errorf("preserve previous receipts: %w", err))
 	}
-	if err := moveIfPresent(targetConfig, filepath.Join(prevDir, "config")); err != nil {
+	if err := runRestoreHook(opts.Hooks, func(h *RestoreHooks) func() error { return h.AfterMovePrevReceipts }); err != nil {
+		return handleSwapError(err)
+	}
+	if err := moveIfPresentSync(targetConfig, filepath.Join(prevDir, "config"), ioH); err != nil {
 		return handleSwapError(fmt.Errorf("preserve previous config: %w", err))
+	}
+	if err := runRestoreHook(opts.Hooks, func(h *RestoreHooks) func() error { return h.AfterMovePrevConfig }); err != nil {
+		return handleSwapError(err)
+	}
+	if err := verifyPrevDirComplete(j); err != nil {
+		return handleSwapError(fmt.Errorf("verify preserved previous generation: %w", err))
+	}
+	if err := syncDir(prevDir, ioH); err != nil {
+		return handleSwapError(fmt.Errorf("sync prevDir: %w", err))
+	}
+	if err := syncDir(targetDir, ioH); err != nil {
+		return handleSwapError(fmt.Errorf("sync targetDir after preserving previous generation: %w", err))
 	}
 
 	if err := runRestoreHook(opts.Hooks, func(h *RestoreHooks) func() error { return h.AfterMovePrevious }); err != nil {
 		return handleSwapError(err)
 	}
 
+	// Phase 5.5: Previous generation is 100% preserved & synced in prevDir -> advance journal to SWAPPING_NEW.
+	j.State = "SWAPPING_NEW"
+	if err := writeJournalAtomic(journalPath, j, ioH); err != nil {
+		return handleSwapError(fmt.Errorf("advance restore journal to SWAPPING_NEW: %w", err))
+	}
+	if err := runRestoreHook(opts.Hooks, func(h *RestoreHooks) func() error { return h.AfterJournalSwapping }); err != nil {
+		return handleSwapError(err)
+	}
+
 	// Phase 6: Move verified staged generation into active target paths.
-	if err := os.Rename(stagedDB, absTargetDB); err != nil {
+	if err := renameSync(stagedDB, absTargetDB, ioH); err != nil {
 		return handleSwapError(fmt.Errorf("swap restored db: %w", err))
 	}
 	if err := runRestoreHook(opts.Hooks, func(h *RestoreHooks) func() error { return h.AfterSwapDB }); err != nil {
@@ -913,7 +1037,7 @@ func RestoreFull(ctx context.Context, opts RestoreOptions) (Manifest, error) {
 		if err := os.MkdirAll(filepath.Dir(targetReceipts), 0o750); err != nil {
 			return handleSwapError(err)
 		}
-		if err := os.Rename(stagedReceipts, targetReceipts); err != nil {
+		if err := renameSync(stagedReceipts, targetReceipts, ioH); err != nil {
 			return handleSwapError(fmt.Errorf("swap restored receipts: %w", err))
 		}
 	}
@@ -925,9 +1049,12 @@ func RestoreFull(ctx context.Context, opts RestoreOptions) (Manifest, error) {
 		if err := os.MkdirAll(filepath.Dir(targetConfig), 0o750); err != nil {
 			return handleSwapError(err)
 		}
-		if err := os.Rename(stagedConfig, targetConfig); err != nil {
+		if err := renameSync(stagedConfig, targetConfig, ioH); err != nil {
 			return handleSwapError(fmt.Errorf("swap restored config: %w", err))
 		}
+	}
+	if err := runRestoreHook(opts.Hooks, func(h *RestoreHooks) func() error { return h.AfterSwapConfig }); err != nil {
+		return handleSwapError(err)
 	}
 
 	// Post-swap verification of the active target generation BEFORE committing!
@@ -941,7 +1068,7 @@ func RestoreFull(ctx context.Context, opts RestoreOptions) (Manifest, error) {
 
 	// Phase 7: Mark journal COMMITTED, then remove previous generation, staging dir, and journal.
 	j.State = "COMMITTED"
-	if err := writeJournalAtomic(journalPath, j); err != nil {
+	if err := writeJournalAtomic(journalPath, j, ioH); err != nil {
 		return handleSwapError(fmt.Errorf("commit restore journal: %w", err))
 	}
 
@@ -950,18 +1077,25 @@ func RestoreFull(ctx context.Context, opts RestoreOptions) (Manifest, error) {
 		return manifest, err
 	}
 
-	_ = os.RemoveAll(prevDir)
-	_ = os.RemoveAll(stageDir)
-	_ = os.Remove(journalPath)
+	if err := cleanupRestoreArtifacts(j.PrevDir, j.StageDir, journalPath, targetDir, ioH); err != nil {
+		// Commit already succeeded; return cleanup error without rolling back so recovery can finalize cleanup.
+		return manifest, err
+	}
 	return manifest, nil
 }
 
 // RecoverInterruptedRestore inspects targetDir for a leftover .restore-journal.json (or orphaned .restore-stage-* dirs)
 // after an abrupt crash and either:
-// - Rolls back completely to the intact previous generation (DB + WAL/SHM + receipts + config) if State == "SWAPPING", OR
-// - Finalizes cleanup of .restore-prev-* and journal if State == "COMMITTED" and the active DB matches ExpectedDBSHA256.
-// Returns recoveredAction: "NONE" | "ROLLED_BACK" | "FINALIZED_COMMIT".
+// - Safely rolls back to the intact previous generation (DB + WAL/SHM/journal + receipts + config) without ever
+//   deleting an active artifact that lacks a verified replacement in PrevDir, OR
+// - Finalizes cleanup of .restore-prev-* and journal if State == "COMMITTED" and active DB passes integrity & SHA-256 checks.
+// Returns recoveredAction: "NONE" | "CLEANED_STAGE" | "ROLLED_BACK" | "FINALIZED_COMMIT".
 func RecoverInterruptedRestore(ctx context.Context, targetDir string) (string, error) {
+	return RecoverInterruptedRestoreWithHooks(ctx, targetDir, nil)
+}
+
+// RecoverInterruptedRestoreWithHooks is identical to RecoverInterruptedRestore with optional test-only RecoveryHooks.
+func RecoverInterruptedRestoreWithHooks(ctx context.Context, targetDir string, hooks *RecoveryHooks) (string, error) {
 	absDir, err := filepath.Abs(targetDir)
 	if err != nil {
 		return "", err
@@ -974,11 +1108,16 @@ func RecoverInterruptedRestore(ctx context.Context, targetDir string) (string, e
 		return "", err
 	}
 	defer func() { _ = lock.Release() }()
-	return RecoverInterruptedRestoreLocked(ctx, absDir)
+	return RecoverInterruptedRestoreLockedWithHooks(ctx, absDir, hooks)
 }
 
 // RecoverInterruptedRestoreLocked performs crash recovery when the caller already holds DataDirLock.
 func RecoverInterruptedRestoreLocked(ctx context.Context, targetDir string) (string, error) {
+	return RecoverInterruptedRestoreLockedWithHooks(ctx, targetDir, nil)
+}
+
+// RecoverInterruptedRestoreLockedWithHooks performs crash recovery under an existing DataDirLock with optional test hooks.
+func RecoverInterruptedRestoreLockedWithHooks(ctx context.Context, targetDir string, hooks *RecoveryHooks) (string, error) {
 	absDir, err := filepath.Abs(targetDir)
 	if err != nil {
 		return "", err
@@ -986,7 +1125,7 @@ func RecoverInterruptedRestoreLocked(ctx context.Context, targetDir string) (str
 	journalPath := filepath.Join(absDir, restoreJournalFilename)
 	raw, err := os.ReadFile(journalPath)
 	if errors.Is(err, os.ErrNotExist) {
-		// Clean up any orphaned pre-journal staging directories safely.
+		// Clean up any orphaned pre-journal staging directories safely. Never touch .restore-prev-* without a journal!
 		entries, _ := os.ReadDir(absDir)
 		cleaned := false
 		for _, e := range entries {
@@ -1006,67 +1145,354 @@ func RecoverInterruptedRestoreLocked(ctx context.Context, targetDir string) (str
 
 	var j restoreJournal
 	if err := json.Unmarshal(raw, &j); err != nil {
-		return "", fmt.Errorf("corrupt restore journal: %w", err)
+		return "", fmt.Errorf("corrupt restore journal (fail-closed, no files deleted): %w", err)
 	}
 
+	ioH := ioHooksFromRecovery(hooks)
+
 	if j.State == "COMMITTED" {
-		// Verify active DB integrity before deleting previous generation!
-		if _, err := inspectAndVerifySQLiteFile(ctx, j.TargetDBPath); err != nil {
-			return "", fmt.Errorf("committed restore target failed verification: %w", err)
+		// Verify active DB integrity AND expected checksum before deleting previous generation!
+		if j.ExpectedDBSHA256 != "" {
+			gotHash, err := streamFileSHA256(j.TargetDBPath)
+			if err != nil {
+				return "", fmt.Errorf("committed restore target db unreadable (fail-closed): %w", err)
+			}
+			if gotHash != j.ExpectedDBSHA256 {
+				return "", fmt.Errorf("committed restore target db checksum mismatch (fail-closed)")
+			}
 		}
-		_ = os.RemoveAll(j.PrevDir)
-		_ = os.RemoveAll(j.StageDir)
-		_ = os.Remove(journalPath)
+		if _, err := inspectAndVerifySQLiteFile(ctx, j.TargetDBPath); err != nil {
+			return "", fmt.Errorf("committed restore target failed verification (fail-closed): %w", err)
+		}
+		if err := runRecoveryHook(hooks, func(h *RecoveryHooks) func() error { return h.BeforeCleanup }); err != nil {
+			return "", err
+		}
+		if err := cleanupRestoreArtifacts(j.PrevDir, j.StageDir, journalPath, absDir, ioH); err != nil {
+			return "", err
+		}
 		return "FINALIZED_COMMIT", nil
 	}
 
-	// State == "SWAPPING": roll back completely to intact previous generation!
-	if err := rollbackFromJournal(j, journalPath); err != nil {
-		return "", err
+	switch j.State {
+	case "PREPARING_PREV", "SWAPPING_NEW", "ROLLING_BACK", "ROLLING_BACK_VERIFIED", "SWAPPING":
+		if err := rollbackFromJournal(ctx, j, journalPath, hooks); err != nil {
+			return "", err
+		}
+		return "ROLLED_BACK", nil
+	default:
+		return "", fmt.Errorf("unknown restore journal state %q (fail-closed, no files deleted)", j.State)
 	}
-	return "ROLLED_BACK", nil
 }
 
-func rollbackFromJournal(j restoreJournal, journalPath string) error {
-	// Remove any partially swapped new files from active target paths first (only if prevDir still holds the previous ones or target didn't have them).
-	_ = os.Remove(j.TargetDBPath)
-	_ = os.Remove(j.TargetDBPath + "-wal")
-	_ = os.Remove(j.TargetDBPath + "-shm")
-	_ = os.Remove(j.TargetDBPath + "-journal")
+type restoreArtifactSpec struct {
+	name      string
+	hadPrev   bool
+	hasNew    bool
+	active    string
+	prev      string
+	stage     string
+	afterHook func(*RecoveryHooks) func() error
+}
+
+func artifactSpecs(j restoreJournal) []restoreArtifactSpec {
+	specs := []restoreArtifactSpec{
+		{
+			name:      "db",
+			hadPrev:   j.HadPrevDB,
+			hasNew:    true,
+			active:    j.TargetDBPath,
+			prev:      filepath.Join(j.PrevDir, "openportfolio.sqlite"),
+			stage:     filepath.Join(j.StageDir, "openportfolio.sqlite"),
+			afterHook: func(h *RecoveryHooks) func() error { return h.AfterRestoreDB },
+		},
+		{
+			name:      "wal",
+			hadPrev:   j.HadPrevWAL,
+			hasNew:    false,
+			active:    j.TargetDBPath + "-wal",
+			prev:      filepath.Join(j.PrevDir, "openportfolio.sqlite-wal"),
+			afterHook: func(h *RecoveryHooks) func() error { return h.AfterRestoreWAL },
+		},
+		{
+			name:      "shm",
+			hadPrev:   j.HadPrevSHM,
+			hasNew:    false,
+			active:    j.TargetDBPath + "-shm",
+			prev:      filepath.Join(j.PrevDir, "openportfolio.sqlite-shm"),
+			afterHook: func(h *RecoveryHooks) func() error { return h.AfterRestoreSHM },
+		},
+		{
+			name:      "journal",
+			hadPrev:   j.HadPrevJournal,
+			hasNew:    false,
+			active:    j.TargetDBPath + "-journal",
+			prev:      filepath.Join(j.PrevDir, "openportfolio.sqlite-journal"),
+			afterHook: func(h *RecoveryHooks) func() error { return h.AfterRestoreJournal },
+		},
+	}
 	if j.TargetReceiptsDir != "" {
-		_ = os.RemoveAll(j.TargetReceiptsDir)
+		specs = append(specs, restoreArtifactSpec{
+			name:      "receipts",
+			hadPrev:   j.HadPrevReceipts,
+			hasNew:    j.HasNewReceipts,
+			active:    j.TargetReceiptsDir,
+			prev:      filepath.Join(j.PrevDir, "receipts"),
+			stage:     filepath.Join(j.StageDir, "receipts"),
+			afterHook: func(h *RecoveryHooks) func() error { return h.AfterRestoreReceipts },
+		})
 	}
 	if j.TargetConfigDir != "" {
-		_ = os.RemoveAll(j.TargetConfigDir)
+		specs = append(specs, restoreArtifactSpec{
+			name:      "config",
+			hadPrev:   j.HadPrevConfig,
+			hasNew:    j.HasNewConfig,
+			active:    j.TargetConfigDir,
+			prev:      filepath.Join(j.PrevDir, "config"),
+			stage:     filepath.Join(j.StageDir, "config"),
+			afterHook: func(h *RecoveryHooks) func() error { return h.AfterRestoreConfig },
+		})
 	}
+	return specs
+}
 
-	// Restore EVERY preserved previous file/directory from prevDir back to active target paths.
-	if err := moveIfPresent(filepath.Join(j.PrevDir, "openportfolio.sqlite"), j.TargetDBPath); err != nil {
-		return fmt.Errorf("rollback db: %w", err)
-	}
-	if err := moveIfPresent(filepath.Join(j.PrevDir, "openportfolio.sqlite-wal"), j.TargetDBPath+"-wal"); err != nil {
-		return fmt.Errorf("rollback wal: %w", err)
-	}
-	if err := moveIfPresent(filepath.Join(j.PrevDir, "openportfolio.sqlite-shm"), j.TargetDBPath+"-shm"); err != nil {
-		return fmt.Errorf("rollback shm: %w", err)
-	}
-	if err := moveIfPresent(filepath.Join(j.PrevDir, "openportfolio.sqlite-journal"), j.TargetDBPath+"-journal"); err != nil {
-		return fmt.Errorf("rollback journal: %w", err)
-	}
-	if j.TargetReceiptsDir != "" {
-		if err := moveIfPresent(filepath.Join(j.PrevDir, "receipts"), j.TargetReceiptsDir); err != nil {
-			return fmt.Errorf("rollback receipts: %w", err)
+func verifyPrevDirComplete(j restoreJournal) error {
+	for _, sp := range artifactSpecs(j) {
+		if sp.hadPrev && !fileExists(sp.prev) {
+			return fmt.Errorf("previous generation artifact %s missing from prevDir %s", sp.name, j.PrevDir)
 		}
 	}
-	if j.TargetConfigDir != "" {
-		if err := moveIfPresent(filepath.Join(j.PrevDir, "config"), j.TargetConfigDir); err != nil {
-			return fmt.Errorf("rollback config: %w", err)
+	return nil
+}
+
+// rollbackFromJournal implements non-destructive, idempotent, fail-closed recovery for PREPARING_PREV,
+// SWAPPING_NEW, ROLLING_BACK, and legacy SWAPPING journals (N-01, N-02).
+// INVARIANT: An intact active artifact is NEVER removed unless a verified previous copy exists in PrevDir
+// (or !hadPrev and the file was placed from StageDir). Destructive cleanup runs ONLY after full verification.
+func rollbackFromJournal(ctx context.Context, j restoreJournal, journalPath string, hooks *RecoveryHooks) error {
+	ioH := ioHooksFromRecovery(hooks)
+	specs := artifactSpecs(j)
+
+	switch j.State {
+	case "PREPARING_PREV":
+		// ZERO staged files have been moved to active paths.
+		// Never delete any active artifact! Move back ONLY artifacts that were moved to PrevDir.
+		for _, sp := range specs {
+			inPrev := fileExists(sp.prev)
+			inActive := fileExists(sp.active)
+			switch {
+			case inPrev && inActive:
+				return fmt.Errorf("ambiguous PREPARING_PREV state for %s: both active and prevDir copies exist (fail-closed)", sp.name)
+			case inPrev && !inActive:
+				if err := renameSync(sp.prev, sp.active, ioH); err != nil {
+					return fmt.Errorf("rollback %s from prevDir: %w", sp.name, err)
+				}
+				if err := runRecoveryHook(hooks, sp.afterHook); err != nil {
+					return err
+				}
+			case !inPrev && inActive:
+				// Intact previous artifact never left active path -> leave untouched!
+			case !inPrev && !inActive && sp.hadPrev:
+				return fmt.Errorf("missing previous artifact %s in both active path and prevDir (fail-closed)", sp.name)
+			}
+		}
+
+	case "SWAPPING_NEW":
+		// Every HadPrev* artifact MUST exist in PrevDir before we begin replacing active staged files.
+		// Fail closed without deleting anything if PrevDir is incomplete or corrupted!
+		if err := verifyPrevDirComplete(j); err != nil {
+			return fmt.Errorf("cannot roll back SWAPPING_NEW (fail-closed, no files deleted): %w", err)
+		}
+		if err := runRecoveryHook(hooks, func(h *RecoveryHooks) func() error { return h.BeforeTransitionRollingBack }); err != nil {
+			return err
+		}
+		j.State = "ROLLING_BACK"
+		if err := writeJournalAtomic(journalPath, j, ioH); err != nil {
+			return fmt.Errorf("transition restore journal to ROLLING_BACK: %w", err)
+		}
+		if err := executeRollingBack(j, specs, hooks, ioH); err != nil {
+			return err
+		}
+
+	case "ROLLING_BACK":
+		if err := executeRollingBack(j, specs, hooks, ioH); err != nil {
+			return err
+		}
+
+	case "ROLLING_BACK_VERIFIED":
+		// All previous artifacts were already restored and verified (SQLite may have cleanly
+		// checkpointed & removed -wal/-shm during verification). Re-verify DB & finish cleanup.
+
+	case "SWAPPING":
+		// Legacy pre-M4.2 journal compatibility: apply strict non-destructive per-artifact rules!
+		// NEVER delete an active artifact unless its replacement actually exists in PrevDir (or !hadPrev & staged moved).
+		for _, sp := range specs {
+			inPrev := fileExists(sp.prev)
+			inActive := fileExists(sp.active)
+			if sp.hadPrev {
+				switch {
+				case inPrev && !inActive:
+					if err := renameSync(sp.prev, sp.active, ioH); err != nil {
+						return fmt.Errorf("legacy rollback %s: %w", sp.name, err)
+					}
+					if err := runRecoveryHook(hooks, sp.afterHook); err != nil {
+						return err
+					}
+				case inPrev && inActive:
+					// PrevDir has the preserved previous copy -> safe to replace active staged copy.
+					if err := os.RemoveAll(sp.active); err != nil {
+						return fmt.Errorf("remove staged %s during legacy rollback: %w", sp.name, err)
+					}
+					if err := renameSync(sp.prev, sp.active, ioH); err != nil {
+						return fmt.Errorf("legacy rollback %s: %w", sp.name, err)
+					}
+					if err := runRecoveryHook(hooks, sp.afterHook); err != nil {
+						return err
+					}
+				case !inPrev && inActive:
+					// Active path still holds the intact previous artifact (N-01 / N-02 crash before move):
+					// leave completely UNTOUCHED!
+					if sp.name == "db" && j.ExpectedDBSHA256 != "" && j.PrevDBSHA256 != "" && j.PrevDBSHA256 != j.ExpectedDBSHA256 {
+						if h, err := streamFileSHA256(sp.active); err == nil && h == j.ExpectedDBSHA256 {
+							return fmt.Errorf("legacy SWAPPING ambiguous state: active DB matches new staged hash while prevDB is missing (fail-closed)")
+						}
+					}
+				case !inPrev && !inActive:
+					return fmt.Errorf("legacy rollback missing previous artifact %s (fail-closed)", sp.name)
+				}
+			} else if sp.hasNew && inActive && (sp.stage == "" || !fileExists(sp.stage)) {
+				if err := os.RemoveAll(sp.active); err != nil {
+					return fmt.Errorf("remove staged %s (no prev): %w", sp.name, err)
+				}
+			}
+		}
+
+	default:
+		return fmt.Errorf("unsupported rollback journal state %q (fail-closed)", j.State)
+	}
+
+	// Post-rollback verification BEFORE any destructive cleanup of PrevDir / StageDir / journal!
+	if j.HadPrevDB {
+		if !fileExists(j.TargetDBPath) {
+			return fmt.Errorf("post-rollback verification failed: active DB missing (fail-closed)")
+		}
+		if err := verifyRecoveredActiveSQLite(ctx, j.TargetDBPath); err != nil {
+			return fmt.Errorf("post-rollback SQLite verification failed (fail-closed): %w", err)
+		}
+	}
+	if j.HadPrevReceipts && j.TargetReceiptsDir != "" && !fileExists(j.TargetReceiptsDir) {
+		return fmt.Errorf("post-rollback verification failed: active receipts dir missing (fail-closed)")
+	}
+	if j.HadPrevConfig && j.TargetConfigDir != "" && !fileExists(j.TargetConfigDir) {
+		return fmt.Errorf("post-rollback verification failed: active config dir missing (fail-closed)")
+	}
+
+	// Persist ROLLING_BACK_VERIFIED before cleanup so a crash right before/during cleanup
+	// resumes idempotently even after SQLite cleanly checkpointed & removed -wal during verification.
+	if j.State != "ROLLING_BACK_VERIFIED" {
+		j.State = "ROLLING_BACK_VERIFIED"
+		if err := writeJournalAtomic(journalPath, j, ioH); err != nil {
+			return fmt.Errorf("persist ROLLING_BACK_VERIFIED journal: %w", err)
 		}
 	}
 
-	_ = os.RemoveAll(j.PrevDir)
-	_ = os.RemoveAll(j.StageDir)
-	_ = os.Remove(journalPath)
+	if err := runRecoveryHook(hooks, func(h *RecoveryHooks) func() error { return h.BeforeCleanup }); err != nil {
+		return err
+	}
+
+	return cleanupRestoreArtifacts(j.PrevDir, j.StageDir, journalPath, j.TargetDir, ioH)
+}
+
+func executeRollingBack(j restoreJournal, specs []restoreArtifactSpec, hooks *RecoveryHooks, ioH fsIOHooks) error {
+	for _, sp := range specs {
+		inPrev := fileExists(sp.prev)
+		inActive := fileExists(sp.active)
+		if sp.hadPrev {
+			switch {
+			case inPrev:
+				// Verified previous copy is intact in PrevDir -> safe to remove any staged active copy and move prev back.
+				if inActive {
+					if err := os.RemoveAll(sp.active); err != nil {
+						return fmt.Errorf("remove staged %s before restoring previous copy: %w", sp.name, err)
+					}
+				}
+				if err := renameSync(sp.prev, sp.active, ioH); err != nil {
+					return fmt.Errorf("restore previous %s: %w", sp.name, err)
+				}
+				if err := runRecoveryHook(hooks, sp.afterHook); err != nil {
+					return err
+				}
+			case !inPrev && inActive:
+				// Already restored by an earlier interrupted ROLLING_BACK attempt (idempotent resume!).
+				// Guard against missing prevDB when activeDB is still the new staged DB.
+				if sp.name == "db" && j.ExpectedDBSHA256 != "" && j.PrevDBSHA256 != "" && j.PrevDBSHA256 != j.ExpectedDBSHA256 {
+					if h, err := streamFileSHA256(sp.active); err == nil && h == j.ExpectedDBSHA256 {
+						return fmt.Errorf("ROLLING_BACK fail-closed: prevDB missing while activeDB still matches staged backup hash")
+					}
+				}
+			default:
+				return fmt.Errorf("ROLLING_BACK fail-closed: previous artifact %s missing from both active path and prevDir", sp.name)
+			}
+		} else {
+			// Target previously had NO copy of this artifact (e.g., fresh empty target restore):
+			// clean up any staged copy placed during SWAPPING_NEW.
+			if inActive && (sp.hasNew || !j.HadPrevDB) {
+				if err := os.RemoveAll(sp.active); err != nil {
+					return fmt.Errorf("cleanup staged %s (no previous artifact): %w", sp.name, err)
+				}
+				if err := syncDir(filepath.Dir(sp.active), ioH); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// verifyRecoveredActiveSQLite verifies an exclusively locked restored/rolled-back active SQLite DB.
+// Unlike inspectAndVerifySQLiteFile (mode=ro), it opens mode=rwc=rw so SQLite can cleanly replay
+// any preserved uncheckpointed -wal sidecar before executing PRAGMA integrity_check and foreign_key_check!
+func verifyRecoveredActiveSQLite(ctx context.Context, dbPath string) error {
+	uriPath := filepath.ToSlash(dbPath)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	u := url.URL{Scheme: "file", Path: uriPath}
+	q := u.Query()
+	q.Add("mode", "rw")
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	u.RawQuery = q.Encode()
+
+	conn, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return fmt.Errorf("open recovered db: %w", err)
+	}
+	defer conn.Close()
+
+	var integrity string
+	if err := conn.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil {
+		return fmt.Errorf("recovered PRAGMA integrity_check query failed: %w", err)
+	}
+	if !strings.EqualFold(integrity, "ok") {
+		return fmt.Errorf("recovered PRAGMA integrity_check failed: %s", integrity)
+	}
+
+	fkRows, err := conn.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("recovered PRAGMA foreign_key_check query failed: %w", err)
+	}
+	fkViolations := 0
+	for fkRows.Next() {
+		fkViolations++
+	}
+	if err := fkRows.Err(); err != nil {
+		_ = fkRows.Close()
+		return err
+	}
+	_ = fkRows.Close()
+	if fkViolations > 0 {
+		return fmt.Errorf("recovered PRAGMA foreign_key_check reported %d violation(s)", fkViolations)
+	}
 	return nil
 }
 
@@ -1212,6 +1638,26 @@ func parseSHA256Sums(raw []byte) (map[string]string, error) {
 	return out, sc.Err()
 }
 
+type fsIOHooks struct {
+	onRename  func(src, dst string) error
+	onSyncDir func(dir string) error
+	onCleanup func(path string) error
+}
+
+func ioHooksFromRestore(h *RestoreHooks) fsIOHooks {
+	if h == nil {
+		return fsIOHooks{}
+	}
+	return fsIOHooks{onRename: h.OnRename, onSyncDir: h.OnSyncDir, onCleanup: h.OnCleanup}
+}
+
+func ioHooksFromRecovery(h *RecoveryHooks) fsIOHooks {
+	if h == nil {
+		return fsIOHooks{}
+	}
+	return fsIOHooks{onRename: h.OnRename, onSyncDir: h.OnSyncDir, onCleanup: h.OnCleanup}
+}
+
 func runRestoreHook(hooks *RestoreHooks, sel func(*RestoreHooks) func() error) error {
 	if hooks == nil {
 		return nil
@@ -1223,7 +1669,106 @@ func runRestoreHook(hooks *RestoreHooks, sel func(*RestoreHooks) func() error) e
 	return fn()
 }
 
-func writeJournalAtomic(journalPath string, j restoreJournal) error {
+func runRecoveryHook(hooks *RecoveryHooks, sel func(*RecoveryHooks) func() error) error {
+	if hooks == nil {
+		return nil
+	}
+	fn := sel(hooks)
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+func syncDir(dir string, ioH fsIOHooks) error {
+	if dir == "" {
+		return nil
+	}
+	if ioH.onSyncDir != nil {
+		if err := ioH.onSyncDir(dir); err != nil {
+			return err
+		}
+	}
+	if runtime.GOOS == "windows" {
+		// Windows directory handles do not support FlushFileBuffers/Sync.
+		return nil
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+func renameSync(src, dst string, ioH fsIOHooks) error {
+	if ioH.onRename != nil {
+		if err := ioH.onRename(src, dst); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		return err
+	}
+	if err := os.Rename(src, dst); err != nil {
+		return err
+	}
+	if err := syncDir(filepath.Dir(dst), ioH); err != nil {
+		return err
+	}
+	if filepath.Dir(src) != filepath.Dir(dst) {
+		if err := syncDir(filepath.Dir(src), ioH); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func moveIfPresentSync(src, dst string, ioH fsIOHooks) error {
+	if !fileExists(src) {
+		return nil
+	}
+	return renameSync(src, dst, ioH)
+}
+
+func cleanupRestoreArtifacts(prevDir, stageDir, journalPath, targetDir string, ioH fsIOHooks) error {
+	removePath := func(p string, all bool) error {
+		if p == "" {
+			return nil
+		}
+		if ioH.onCleanup != nil {
+			if err := ioH.onCleanup(p); err != nil {
+				return err
+			}
+		}
+		if all {
+			return os.RemoveAll(p)
+		}
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if err := removePath(prevDir, true); err != nil {
+		return fmt.Errorf("cleanup prevDir: %w", err)
+	}
+	if err := removePath(stageDir, true); err != nil {
+		return fmt.Errorf("cleanup stageDir: %w", err)
+	}
+	if err := removePath(journalPath, false); err != nil {
+		return fmt.Errorf("cleanup restore journal: %w", err)
+	}
+	if err := syncDir(targetDir, ioH); err != nil {
+		return fmt.Errorf("sync targetDir after cleanup: %w", err)
+	}
+	return nil
+}
+
+func writeJournalAtomic(journalPath string, j restoreJournal, ioH fsIOHooks) error {
 	b, err := json.MarshalIndent(j, "", "  ")
 	if err != nil {
 		return err
@@ -1240,7 +1785,7 @@ func writeJournalAtomic(journalPath string, j restoreJournal) error {
 			return err2
 		}
 	}
-	return nil
+	return syncDir(filepath.Dir(journalPath), ioH)
 }
 
 func writeFileSync(dst string, data []byte, perm fs.FileMode) error {

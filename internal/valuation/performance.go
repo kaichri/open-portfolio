@@ -512,6 +512,13 @@ func ComputeXIRR(flows []XIRRCashflow) (XIRRResult, error) {
 	}
 
 	// 2. Single sign change -> mathematically proven unique simple root on (-inf, +inf)!
+	const (
+		xirrRateDomainLimit   = 22.0 // r in (-99.99999997%, +3.58e9)
+		xirrDerivSearchLimit  = 60.0 // internal derivative root isolation bound
+		xirrMaxRolleSignChg   = 8    // exact Rolle derivative-tree isolation up to S <= 8
+		xirrMaxEvalBudget     = 80000
+	)
+
 	if signChanges == 1 {
 		uLo, uHi := -1.0, 1.0
 		vLo, _, _, okLo := evalShiftedF64(uLo)
@@ -522,11 +529,11 @@ func ComputeXIRR(flows []XIRRCashflow) (XIRRResult, error) {
 		for expanded := 0; expanded < 10 && ((vLo < 0 && vHi < 0) || (vLo > 0 && vHi > 0)); expanded++ {
 			uLo *= 2.0
 			uHi *= 2.0
-			if uLo < -22.0 {
-				uLo = -22.0
+			if uLo < -xirrRateDomainLimit {
+				uLo = -xirrRateDomainLimit
 			}
-			if uHi > 22.0 {
-				uHi = 22.0
+			if uHi > xirrRateDomainLimit {
+				uHi = xirrRateDomainLimit
 			}
 			vLo, _, _, okLo = evalShiftedF64(uLo)
 			vHi, _, _, okHi = evalShiftedF64(uHi)
@@ -535,127 +542,483 @@ func ComputeXIRR(flows []XIRRCashflow) (XIRRResult, error) {
 			}
 		}
 		if (vLo < 0 && vHi < 0) || (vLo > 0 && vHi > 0) {
-			return XIRRResult{Status: "NUMERICAL_LIMIT", ReasonCode: "RATE_OUT_OF_DOMAIN"}, nil
+			return XIRRResult{Status: "NUMERICAL_LIMIT", ReasonCode: "RATE_OUT_OF_SEARCH_BOUNDS"}, nil
 		}
 		return refineAndVerifyDecimalXIRR(cfs, uLo, uHi)
 	}
 
-	// 3. Multiple sign changes (S >= 2): locate ALL simple roots AND critical-point tangent roots on u in [-20, +20].
+	// 3. Multiple sign changes (S >= 2): mathematically sound Rolle's Theorem recursive critical-point
+	// decomposition (N-03). Never relies on fixed-grid step size to claim uniqueness or non-existence!
+	if signChanges <= xirrMaxRolleSignChg {
+		terms := make([]expPolyTerm, len(cfs))
+		for i, c := range cfs {
+			terms[i] = expPolyTerm{
+				tDec: c.tDec,
+				cDec: c.aDec,
+				tF64: c.t,
+				cF64: c.aF64,
+				sign: c.sign,
+			}
+		}
+		budget := xirrMaxEvalBudget
+		iso, err := isolateExpPolyRoots(terms, signChanges, xirrDerivSearchLimit, &budget)
+		if err != nil {
+			return XIRRResult{Status: "NUMERICAL_LIMIT", ReasonCode: "EXPONENT_OVERFLOW"}, nil
+		}
+
+		// Classify isolated roots into in-domain (|u| <= xirrRateDomainLimit) vs proven out-of-domain.
+		rateLimitDec := apd.New(int64(xirrRateDomainLimit), 0)
+		var inDomainBrackets []decBracket
+		outOfDomainCount := iso.outOfBoundsRoots
+		for _, rb := range iso.roots {
+			var absLo, absHi apd.Decimal
+			absLo.Abs(&rb.lo)
+			absHi.Abs(&rb.hi)
+			if absLo.Cmp(rateLimitDec) > 0 && absHi.Cmp(rateLimitDec) > 0 {
+				outOfDomainCount++
+			} else {
+				inDomainBrackets = append(inDomainBrackets, rb)
+			}
+		}
+
+		totalProvenRoots := len(inDomainBrackets) + outOfDomainCount
+		if totalProvenRoots >= 2 {
+			return XIRRResult{Status: "MULTIPLE_SOLUTIONS", ReasonCode: "AMBIGUOUS_MULTIPLE_IRR_ROOTS"}, nil
+		}
+		if iso.hasTangent {
+			return XIRRResult{Status: "AMBIGUOUS_ROOT", ReasonCode: "NON_SIMPLE_TANGENT_ROOT"}, nil
+		}
+		if iso.budgetExceeded {
+			return XIRRResult{Status: "AMBIGUOUS_ROOT", ReasonCode: "SEARCH_BUDGET_EXCEEDED"}, nil
+		}
+		if iso.uncertain {
+			if totalProvenRoots == 0 {
+				return XIRRResult{Status: "NUMERICAL_LIMIT", ReasonCode: "RATE_OUT_OF_SEARCH_BOUNDS"}, nil
+			}
+			return XIRRResult{Status: "AMBIGUOUS_ROOT", ReasonCode: "UNPROVEN_UNIQUENESS"}, nil
+		}
+		if totalProvenRoots == 0 {
+			// Mathematically proven: all critical points isolated in 50-digit apd/v3 and ZERO sign changes on (-inf, +inf).
+			return XIRRResult{Status: "NO_SOLUTION", ReasonCode: "NO_REAL_ROOT"}, nil
+		}
+		if len(inDomainBrackets) == 0 && outOfDomainCount >= 1 {
+			// Mathematically proven: a real root exists beyond [-22, +22] -> NEVER return NO_SOLUTION!
+			return XIRRResult{Status: "NUMERICAL_LIMIT", ReasonCode: "RATE_OUT_OF_SEARCH_BOUNDS"}, nil
+		}
+
+		// Proven unique simple root inside [-22, +22]: refine and verify strictly in 50-digit apd/v3!
+		return refineAndVerifyDecimalXIRRDec(cfs, &inDomainBrackets[0].lo, &inDomainBrackets[0].hi)
+	}
+
+	// 4. High sign-change count (S > 8): bounded conservative scan to detect definite MULTIPLE_SOLUTIONS,
+	// without ever falsely returning COMPUTED or NO_SOLUTION when uniqueness/non-existence is unproven.
 	const (
-		uMin  = -20.0
-		uMax  = 20.0
-		uStep = 0.025
+		uMin  = -xirrRateDomainLimit
+		uMax  = xirrRateDomainLimit
+		uStep = 0.05
 	)
 	type bracket struct{ lo, hi float64 }
 	var rootBrackets []bracket
-	var critBrackets []bracket
-	var exactHitUs []float64
-
 	prevU := uMin
-	prevV, prevScale, prevD, prevOK := evalShiftedF64(prevU)
+	prevV, _, _, prevOK := evalShiftedF64(prevU)
 	for u := uMin + uStep; u <= uMax+1e-9; u += uStep {
 		if u > uMax {
 			u = uMax
 		}
-		v, sc, d, ok := evalShiftedF64(u)
-		if ok && prevOK {
-			if math.Abs(v)/sc < 1e-13 {
-				exactHitUs = append(exactHitUs, u)
-			}
-			if (prevV < 0 && v > 0) || (prevV > 0 && v < 0) {
-				rootBrackets = append(rootBrackets, bracket{prevU, u})
-			}
-			if (prevD < 0 && d > 0) || (prevD > 0 && d < 0) {
-				critBrackets = append(critBrackets, bracket{prevU, u})
+		v, _, _, ok := evalShiftedF64(u)
+		if ok && prevOK && ((prevV < 0 && v > 0) || (prevV > 0 && v < 0)) {
+			rootBrackets = append(rootBrackets, bracket{prevU, u})
+			if len(rootBrackets) >= 2 {
+				return XIRRResult{Status: "MULTIPLE_SOLUTIONS", ReasonCode: "AMBIGUOUS_MULTIPLE_IRR_ROOTS"}, nil
 			}
 		}
-		prevU, prevV, prevScale, prevD, prevOK = u, v, sc, d, ok
+		prevU, prevV, prevOK = u, v, ok
 	}
-	_ = prevScale
+	if len(rootBrackets) == 0 {
+		return XIRRResult{Status: "NUMERICAL_LIMIT", ReasonCode: "SEARCH_BOUND_UNPROVEN_HIGH_SIGN_CHANGES"}, nil
+	}
+	return XIRRResult{Status: "AMBIGUOUS_ROOT", ReasonCode: "UNPROVEN_UNIQUENESS_HIGH_SIGN_CHANGES"}, nil
+}
 
-	// Inspect every critical point (where h'(u) == 0) to detect tangent/double roots or close root pairs!
-	hasTangentRoot := false
-	for _, cb := range critBrackets {
-		a, b := cb.lo, cb.hi
-		da := 0.0
-		if _, _, d0, ok := evalShiftedF64(a); ok {
-			da = d0
+type expPolyTerm struct {
+	tDec apd.Decimal
+	cDec apd.Decimal
+	tF64 float64
+	cF64 float64
+	sign int
+}
+
+type decBracket struct {
+	lo apd.Decimal
+	hi apd.Decimal
+}
+
+type polyIsolationResult struct {
+	roots            []decBracket
+	outOfBoundsRoots int
+	hasTangent       bool
+	uncertain        bool
+	budgetExceeded   bool
+}
+
+func evalExpPolyDec(terms []expPolyTerm, u *apd.Decimal, budget *int) (val, scale apd.Decimal, sgn int, normRes apd.Decimal, err error) {
+	if *budget <= 0 {
+		return val, scale, 0, normRes, fmt.Errorf("eval budget exceeded")
+	}
+	*budget--
+
+	tShift := &terms[0].tDec
+	if u.Negative {
+		tShift = &terms[len(terms)-1].tDec
+	}
+	var negU apd.Decimal
+	negU.Neg(u)
+
+	val = *apd.New(0, 0)
+	scale = *apd.New(0, 0)
+	var dt, exArg, weight, term, absTerm apd.Decimal
+	for i := range terms {
+		if _, err := xirrDecCtx.Sub(&dt, &terms[i].tDec, tShift); err != nil {
+			return val, scale, 0, normRes, err
 		}
-		for iter := 0; iter < 80; iter++ {
-			mid := 0.5 * (a + b)
-			_, _, dm, ok := evalShiftedF64(mid)
-			if !ok {
+		if _, err := xirrDecCtx.Mul(&exArg, &negU, &dt); err != nil {
+			return val, scale, 0, normRes, err
+		}
+		if _, err := xirrDecCtx.Exp(&weight, &exArg); err != nil {
+			return val, scale, 0, normRes, err
+		}
+		if _, err := xirrDecCtx.Mul(&term, &terms[i].cDec, &weight); err != nil {
+			return val, scale, 0, normRes, err
+		}
+		if _, err := xirrDecCtx.Add(&val, &val, &term); err != nil {
+			return val, scale, 0, normRes, err
+		}
+		absTerm.Abs(&term)
+		if _, err := xirrDecCtx.Add(&scale, &scale, &absTerm); err != nil {
+			return val, scale, 0, normRes, err
+		}
+	}
+	if scale.IsZero() {
+		return val, scale, 0, *apd.New(0, 0), nil
+	}
+	var absVal apd.Decimal
+	absVal.Abs(&val)
+	if _, err := xirrDecCtx.Quo(&normRes, &absVal, &scale); err != nil {
+		return val, scale, 0, normRes, err
+	}
+	return val, scale, val.Sign(), normRes, nil
+}
+
+// shiftDerivative constructs d(u) = e^{-u t*} * d/du [ e^{u t*} f(u) ] = sum c_k (t* - t_k) e^{-u t_k}
+// where t* = (t_{j-1} + t_j)/2 lies strictly inside the first sign change (j-1 -> j).
+// Mathematically guaranteed: every coefficient is nonzero, real roots of d(u) are the exact critical
+// points of h(u) = e^{u t*} f(u) (which shares exact roots with f(u)), and signChanges(d) == signChanges(f) - 1!
+func shiftDerivative(terms []expPolyTerm) ([]expPolyTerm, error) {
+	j := -1
+	for i := 1; i < len(terms); i++ {
+		if terms[i].sign != terms[i-1].sign {
+			j = i
+			break
+		}
+	}
+	if j < 1 {
+		return nil, fmt.Errorf("no sign change found in exponential polynomial")
+	}
+	half := apd.New(5, -1)
+	var sumT, tStar apd.Decimal
+	if _, err := xirrDecCtx.Add(&sumT, &terms[j-1].tDec, &terms[j].tDec); err != nil {
+		return nil, err
+	}
+	if _, err := xirrDecCtx.Mul(&tStar, &sumT, half); err != nil {
+		return nil, err
+	}
+	out := make([]expPolyTerm, len(terms))
+	for i, tm := range terms {
+		var factor, newC apd.Decimal
+		if _, err := xirrDecCtx.Sub(&factor, &tStar, &tm.tDec); err != nil {
+			return nil, err
+		}
+		if _, err := xirrDecCtx.Mul(&newC, &tm.cDec, &factor); err != nil {
+			return nil, err
+		}
+		cf, _ := newC.Float64()
+		sgn := newC.Sign()
+		out[i] = expPolyTerm{
+			tDec: tm.tDec,
+			cDec: newC,
+			tF64: tm.tF64,
+			cF64: cf,
+			sign: sgn,
+		}
+	}
+	return out, nil
+}
+
+// bisectDecRoot refines a strictly monotone sign-change bracket [lo, hi] in 50-digit apd/v3
+// down to width <= 1e-24 so downstream critical-point evaluations avoid cancellation even for ultra-close roots.
+func bisectDecRoot(terms []expPolyTerm, loIn, hiIn *apd.Decimal, sgnLo int, budget *int) (uMid apd.Decimal, br decBracket, ok bool) {
+	var lo, hi, sum, mid, width apd.Decimal
+	lo.Set(loIn)
+	hi.Set(hiIn)
+	half := apd.New(5, -1)
+	tolW := apd.New(1, -24)
+	tolRes := apd.New(1, -35)
+
+	for iter := 0; iter < 120; iter++ {
+		if *budget <= 0 {
+			return mid, decBracket{lo: lo, hi: hi}, false
+		}
+		_, _ = xirrDecCtx.Add(&sum, &lo, &hi)
+		_, _ = xirrDecCtx.Mul(&mid, &sum, half)
+		_, _, sgnM, normRes, err := evalExpPolyDec(terms, &mid, budget)
+		if err != nil {
+			return mid, decBracket{lo: lo, hi: hi}, false
+		}
+		if sgnM == 0 || normRes.Cmp(tolRes) <= 0 {
+			return mid, decBracket{lo: mid, hi: mid}, true
+		}
+		_, _ = xirrDecCtx.Sub(&width, &hi, &lo)
+		if width.Cmp(tolW) <= 0 {
+			return mid, decBracket{lo: lo, hi: hi}, true
+		}
+		if sgnLo*sgnM <= 0 {
+			hi.Set(&mid)
+		} else {
+			lo.Set(&mid)
+			sgnLo = sgnM
+		}
+	}
+	return mid, decBracket{lo: lo, hi: hi}, true
+}
+
+// isolateExpPolyRoots uses Rolle's Theorem recursively on shift-differentiated exponential polynomials
+// to isolate ALL real roots of f(u) on (-inf, +inf) with mathematical soundness.
+func isolateExpPolyRoots(terms []expPolyTerm, signChanges int, uBound float64, budget *int) (polyIsolationResult, error) {
+	if *budget <= 0 {
+		return polyIsolationResult{budgetExceeded: true, uncertain: true}, nil
+	}
+	if signChanges <= 0 {
+		return polyIsolationResult{}, nil
+	}
+
+	uBoundDec, _, _ := apd.NewFromString(fmt.Sprintf("%.6f", uBound))
+	var negUBoundDec apd.Decimal
+	negUBoundDec.Neg(uBoundDec)
+	tangentTol := apd.New(1, -12)
+
+	// Base case S == 1: proven unique simple root on (-inf, +inf) by Descartes' rule!
+	if signChanges == 1 {
+		// Asymptotic signs: as u -> -inf, sign(c_last); as u -> +inf, sign(c_0).
+		lo := apd.New(-1, 0)
+		hi := apd.New(1, 0)
+		two := apd.New(2, 0)
+		_, _, sLo, rLo, err := evalExpPolyDec(terms, lo, budget)
+		if err != nil {
+			return polyIsolationResult{uncertain: true}, nil
+		}
+		if rLo.Cmp(tangentTol) <= 0 {
+			return polyIsolationResult{roots: []decBracket{{lo: *lo, hi: *lo}}}, nil
+		}
+		_, _, sHi, rHi, err := evalExpPolyDec(terms, hi, budget)
+		if err != nil {
+			return polyIsolationResult{uncertain: true}, nil
+		}
+		if rHi.Cmp(tangentTol) <= 0 {
+			return polyIsolationResult{roots: []decBracket{{lo: *hi, hi: *hi}}}, nil
+		}
+		for expIter := 0; expIter < 8 && sLo*sHi > 0; expIter++ {
+			_, _ = xirrDecCtx.Mul(lo, lo, two)
+			_, _ = xirrDecCtx.Mul(hi, hi, two)
+			if lo.Cmp(&negUBoundDec) < 0 {
+				lo.Set(&negUBoundDec)
+			}
+			if hi.Cmp(uBoundDec) > 0 {
+				hi.Set(uBoundDec)
+			}
+			_, _, sLo, _, err = evalExpPolyDec(terms, lo, budget)
+			if err != nil {
+				return polyIsolationResult{uncertain: true}, nil
+			}
+			_, _, sHi, _, err = evalExpPolyDec(terms, hi, budget)
+			if err != nil {
+				return polyIsolationResult{uncertain: true}, nil
+			}
+			if lo.Cmp(&negUBoundDec) == 0 && hi.Cmp(uBoundDec) == 0 {
 				break
 			}
-			if (da < 0 && dm < 0) || (da > 0 && dm > 0) {
-				a, da = mid, dm
-			} else {
-				b = mid
-			}
 		}
-		uc := 0.5 * (a + b)
-		vc, scc, _, okC := evalShiftedF64(uc)
-		va, _, _, okA := evalShiftedF64(cb.lo)
-		vb, _, _, okB := evalShiftedF64(cb.hi)
-		if okC && okA && okB {
-			if math.Abs(vc)/scc <= 1e-7 {
-				// Tangent / even-multiplicity root (e.g., -100 / +220 / -121 at r = 10%)
-				hasTangentRoot = true
-			} else {
-				// Check if critical point pushed h(u) across zero inside [cb.lo, cb.hi] (narrow twin roots!)
-				if (va < 0 && vc > 0) || (va > 0 && vc < 0) {
-					rootBrackets = append(rootBrackets, bracket{cb.lo, uc})
-				}
-				if (vc < 0 && vb > 0) || (vc > 0 && vb < 0) {
-					rootBrackets = append(rootBrackets, bracket{uc, cb.hi})
-				}
-			}
+		if sLo*sHi > 0 {
+			// Mathematically proven root exists strictly outside [-uBound, +uBound]!
+			return polyIsolationResult{outOfBoundsRoots: 1}, nil
+		}
+		_, br, ok := bisectDecRoot(terms, lo, hi, sLo, budget)
+		if !ok {
+			return polyIsolationResult{budgetExceeded: *budget <= 0, uncertain: true}, nil
+		}
+		return polyIsolationResult{roots: []decBracket{br}}, nil
+	}
+
+	// Inductive step S >= 2: find all critical points via shiftDerivative (guaranteed S - 1 sign changes!).
+	dTerms, err := shiftDerivative(terms)
+	if err != nil {
+		return polyIsolationResult{uncertain: true}, nil
+	}
+	dIso, err := isolateExpPolyRoots(dTerms, signChanges-1, uBound, budget)
+	if err != nil {
+		return polyIsolationResult{uncertain: true}, nil
+	}
+
+	// Extract sorted critical points u_1 < u_2 < ... < u_r (midpoints of refined 24-digit brackets).
+	half := apd.New(5, -1)
+	critPoints := make([]apd.Decimal, 0, len(dIso.roots))
+	for _, rb := range dIso.roots {
+		var sum, mid apd.Decimal
+		_, _ = xirrDecCtx.Add(&sum, &rb.lo, &rb.hi)
+		_, _ = xirrDecCtx.Mul(&mid, &sum, half)
+		critPoints = append(critPoints, mid)
+	}
+	sort.Slice(critPoints, func(i, j int) bool { return critPoints[i].Cmp(&critPoints[j]) < 0 })
+
+	res := polyIsolationResult{
+		uncertain:      dIso.uncertain || dIso.outOfBoundsRoots > 0 || dIso.hasTangent,
+		budgetExceeded: dIso.budgetExceeded,
+	}
+
+	// Evaluate f at every critical point in 50-digit apd/v3.
+	critSigns := make([]int, len(critPoints))
+	for i := range critPoints {
+		_, _, sgn, normRes, evalErr := evalExpPolyDec(terms, &critPoints[i], budget)
+		if evalErr != nil {
+			res.budgetExceeded = *budget <= 0
+			res.uncertain = true
+			return res, nil
+		}
+		if sgn == 0 || normRes.Cmp(tangentTol) <= 0 {
+			res.hasTangent = true
+			critSigns[i] = 0
+		} else {
+			critSigns[i] = sgn
 		}
 	}
 
-	// Deduplicate simple roots found via sign changes & exact hits.
-	var uniqueRoots []bracket
-	addRoot := func(b bracket) {
-		mid := 0.5 * (b.lo + b.hi)
-		for _, ex := range uniqueRoots {
-			if math.Abs(0.5*(ex.lo+ex.hi)-mid) < 1e-4 {
+	// Helper to search an unbounded monotone ray (-inf, rightU] or [leftU, +inf).
+	searchLeftRay := func(rightU *apd.Decimal, sgnRight int) {
+		sgnNegInf := terms[len(terms)-1].sign
+		if sgnNegInf*sgnRight >= 0 {
+			return // Same sign as u -> -inf on a monotone ray -> 0 roots!
+		}
+		// Root PROVEN in (-inf, rightU)! Bracket by stepping left from rightU down to -uBound.
+		step := apd.New(1, 0)
+		two := apd.New(2, 0)
+		var cand apd.Decimal
+		for iter := 0; iter < 10; iter++ {
+			_, _ = xirrDecCtx.Sub(&cand, rightU, step)
+			if cand.Cmp(&negUBoundDec) < 0 {
+				cand.Set(&negUBoundDec)
+			}
+			_, _, sCand, _, evalErr := evalExpPolyDec(terms, &cand, budget)
+			if evalErr != nil {
+				res.uncertain = true
 				return
 			}
+			if sCand*sgnRight <= 0 {
+				_, br, ok := bisectDecRoot(terms, &cand, rightU, sCand, budget)
+				if !ok {
+					res.uncertain = true
+					return
+				}
+				res.roots = append(res.roots, br)
+				return
+			}
+			if cand.Cmp(&negUBoundDec) == 0 {
+				break
+			}
+			_, _ = xirrDecCtx.Mul(step, step, two)
 		}
-		uniqueRoots = append(uniqueRoots, b)
+		// Root is mathematically PROVEN to lie strictly below -uBound!
+		res.outOfBoundsRoots++
 	}
-	for _, rb := range rootBrackets {
-		addRoot(rb)
+
+	searchRightRay := func(leftU *apd.Decimal, sgnLeft int) {
+		sgnPosInf := terms[0].sign
+		if sgnLeft*sgnPosInf >= 0 {
+			return // Same sign as u -> +inf on a monotone ray -> 0 roots!
+		}
+		// Root PROVEN in (leftU, +inf)! Bracket by stepping right from leftU up to +uBound.
+		step := apd.New(1, 0)
+		two := apd.New(2, 0)
+		var cand apd.Decimal
+		for iter := 0; iter < 10; iter++ {
+			_, _ = xirrDecCtx.Add(&cand, leftU, step)
+			if cand.Cmp(uBoundDec) > 0 {
+				cand.Set(uBoundDec)
+			}
+			_, _, sCand, _, evalErr := evalExpPolyDec(terms, &cand, budget)
+			if evalErr != nil {
+				res.uncertain = true
+				return
+			}
+			if sgnLeft*sCand <= 0 {
+				_, br, ok := bisectDecRoot(terms, leftU, &cand, sgnLeft, budget)
+				if !ok {
+					res.uncertain = true
+					return
+				}
+				res.roots = append(res.roots, br)
+				return
+			}
+			if cand.Cmp(uBoundDec) == 0 {
+				break
+			}
+			_, _ = xirrDecCtx.Mul(step, step, two)
+		}
+		// Root is mathematically PROVEN to lie strictly above +uBound!
+		res.outOfBoundsRoots++
 	}
-	for _, hu := range exactHitUs {
-		// Check whether h changes sign around hu; if not, it's a tangent root!
-		vL, _, _, okL := evalShiftedF64(hu - 1e-4)
-		vR, _, _, okR := evalShiftedF64(hu + 1e-4)
-		if okL && okR && ((vL < 0 && vR > 0) || (vL > 0 && vR < 0)) {
-			addRoot(bracket{hu - 1e-4, hu + 1e-4})
-		} else {
-			hasTangentRoot = true
+
+	if len(critPoints) == 0 {
+		// h(u) has ZERO critical points -> strictly monotone on ALL of (-inf, +inf)!
+		sgnNegInf := terms[len(terms)-1].sign
+		sgnPosInf := terms[0].sign
+		if sgnNegInf*sgnPosInf >= 0 {
+			return res, nil // Strictly monotone with same sign at both infinities -> 0 roots!
+		}
+		// Exactly 1 root on (-inf, +inf): anchor at u=0 and search the ray with opposite sign!
+		zero := apd.New(0, 0)
+		_, _, sZero, rZero, evalErr := evalExpPolyDec(terms, zero, budget)
+		if evalErr != nil {
+			res.uncertain = true
+			return res, nil
+		}
+		if sZero == 0 || rZero.Cmp(tangentTol) <= 0 {
+			res.roots = append(res.roots, decBracket{lo: *zero, hi: *zero})
+			return res, nil
+		}
+		searchLeftRay(zero, sZero)
+		searchRightRay(zero, sZero)
+		return res, nil
+	}
+
+	// Partition (-inf, +inf) into monotone intervals: (-inf, c_0), (c_0, c_1), ..., (c_{r-1}, +inf).
+	if critSigns[0] != 0 {
+		searchLeftRay(&critPoints[0], critSigns[0])
+	}
+	for i := 0; i+1 < len(critPoints); i++ {
+		if critSigns[i] != 0 && critSigns[i+1] != 0 && critSigns[i]*critSigns[i+1] < 0 {
+			_, br, ok := bisectDecRoot(terms, &critPoints[i], &critPoints[i+1], critSigns[i], budget)
+			if !ok {
+				res.uncertain = true
+				return res, nil
+			}
+			res.roots = append(res.roots, br)
 		}
 	}
-
-	if len(uniqueRoots) >= 2 {
-		return XIRRResult{Status: "MULTIPLE_SOLUTIONS", ReasonCode: "AMBIGUOUS_MULTIPLE_IRR_ROOTS"}, nil
-	}
-	if hasTangentRoot {
-		return XIRRResult{Status: "AMBIGUOUS_ROOT", ReasonCode: "NON_SIMPLE_TANGENT_ROOT"}, nil
-	}
-	if len(uniqueRoots) == 0 {
-		return XIRRResult{Status: "NO_SOLUTION", ReasonCode: "NO_REAL_ROOT"}, nil
+	lastIdx := len(critPoints) - 1
+	if critSigns[lastIdx] != 0 {
+		searchRightRay(&critPoints[lastIdx], critSigns[lastIdx])
 	}
 
-	// Single simple root with S >= 2: verify asymptotic signs match an odd root count (no hidden extra root at infinity).
-	// As u -> +inf, h(u) has sign of c_0 (smallest t_0 = 0); as u -> -inf, h(u) has sign of c_last (largest t_m).
-	if cfs[0].sign == cfs[len(cfs)-1].sign {
-		// Same asymptotic sign at both ends => total roots (with multiplicity) must be even -> another root exists outside [-20, 20] or unproven!
-		return XIRRResult{Status: "AMBIGUOUS_ROOT", ReasonCode: "UNPROVEN_UNIQUENESS"}, nil
-	}
-
-	return refineAndVerifyDecimalXIRR(cfs, uniqueRoots[0].lo, uniqueRoots[0].hi)
+	return res, nil
 }
 
 // evalDecimalShifted computes h(u) = sum c_k * exp(-u * (t_k - tShift)) and sum |c_k| * exp(-u * (t_k - tShift)) in 50-digit apd/v3.
@@ -708,6 +1071,15 @@ func refineAndVerifyDecimalXIRR(cfs []consolidatedCF, uLoF, uHiF float64) (XIRRR
 	if err != nil {
 		return XIRRResult{Status: "NON_CONVERGENT", ReasonCode: "INVALID_BRACKET"}, nil
 	}
+	return refineAndVerifyDecimalXIRRDec(cfs, uLo, uHi)
+}
+
+func refineAndVerifyDecimalXIRRDec(cfs []consolidatedCF, uLoIn, uHiIn *apd.Decimal) (XIRRResult, error) {
+	var uLoVal, uHiVal apd.Decimal
+	uLoVal.Set(uLoIn)
+	uHiVal.Set(uHiIn)
+	uLo := &uLoVal
+	uHi := &uHiVal
 
 	vLo, scLo, err := evalDecimalShifted(cfs, uLo)
 	if err != nil || scLo.IsZero() {
