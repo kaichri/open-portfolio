@@ -15,7 +15,7 @@ import (
 // - GET  /api/v1/credit/history         -> portfolio_get_credit_history
 
 func (s *Server) handleGetCreditRisk(w http.ResponseWriter, r *http.Request) {
-	asOf, err := validateOptionalAsOf(r.URL.Query().Get("asOf"))
+	asOf, err := s.resolveAsOf(r.URL.Query().Get("asOf"))
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -29,7 +29,7 @@ func (s *Server) handleGetCreditRisk(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetCreditCollateral(w http.ResponseWriter, r *http.Request) {
-	asOf, err := validateOptionalAsOf(r.URL.Query().Get("asOf"))
+	asOf, err := s.resolveAsOf(r.URL.Query().Get("asOf"))
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -48,6 +48,9 @@ func (s *Server) handleGetCreditHistory(w http.ResponseWriter, r *http.Request) 
 		writeDomainError(w, r, err)
 		return
 	}
+	if to == "" {
+		to = s.todayLocalISO()
+	}
 	res, err := s.credit.GetCreditHistoryForFacility(r.Context(), r.URL.Query().Get("facilityId"), from, to)
 	if err != nil {
 		writeDomainError(w, r, err)
@@ -62,14 +65,12 @@ func (s *Server) handleStressTest(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, err)
 		return
 	}
-	if in.AsOf != "" {
-		norm, err := validateOptionalAsOf(in.AsOf)
-		if err != nil {
-			writeDomainError(w, r, err)
-			return
-		}
-		in.AsOf = norm
+	norm, err := s.resolveAsOf(in.AsOf)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
 	}
+	in.AsOf = norm
 	res, err := s.credit.SimulateStress(r.Context(), in)
 	if err != nil {
 		writeDomainError(w, r, err)
@@ -84,14 +85,12 @@ func (s *Server) handleSimulateTrade(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, err)
 		return
 	}
-	if in.AsOf != "" {
-		norm, err := validateOptionalAsOf(in.AsOf)
-		if err != nil {
-			writeDomainError(w, r, err)
-			return
-		}
-		in.AsOf = norm
+	norm, err := s.resolveAsOf(in.AsOf)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
 	}
+	in.AsOf = norm
 	res, err := s.credit.SimulateTrade(r.Context(), in)
 	if err != nil {
 		writeDomainError(w, r, err)

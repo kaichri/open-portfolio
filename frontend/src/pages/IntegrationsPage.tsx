@@ -462,7 +462,7 @@ export function IntegrationsPage({ scope }: { scope: PortfolioScope }) {
           action={
             <Link
               to="/imports"
-              search={{ scope }}
+              search={(prev) => ({ ...prev, scope })}
               className="inline-flex min-h-[36px] items-center gap-1.5 rounded-[6px] border border-[var(--op-divider)] bg-[var(--op-surface)] px-3 text-[12.5px] font-medium hover:bg-[var(--op-surface-subtle)]"
             >
               <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />

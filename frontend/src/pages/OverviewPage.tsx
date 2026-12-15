@@ -23,6 +23,7 @@ import {
 } from '@/lib/api';
 import { formatDateAT, formatEUR, formatPercent, formatQuantity } from '@/lib/format';
 import { useTheme } from '@/lib/theme';
+import { useValuationDate } from '@/lib/valuationDate';
 import { cn } from '@/lib/utils';
 import { AnimatedValue, Panel, PanelHeader, QueryErrorPanel, Skeleton, StatusBadge } from '@/components/ui/primitives';
 import { EChartBox } from '@/components/charts/EChartBox';
@@ -31,16 +32,17 @@ const RANGES: TimeRange[] = ['1M', '3M', 'YTD', '1J', 'MAX'];
 
 export function OverviewPage({ scope }: { scope: PortfolioScope }) {
   const { resolved } = useTheme();
+  const { asOf, ready } = useValuationDate();
   const [range, setRange] = useState<TimeRange>('1J');
   const [showValueSeries, setShowValueSeries] = useState(true);
   const [showInvestedSeries, setShowInvestedSeries] = useState(true);
   const [perfTab, setPerfTab] = useState<'twr' | 'drawdown'>('twr');
   const [showTableAlt, setShowTableAlt] = useState(false);
 
-  const summaryQ = useSummary(scope);
-  const perfQ = usePerformance(scope, range);
-  const allocQ = useAllocation(scope);
-  const posQ = usePositions(scope);
+  const summaryQ = useSummary(scope, asOf, ready);
+  const perfQ = usePerformance(scope, range, asOf, ready);
+  const allocQ = useAllocation(scope, asOf, ready);
+  const posQ = usePositions(scope, asOf, ready);
 
   const isDark = resolved === 'dark';
   const axisLabelColor = isDark ? '#A7B7C9' : '#4F6075';
@@ -328,7 +330,7 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
                       <Link
                         to="/positions/$instrumentId"
                         params={{ instrumentId: missingHolding.instrumentId }}
-                        search={{ scope }}
+                        search={(prev) => ({ ...prev, scope })}
                         className="underline font-medium"
                       >
                         {missingHolding.name}
@@ -420,7 +422,7 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
           <div className="border-t border-[var(--op-divider)] px-4 py-2.5 sm:px-5">
             <Link
               to="/financing"
-              search={{ scope }}
+              search={(prev) => ({ ...prev, scope })}
               className="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--op-accent)] hover:underline"
             >
               Risk Center &amp; Stresssimulation öffnen
@@ -621,7 +623,7 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
             title="Brutto-Allokation nach Anlageklasse"
             subtitle={`Nenner: Bruttovermögen ${formatEUR(dec(summary.grossEur))} (Schulden separat)`}
             action={
-              <Link to="/allocation" search={{ scope }} className="inline-flex items-center gap-1 text-[12.5px] font-medium text-[var(--op-accent)] hover:underline">
+              <Link to="/allocation" search={(prev) => ({ ...prev, scope })} className="inline-flex items-center gap-1 text-[12.5px] font-medium text-[var(--op-accent)] hover:underline">
                 Treemap
                 <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
               </Link>
@@ -635,7 +637,7 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
                 <Link
                   key={g.name}
                   to="/positions"
-                  search={{ scope, assetClass: g.name === 'Cash' ? undefined : g.name }}
+                  search={(prev) => ({ ...prev, scope, assetClass: g.name === 'Cash' ? undefined : g.name })}
                   className="block rounded-[6px] p-1.5 -mx-1.5 transition-colors hover:bg-[var(--op-surface-subtle)]"
                 >
                   <div className="flex items-baseline justify-between gap-2 text-[13px]">
@@ -660,7 +662,7 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
           title="Offene Positionen"
           subtitle={`${openHoldings.length} Positionen im aktiven Kontext`}
           action={
-            <Link to="/positions" search={{ scope }} className="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--op-accent)] hover:underline">
+            <Link to="/positions" search={(prev) => ({ ...prev, scope })} className="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--op-accent)] hover:underline">
               Alle Positionen &amp; Spalten
               <ChevronRight className="h-4 w-4" aria-hidden="true" />
             </Link>
@@ -688,7 +690,7 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
                       <Link
                         to="/positions/$instrumentId"
                         params={{ instrumentId: h.instrumentId }}
-                        search={{ scope }}
+                        search={(prev) => ({ ...prev, scope })}
                         className="font-medium text-[var(--op-text)] hover:text-[var(--op-accent)] hover:underline"
                       >
                         {h.name}

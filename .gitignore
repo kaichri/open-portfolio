@@ -2,6 +2,7 @@
 target/
 build/
 dist/
+*.tsbuildinfo
 node_modules/
 data/
 *.sqlite

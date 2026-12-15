@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import type { EChartsCoreOption } from 'echarts/core';
 import { dec, useIncome, type PortfolioScope } from '@/lib/api';
+import { useValuationDate } from '@/lib/valuationDate';
 import { formatEUR } from '@/lib/format';
 import { useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
@@ -11,7 +12,8 @@ const MONTHS = ['Jan', 'Feb', 'Mär', 'Apr', 'Mai', 'Jun', 'Jul', 'Aug', 'Sep', 
 
 export function IncomePage({ scope }: { scope: PortfolioScope }) {
   const { resolved } = useTheme();
-  const incQ = useIncome(scope);
+  const { asOf, ready } = useValuationDate();
+  const incQ = useIncome(scope, asOf, ready);
   const [interval, setInterval] = useState<'M' | 'Q'>('M');
   const [basis, setBasis] = useState<'net' | 'gross'>('net');
   const isDark = resolved === 'dark';

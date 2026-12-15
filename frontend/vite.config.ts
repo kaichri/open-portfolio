@@ -36,7 +36,7 @@ export default defineConfig({
         cleanupOutdatedCaches: true,
         globPatterns: ['**/*.{js,css,html,svg,woff2}'],
         navigateFallback: '/index.html',
-        navigateFallbackDenylist: [/^\/api\//, /^\/mcp/, /^\/healthz/],
+        navigateFallbackDenylist: [/^\/api\//, /^\/mcp/, /^\/healthz/, /^\/assets\//],
         runtimeCaching: [],
       },
     }),

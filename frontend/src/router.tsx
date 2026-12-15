@@ -8,6 +8,7 @@ import {
   useSearch,
 } from '@tanstack/react-router';
 import type { PortfolioScope } from '@/lib/api';
+import { isValidISODate, ValuationDateProvider } from '@/lib/valuationDate';
 import { AppShell } from '@/components/layout/AppShell';
 import { OverviewPage } from '@/pages/OverviewPage';
 import { PositionsPage } from '@/pages/PositionsPage';
@@ -22,6 +23,7 @@ import { FinancingPage } from '@/pages/FinancingPage';
 interface GlobalSearch {
   scope: PortfolioScope;
   assetClass?: string;
+  asOf?: string;
 }
 
 function validateScope(raw: unknown): PortfolioScope {
@@ -36,12 +38,13 @@ const rootRoute = createRootRoute({
   validateSearch: (search: Record<string, unknown>): GlobalSearch => ({
     scope: validateScope(search.scope),
     assetClass: typeof search.assetClass === 'string' ? search.assetClass : undefined,
+    asOf: isValidISODate(search.asOf) ? search.asOf : undefined,
   }),
   component: RootLayout,
 });
 
 function RootLayout() {
-  const { scope } = useSearch({ from: rootRoute.id });
+  const { scope, asOf } = useSearch({ from: rootRoute.id });
   const navigate = useNavigate();
 
   const onScopeChange = (next: PortfolioScope) => {
@@ -51,10 +54,19 @@ function RootLayout() {
     });
   };
 
+  const onAsOfChange = (next?: string) => {
+    void navigate({
+      to: '.',
+      search: (prev) => ({ ...prev, asOf: next }),
+    });
+  };
+
   return (
-    <AppShell scope={scope} onScopeChange={onScopeChange}>
-      <Outlet />
-    </AppShell>
+    <ValuationDateProvider urlAsOf={asOf} onUrlAsOfChange={onAsOfChange}>
+      <AppShell scope={scope} onScopeChange={onScopeChange}>
+        <Outlet />
+      </AppShell>
+    </ValuationDateProvider>
   );
 }
 

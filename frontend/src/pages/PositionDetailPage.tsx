@@ -1,8 +1,9 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { Link } from '@tanstack/react-router';
 import { ArrowLeft, ShieldCheck, ShieldOff } from 'lucide-react';
 import type { EChartsCoreOption } from 'echarts/core';
 import { dec, usePositionDetail, type PortfolioScope } from '@/lib/api';
+import { useValuationDate } from '@/lib/valuationDate';
 import { formatCurrency, formatDateAT, formatEUR, formatPercent, formatQuantity } from '@/lib/format';
 import { useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
@@ -17,8 +18,12 @@ export function PositionDetailPage({
   scope: PortfolioScope;
 }) {
   const { resolved } = useTheme();
-  const detailQ = usePositionDetail(instrumentId, scope);
+  const { asOf, isHistorical, ready } = useValuationDate();
+  const [offset, setOffset] = useState(0);
+  const pageSize = 50;
+  const detailQ = usePositionDetail(instrumentId, scope, asOf, { limit: pageSize, offset, enabled: ready });
   const isDark = resolved === 'dark';
+  const backSearch = isHistorical ? { scope, asOf } : { scope };
 
   const quotes = useMemo(() => detailQ.data?.quotes ?? [], [detailQ.data]);
 
@@ -71,7 +76,7 @@ export function PositionDetailPage({
     <div className="space-y-4">
       <Link
         to="/positions"
-        search={{ scope }}
+        search={backSearch}
         className="inline-flex min-h-[36px] items-center gap-1.5 text-[13px] font-medium text-[var(--op-accent)] hover:underline"
       >
         <ArrowLeft className="h-4 w-4" aria-hidden="true" />
@@ -162,6 +167,32 @@ export function PositionDetailPage({
             <EChartBox option={chartOption} height={260} ariaLabel={`Kursverlauf für ${holding.name}`} />
           )}
         </div>
+        {(detailQ.data.totalActivities ?? activities.length) > pageSize && (
+          <div className="flex items-center justify-between border-t border-[var(--op-divider)] px-4 py-2.5 text-[12.5px] text-[var(--op-muted)]">
+            <span className="tabular-nums">
+              Zeige {offset + 1}–{Math.min(offset + activities.length, detailQ.data.totalActivities ?? activities.length)} von{' '}
+              {detailQ.data.totalActivities ?? activities.length}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={offset === 0}
+                onClick={() => setOffset((v) => Math.max(0, v - pageSize))}
+                className="rounded-[5px] border border-[var(--op-divider)] px-2.5 py-1 text-[12px] font-medium text-[var(--op-text)] hover:bg-[var(--op-surface-subtle)] disabled:opacity-40"
+              >
+                Zurück
+              </button>
+              <button
+                type="button"
+                disabled={!detailQ.data.hasMore}
+                onClick={() => setOffset((v) => v + pageSize)}
+                className="rounded-[5px] border border-[var(--op-divider)] px-2.5 py-1 text-[12px] font-medium text-[var(--op-text)] hover:bg-[var(--op-surface-subtle)] disabled:opacity-40"
+              >
+                Weiter
+              </button>
+            </div>
+          </div>
+        )}
       </Panel>
 
       <Panel>
@@ -169,7 +200,7 @@ export function PositionDetailPage({
           title="Zugehörige Buchungen"
           subtitle="Direkte Verknüpfung zum unveränderlichen SQLite-Ledger"
           action={
-            <Link to="/activity" search={{ scope }} className="text-[12.5px] font-medium text-[var(--op-accent)] hover:underline">
+            <Link to="/activity" search={backSearch} className="text-[12.5px] font-medium text-[var(--op-accent)] hover:underline">
               Alle Aktivitäten anzeigen
             </Link>
           }
@@ -207,6 +238,32 @@ export function PositionDetailPage({
             })
           )}
         </div>
+        {(detailQ.data.totalActivities ?? activities.length) > pageSize && (
+          <div className="flex items-center justify-between border-t border-[var(--op-divider)] px-4 py-2.5 text-[12.5px] text-[var(--op-muted)]">
+            <span className="tabular-nums">
+              Zeige {offset + 1}–{Math.min(offset + activities.length, detailQ.data.totalActivities ?? activities.length)} von{' '}
+              {detailQ.data.totalActivities ?? activities.length}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={offset === 0}
+                onClick={() => setOffset((v) => Math.max(0, v - pageSize))}
+                className="rounded-[5px] border border-[var(--op-divider)] px-2.5 py-1 text-[12px] font-medium text-[var(--op-text)] hover:bg-[var(--op-surface-subtle)] disabled:opacity-40"
+              >
+                Zurück
+              </button>
+              <button
+                type="button"
+                disabled={!detailQ.data.hasMore}
+                onClick={() => setOffset((v) => v + pageSize)}
+                className="rounded-[5px] border border-[var(--op-divider)] px-2.5 py-1 text-[12px] font-medium text-[var(--op-text)] hover:bg-[var(--op-surface-subtle)] disabled:opacity-40"
+              >
+                Weiter
+              </button>
+            </div>
+          </div>
+        )}
       </Panel>
     </div>
   );

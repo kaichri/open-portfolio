@@ -1098,20 +1098,7 @@ func (s *Service) ListActivities(ctx context.Context, accountID string, limit in
 	})
 }
 
-// ListActivitiesFiltered applies scope, account, provider, instrument, and date filters in SQL BEFORE LIMIT (K28).
-func (s *Service) ListActivitiesFiltered(ctx context.Context, f ActivityFilter) ([]Event, error) {
-	limit := f.Limit
-	if limit <= 0 || limit > 500 {
-		limit = 100
-	}
-	query := `
-		SELECT e.id, e.event_type, e.trade_date, e.booking_date, e.value_date, e.status,
-		       e.revision_number, e.correction_group_id, e.reverses_event_id, e.transfer_group_id,
-		       e.primary_account_id, e.source_type, e.external_reference, e.semantic_fingerprint,
-		       e.import_batch_id, e.import_item_id, e.notes, e.created_at
-		FROM ledger_events e
-		JOIN accounts a ON a.id = e.primary_account_id
-	`
+func buildActivityWhere(f ActivityFilter) (string, []any) {
 	var where []string
 	var args []any
 	if strings.TrimSpace(f.AccountID) != "" {
@@ -1142,10 +1129,38 @@ func (s *Service) ListActivitiesFiltered(ctx context.Context, f ActivityFilter) 
 		where = append(where, "e.trade_date <= ?")
 		args = append(args, strings.TrimSpace(f.To))
 	}
-	if len(where) > 0 {
-		query += " WHERE " + strings.Join(where, " AND ")
+	if len(where) == 0 {
+		return "", args
 	}
-	query += " ORDER BY e.trade_date DESC, e.created_at DESC, e.id DESC LIMIT ?"
+	return " WHERE " + strings.Join(where, " AND "), args
+}
+
+// CountActivitiesFiltered returns the exact total matching activity count for pagination (K37).
+func (s *Service) CountActivitiesFiltered(ctx context.Context, f ActivityFilter) (int, error) {
+	whereSQL, args := buildActivityWhere(f)
+	query := `SELECT COUNT(*) FROM ledger_events e JOIN accounts a ON a.id = e.primary_account_id` + whereSQL
+	var total int
+	if err := s.store.ReadDB().QueryRowContext(ctx, query, args...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// ListActivitiesFiltered applies scope, account, provider, instrument, and date filters in SQL BEFORE LIMIT (K28/K37).
+func (s *Service) ListActivitiesFiltered(ctx context.Context, f ActivityFilter) ([]Event, error) {
+	limit := f.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	whereSQL, args := buildActivityWhere(f)
+	query := `
+		SELECT e.id, e.event_type, e.trade_date, e.booking_date, e.value_date, e.status,
+		       e.revision_number, e.correction_group_id, e.reverses_event_id, e.transfer_group_id,
+		       e.primary_account_id, e.source_type, e.external_reference, e.semantic_fingerprint,
+		       e.import_batch_id, e.import_item_id, e.notes, e.created_at
+		FROM ledger_events e
+		JOIN accounts a ON a.id = e.primary_account_id
+	` + whereSQL + " ORDER BY e.trade_date DESC, e.created_at DESC, e.id DESC LIMIT ?"
 	args = append(args, limit)
 	if f.Offset > 0 {
 		query += " OFFSET ?"

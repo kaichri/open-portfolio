@@ -1977,19 +1977,38 @@ func (e *Engine) publishPerformanceSnapshotIfCurrent(ctx context.Context, scopeK
 // GetIncome aggregates booked dividends (gross, tax, net) by year and month strictly in apd/v3
 // with event-level scoping & historical FX conversion (K18/K45).
 func (e *Engine) GetIncome(ctx context.Context, rawScope string) (IncomeResponse, error) {
+	return e.GetIncomeAsOf(ctx, rawScope, "")
+}
+
+// GetIncomeAsOf aggregates booked dividends up to optional asOf date (K09/K18/K45).
+func (e *Engine) GetIncomeAsOf(ctx context.Context, rawScope, rawAsOf string) (IncomeResponse, error) {
+	asOf := strings.TrimSpace(rawAsOf)
+	if asOf != "" {
+		tAsOf, err := domain.ParseISODate(asOf)
+		if err != nil {
+			return IncomeResponse{}, err
+		}
+		asOf = tAsOf.Format("2006-01-02")
+	}
 	var resp IncomeResponse
 	err := e.store.WithReadTx(ctx, func(ctx context.Context, rtx *sql.Tx) error {
 		sf, err := resolveScopeTx(ctx, rtx, rawScope)
 		if err != nil {
 			return err
 		}
-		rows, err := rtx.QueryContext(ctx, `
+		q := `
 			SELECT e.id, e.trade_date, l.account_id, l.leg_role, l.amount, l.currency
 			FROM ledger_events e
 			JOIN ledger_legs l ON l.event_id = e.id
 			WHERE e.status = 'POSTED'
 			  AND e.event_type = 'DIVIDEND'
-		`)
+		`
+		var args []any
+		if asOf != "" {
+			q += " AND e.trade_date <= ?"
+			args = append(args, asOf)
+		}
+		rows, err := rtx.QueryContext(ctx, q, args...)
 		if err != nil {
 			return err
 		}

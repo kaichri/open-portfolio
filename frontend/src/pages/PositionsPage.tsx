@@ -11,6 +11,7 @@ import {
 } from '@tanstack/react-table';
 import { ArrowDown, ArrowUp, ArrowUpDown, Columns3, RotateCcw, Search } from 'lucide-react';
 import { dec, usePositions, type PortfolioScope, type ValuedPositionDTO } from '@/lib/api';
+import { useValuationDate } from '@/lib/valuationDate';
 import { formatEUR, formatPercent, formatQuantity } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Panel, QueryErrorPanel, Skeleton, StatusBadge } from '@/components/ui/primitives';
@@ -34,7 +35,8 @@ export function PositionsPage({
   scope: PortfolioScope;
   initialAssetClass?: string;
 }) {
-  const posQ = usePositions(scope);
+  const { asOf, ready } = useValuationDate();
+  const posQ = usePositions(scope, asOf, ready);
   const [searchText, setSearchText] = useState('');
   const [statusFilter, setStatusFilter] = useState<'OPEN' | 'CLOSED' | 'ALL'>('OPEN');
   const [assetFilter, setAssetFilter] = useState<string>(initialAssetClass ?? 'ALL');
@@ -98,7 +100,7 @@ export function PositionsPage({
               <Link
                 to="/positions/$instrumentId"
                 params={{ instrumentId: h.instrumentId }}
-                search={{ scope }}
+                search={(prev) => ({ ...prev, scope })}
                 className="font-medium text-[var(--op-text)] hover:text-[var(--op-accent)] hover:underline"
               >
                 {h.name}
@@ -411,7 +413,7 @@ export function PositionsPage({
                       <Link
                         to="/positions/$instrumentId"
                         params={{ instrumentId: h.instrumentId }}
-                        search={{ scope }}
+                        search={(prev) => ({ ...prev, scope })}
                         className="block text-[14.5px] font-semibold text-[var(--op-text)] hover:text-[var(--op-accent)]"
                       >
                         {h.name}

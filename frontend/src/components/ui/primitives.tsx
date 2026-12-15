@@ -100,6 +100,14 @@ export function QueryErrorPanel({
   onRetry: () => void;
 }) {
   const detail = error instanceof Error ? error.message : 'Unbekannter Verbindungsfehler';
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : undefined;
+  const requestId =
+    typeof error === 'object' && error !== null && 'requestId' in error && typeof (error as { requestId?: unknown }).requestId === 'string'
+      ? (error as { requestId: string }).requestId
+      : undefined;
   return (
     <Panel className="p-6" role="alert">
       <div className="flex items-start gap-3">
@@ -107,6 +115,13 @@ export function QueryErrorPanel({
         <div className="min-w-0 flex-1">
           <h2 className="text-[15px] font-semibold text-[var(--op-text)]">{title}</h2>
           <p className="mt-1 text-[13px] text-[var(--op-muted)]">{detail}</p>
+          {(code || requestId) && (
+            <p className="mt-1 font-mono-data text-[11.5px] text-[var(--op-muted)]">
+              {code ? `Code: ${code}` : ''}
+              {code && requestId ? ' · ' : ''}
+              {requestId ? `Request-ID: ${requestId}` : ''}
+            </p>
+          )}
           <button
             type="button"
             onClick={onRetry}

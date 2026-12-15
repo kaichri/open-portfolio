@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import { useNavigate } from '@tanstack/react-router';
 import type { EChartsCoreOption } from 'echarts/core';
 import { dec, useAllocation, type PortfolioScope } from '@/lib/api';
+import { useValuationDate } from '@/lib/valuationDate';
 import { formatEUR, formatPercent } from '@/lib/format';
 import { useTheme } from '@/lib/theme';
 import { Panel, PanelHeader, QueryErrorPanel, Skeleton, StatusBadge } from '@/components/ui/primitives';
@@ -9,8 +10,9 @@ import { EChartBox } from '@/components/charts/EChartBox';
 
 export function AllocationPage({ scope }: { scope: PortfolioScope }) {
   const { resolved } = useTheme();
+  const { asOf, ready } = useValuationDate();
   const navigate = useNavigate();
-  const allocQ = useAllocation(scope);
+  const allocQ = useAllocation(scope, asOf, ready);
   const isDark = resolved === 'dark';
 
   const treemapOption: EChartsCoreOption = useMemo(() => {

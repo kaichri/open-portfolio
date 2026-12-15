@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -432,8 +433,15 @@ func TestBenchmark20kBookings10Years(t *testing.T) {
 			durs[i] = time.Since(ts)
 		}
 		sort.Slice(durs, func(i, j int) bool { return durs[i] < durs[j] })
-		p50 = durs[len(durs)/2]
-		p95Idx := int(float64(len(durs)-1) * 0.95)
+		p50Idx := int(math.Ceil(0.50*float64(len(durs)))) - 1
+		if p50Idx < 0 {
+			p50Idx = 0
+		}
+		p95Idx := int(math.Ceil(0.95*float64(len(durs)))) - 1
+		if p95Idx < 0 {
+			p95Idx = 0
+		}
+		p50 = durs[p50Idx]
 		p95 = durs[p95Idx]
 		return cold, p50, p95
 	}
@@ -509,5 +517,14 @@ func TestBenchmark20kBookings10Years(t *testing.T) {
 	}
 	if credP95 > 100*time.Millisecond {
 		t.Errorf("GetCreditDetail p95 %v exceeded 100ms budget", credP95)
+	}
+	if perf1YP95 > 100*time.Millisecond {
+		t.Errorf("GetPerformance(1Y) warm p95 %v exceeded 100ms budget", perf1YP95)
+	}
+	if perfMaxP95 > 100*time.Millisecond {
+		t.Errorf("GetPerformance(10Y) warm p95 %v exceeded 100ms budget", perfMaxP95)
+	}
+	if perfMaxCold > 1000*time.Millisecond {
+		t.Errorf("GetPerformance(10Y) cold %v exceeded 1000ms budget", perfMaxCold)
 	}
 }

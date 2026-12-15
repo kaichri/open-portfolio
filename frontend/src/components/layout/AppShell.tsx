@@ -23,13 +23,13 @@ import {
 import { cn } from '@/lib/utils';
 import { useTheme, type ThemeMode } from '@/lib/theme';
 import {
-  DEFAULT_AS_OF,
   useAccounts,
   useCreateSavedView,
   useDeleteSavedView,
   useSavedViews,
   type PortfolioScope,
 } from '@/lib/api';
+import { useValuationDate } from '@/lib/valuationDate';
 import { formatDateAT } from '@/lib/format';
 import { StatusBadge } from '@/components/ui/primitives';
 
@@ -77,6 +77,8 @@ export function AppShell({
   children: React.ReactNode;
 }) {
   const { mode, setMode } = useTheme();
+  const { asOf, isHistorical, syntheticMode, timezone, setAsOf, resetAsOf } = useValuationDate();
+  const navSearch = isHistorical ? { scope, asOf } : { scope };
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [viewModalOpen, setViewModalOpen] = useState(false);
   const [newViewName, setNewViewName] = useState('');
@@ -267,7 +269,7 @@ export function AppShell({
               <Link
                 key={item.to}
                 to={item.to}
-                search={{ scope }}
+                search={navSearch}
                 aria-current={active ? 'page' : undefined}
                 className={cn(
                   'flex min-h-[40px] items-center justify-between gap-2.5 rounded-[6px] px-2.5 py-2 text-[13.5px] font-medium transition-colors',
@@ -384,7 +386,7 @@ export function AppShell({
                     <Link
                       key={item.to}
                       to={item.to}
-                      search={{ scope }}
+                      search={navSearch}
                       className={cn(
                         'flex min-h-[44px] items-center justify-between rounded-[6px] px-3 text-[14px] font-medium',
                         active
@@ -427,8 +429,31 @@ export function AppShell({
               <span>{activeSummary.subtitle}</span>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <StatusBadge variant="accent">Live Go-API · Synthetischer Testbestand</StatusBadge>
-              <span className="tabular-nums">Stichtag {formatDateAT(DEFAULT_AS_OF)}</span>
+              <StatusBadge variant={syntheticMode ? 'accent' : 'neutral'}>
+                {syntheticMode ? 'Live Go-API · Synthetischer Testbestand' : `Live Go-API · ${timezone}`}
+              </StatusBadge>
+              <label className="inline-flex items-center gap-1.5 text-[12px] text-[var(--op-muted)]">
+                <span>Stichtag</span>
+                <input
+                  type="date"
+                  aria-label="Bewertungsstichtag"
+                  value={asOf}
+                  onChange={(e) => {
+                    if (e.target.value) setAsOf(e.target.value);
+                  }}
+                  className="h-[26px] rounded-[5px] border border-[var(--op-divider)] bg-[var(--op-surface)] px-1.5 text-[12px] font-medium tabular-nums text-[var(--op-text)]"
+                />
+              </label>
+              <span className="sr-only tabular-nums">Stichtag {formatDateAT(asOf)}</span>
+              {isHistorical && (
+                <button
+                  type="button"
+                  onClick={resetAsOf}
+                  className="rounded-[5px] border border-[var(--op-divider)] px-2 py-0.5 text-[11px] font-medium text-[var(--op-accent)] hover:bg-[var(--op-accent-soft)]"
+                >
+                  Aktuell
+                </button>
+              )}
             </div>
           </div>
 
@@ -561,7 +586,7 @@ export function AppShell({
             <Link
               key={item.to}
               to={item.to}
-              search={{ scope }}
+              search={navSearch}
               className={cn(
                 'flex min-h-[44px] min-w-[60px] flex-col items-center justify-center gap-0.5 rounded-[6px] px-2 text-[11px] font-medium',
                 active ? 'text-[var(--op-accent)]' : 'text-[var(--op-muted)]',

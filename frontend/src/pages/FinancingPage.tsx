@@ -15,7 +15,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
-  DEFAULT_AS_OF,
+  ApiProblemError,
   apiFetch,
   dec,
   useCreditCollateral,
@@ -31,6 +31,7 @@ import {
   type StressRequestDTO,
   type StressResponseDTO,
 } from '@/lib/api';
+import { computeRangeStart, useValuationDate } from '@/lib/valuationDate';
 import { useTheme } from '@/lib/theme';
 import { formatDateAT, formatEUR, formatPercent, formatQuantity } from '@/lib/format';
 import { cn } from '@/lib/utils';
@@ -67,11 +68,13 @@ function limitingLabel(factor: string): string {
 
 export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
   const { resolved } = useTheme();
+  const { asOf, ready } = useValuationDate();
   const isDark = resolved === 'dark';
 
-  const riskQ = useCreditRisk(DEFAULT_AS_OF);
-  const colQ = useCreditCollateral(DEFAULT_AS_OF);
-  const histQ = useCreditHistory('2025-01-01', DEFAULT_AS_OF);
+  const historyFrom = useMemo(() => computeRangeStart(asOf, '1J'), [asOf]);
+  const riskQ = useCreditRisk(asOf, ready);
+  const colQ = useCreditCollateral(asOf, ready);
+  const histQ = useCreditHistory(historyFrom, asOf, ready);
   const scenQ = useStressScenarios();
   const saveScenMut = useSaveStressScenario();
   const delScenMut = useDeleteStressScenario();
@@ -109,7 +112,7 @@ export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
 
   const stressReq: StressRequestDTO = useMemo(() => {
     const req: StressRequestDTO = {
-      asOf: DEFAULT_AS_OF,
+      asOf,
       scenarioName: activePresetName,
       globalDropPct: globalDrop.toFixed(2),
       globalLendingReductionPct: lendingReduction.toFixed(2),
@@ -135,7 +138,7 @@ export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
     }
     if (Object.keys(cleanInstFactors).length > 0) req.instrumentLendingFactorsPct = cleanInstFactors;
     return req;
-  }, [activePresetName, globalDrop, useClassDrops, equityDrop, etfDrop, etcDrop, lendingReduction, creditDelta, rateDelta, instDrops, instFactors]);
+  }, [asOf, activePresetName, globalDrop, useClassDrops, equityDrop, etfDrop, etcDrop, lendingReduction, creditDelta, rateDelta, instDrops, instFactors]);
 
   const stressQ = useRunStressTest(stressReq, !!riskQ.data);
 
@@ -149,7 +152,7 @@ export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
   // Evaluate saved scenarios side-by-side via backend read-only stress endpoint
   const scenarios = scenQ.data?.items ?? [];
   useEffect(() => {
-    if (!scenarios.length) return;
+    if (!scenarios.length || !ready || !riskQ.data) return;
     let cancelled = false;
     void (async () => {
       const entries = await Promise.all(
@@ -158,7 +161,7 @@ export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
             const res = await apiFetch<StressResponseDTO>('/api/v1/credit/stress', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ ...sc.config, asOf: DEFAULT_AS_OF, scenarioName: sc.name }),
+              body: JSON.stringify({ ...sc.config, asOf, scenarioName: sc.name }),
             });
             return [sc.id, res] as const;
           } catch {
@@ -176,7 +179,7 @@ export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
     return () => {
       cancelled = true;
     };
-  }, [scenarios]);
+  }, [scenarios, asOf, ready, riskQ.data]);
 
   const applyScenarioConfig = (name: string, cfg: StressRequestDTO) => {
     setActivePresetName(name);
@@ -220,7 +223,7 @@ export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
     e.preventDefault();
     if (!tradeInstId) return;
     await tradeMut.mutateAsync({
-      asOf: DEFAULT_AS_OF,
+      asOf,
       side: tradeSide,
       instrumentId: tradeInstId,
       grossAmountEur: tradeGross,
@@ -303,6 +306,24 @@ export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
   }, [histQ.data, isDark]);
 
   if (riskQ.isError) {
+    if (riskQ.error instanceof ApiProblemError && riskQ.error.status === 404) {
+      return (
+        <Panel className="p-6">
+          <div className="flex items-start gap-3">
+            <Info className="mt-0.5 h-5 w-5 shrink-0 text-[var(--op-accent)]" aria-hidden="true" />
+            <div className="space-y-1.5">
+              <h1 className="text-[18px] font-bold">Noch keine Kreditfazilität konfiguriert</h1>
+              <p className="text-[13px] text-[var(--op-muted)]">
+                In dieser Datenbank wurde noch kein Flatex-Wertpapierkredit angelegt. Sobald eine Kreditfazilität samt qualifizierter Flatex-Konten und Beleihungsfaktoren erfasst ist, berechnet das Risk Center Kreditrahmen, Puffer und Stressszenarien deterministisch im Backend.
+              </p>
+              <p className="text-[12px] text-[var(--op-muted)]">
+                Hinweis (IN-04): Es werden niemals stillschweigend Standard-Beleihungssätze oder Coinbase-Bestände als Sicherheit angesetzt.
+              </p>
+            </div>
+          </div>
+        </Panel>
+      );
+    }
     return (
       <QueryErrorPanel
         title="Kredit- und Risikomodell konnte nicht geladen werden"
@@ -499,7 +520,7 @@ export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
               2 · Flatex-Meldung (extern)
             </span>
             <StatusBadge variant={br.available ? 'neutral' : 'warning'}>
-              {br.available ? `Stand ${formatDateAT(br.asOf ?? DEFAULT_AS_OF)}` : 'Nicht erfasst'}
+              {br.available ? `Stand ${formatDateAT(br.asOf ?? asOf)}` : 'Nicht erfasst'}
             </StatusBadge>
           </div>
           {br.available ? (

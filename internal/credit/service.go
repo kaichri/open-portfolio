@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"dev.openportfolio/app/internal/account"
@@ -19,12 +20,19 @@ import (
 	"github.com/google/uuid"
 )
 
-const snapshotStaleDaysThreshold = 7
+const (
+	snapshotStaleDaysThreshold = 7
+	maxCreditCacheEntries      = 32
+)
 
 type Service struct {
 	store      *db.Store
 	accounts   *account.Service
 	marketdata *marketdata.Service
+
+	cacheMu   sync.RWMutex
+	colCache  map[string][]byte
+	riskCache map[string][]byte
 }
 
 func NewService(store *db.Store, acctSvc *account.Service, mdSvc *marketdata.Service) *Service {
@@ -32,7 +40,67 @@ func NewService(store *db.Store, acctSvc *account.Service, mdSvc *marketdata.Ser
 		store:      store,
 		accounts:   acctSvc,
 		marketdata: mdSvc,
+		colCache:   map[string][]byte{},
+		riskCache:  map[string][]byte{},
 	}
+}
+
+func creditCacheKey(facilityID, normDate string, rev int64) string {
+	return fmt.Sprintf("%s|%s|%d", strings.TrimSpace(facilityID), normDate, rev)
+}
+
+func (s *Service) getCachedCol(key string) (CollateralResponse, bool) {
+	s.cacheMu.RLock()
+	raw, ok := s.colCache[key]
+	s.cacheMu.RUnlock()
+	if !ok {
+		return CollateralResponse{}, false
+	}
+	var out CollateralResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return CollateralResponse{}, false
+	}
+	return out, true
+}
+
+func (s *Service) putCachedCol(key string, val CollateralResponse) {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return
+	}
+	s.cacheMu.Lock()
+	if len(s.colCache) >= maxCreditCacheEntries {
+		clear(s.colCache)
+	}
+	s.colCache[key] = raw
+	s.cacheMu.Unlock()
+}
+
+func (s *Service) getCachedRisk(key string) (CreditRiskResponse, bool) {
+	s.cacheMu.RLock()
+	raw, ok := s.riskCache[key]
+	s.cacheMu.RUnlock()
+	if !ok {
+		return CreditRiskResponse{}, false
+	}
+	var out CreditRiskResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return CreditRiskResponse{}, false
+	}
+	return out, true
+}
+
+func (s *Service) putCachedRisk(key string, val CreditRiskResponse) {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return
+	}
+	s.cacheMu.Lock()
+	if len(s.riskCache) >= maxCreditCacheEntries {
+		clear(s.riskCache)
+	}
+	s.riskCache[key] = raw
+	s.cacheMu.Unlock()
 }
 
 func validateRuleSource(src RuleSource) (RuleSource, error) {
@@ -543,6 +611,16 @@ func (s *Service) UpsertScenario(ctx context.Context, in UpsertStressScenarioInp
 		presetInt = 1
 	}
 	err = s.store.WithWriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if !in.IsPreset {
+			var existingPreset int
+			qErr := tx.QueryRowContext(ctx, `SELECT is_preset FROM credit_stress_scenarios WHERE name = ?`, name).Scan(&existingPreset)
+			if qErr == nil && existingPreset == 1 {
+				return domain.ConflictError("PRESET_NAME_RESERVED", "preset scenario name is reserved and cannot be overwritten")
+			}
+			if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+				return qErr
+			}
+		}
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO credit_stress_scenarios (id, name, description, config_json, is_preset, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -799,8 +877,19 @@ func (s *Service) GetCollateralForFacility(ctx context.Context, facilityID, asOf
 	if err != nil {
 		return CollateralResponse{}, err
 	}
+	if curRev, err := s.store.InputRevision(ctx); err == nil {
+		if cached, ok := s.getCachedCol(creditCacheKey(facilityID, normDate, curRev)); ok {
+			return cached, nil
+		}
+	}
 	var resp CollateralResponse
+	var snapRev int64
 	err = s.store.WithReadTx(ctx, func(ctx context.Context, rtx *sql.Tx) error {
+		var revErr error
+		snapRev, revErr = db.InputRevisionTx(ctx, rtx)
+		if revErr != nil {
+			return revErr
+		}
 		fac, err := getFlatexFacilityTx(ctx, rtx, facilityID)
 		if err != nil {
 			return err
@@ -812,6 +901,9 @@ func (s *Service) GetCollateralForFacility(ctx context.Context, facilityID, asOf
 		resp, err = getCollateralTx(ctx, rtx, fac, acctByID, instByID, normDate)
 		return err
 	})
+	if err == nil && snapRev > 0 {
+		s.putCachedCol(creditCacheKey(facilityID, normDate, snapRev), resp)
+	}
 	return resp, err
 }
 
@@ -1185,8 +1277,19 @@ func (s *Service) GetCreditRiskForFacility(ctx context.Context, facilityID, asOf
 	if err != nil {
 		return CreditRiskResponse{}, err
 	}
+	if curRev, err := s.store.InputRevision(ctx); err == nil {
+		if cached, ok := s.getCachedRisk(creditCacheKey(facilityID, normDate, curRev)); ok {
+			return cached, nil
+		}
+	}
 	var resp CreditRiskResponse
+	var snapRev int64
 	err = s.store.WithReadTx(ctx, func(ctx context.Context, rtx *sql.Tx) error {
+		var revErr error
+		snapRev, revErr = db.InputRevisionTx(ctx, rtx)
+		if revErr != nil {
+			return revErr
+		}
 		fac, err := getFlatexFacilityTx(ctx, rtx, facilityID)
 		if err != nil {
 			return err
@@ -1301,6 +1404,9 @@ func (s *Service) GetCreditRiskForFacility(ctx context.Context, facilityID, asOf
 		}
 		return nil
 	})
+	if err == nil && snapRev > 0 {
+		s.putCachedRisk(creditCacheKey(facilityID, normDate, snapRev), resp)
+	}
 	return resp, err
 }
 

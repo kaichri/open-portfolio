@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, RotateCcw, Search } from 'lucide-react';
 import { dec, useActivities, type ActivityDTO, type PortfolioScope } from '@/lib/api';
+import { useValuationDate } from '@/lib/valuationDate';
 import { formatCurrency, formatDateAT, formatEUR, formatQuantity } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Panel, QueryErrorPanel, Skeleton, StatusBadge } from '@/components/ui/primitives';
@@ -44,7 +45,10 @@ function eventLabel(ev: ActivityDTO): string {
 }
 
 export function ActivityPage({ scope }: { scope: PortfolioScope }) {
-  const actQ = useActivities(scope);
+  const { asOf, ready } = useValuationDate();
+  const [offset, setOffset] = useState(0);
+  const pageSize = 100;
+  const actQ = useActivities(scope, { to: asOf, limit: pageSize, offset, enabled: ready });
   const [typeFilter, setTypeFilter] = useState<string>('ALL');
   const [search, setSearch] = useState('');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -92,11 +96,33 @@ export function ActivityPage({ scope }: { scope: PortfolioScope }) {
 
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="text-[22px] font-bold tracking-[-0.02em]">Aktivitäten &amp; Ledger</h1>
-        <p className="text-[13px] text-[var(--op-muted)]">
-          {filtered.length} Buchungen aus SQLite · Monatssummen beziehen sich auf die aktuelle Filterauswahl
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <h1 className="text-[22px] font-bold tracking-[-0.02em]">Aktivitäten &amp; Ledger</h1>
+          <p className="text-[13px] text-[var(--op-muted)]">
+            {filtered.length} von {actQ.data?.total ?? filtered.length} Buchungen bis {formatDateAT(asOf)} · Monatssummen beziehen sich auf die aktuelle Filterauswahl
+          </p>
+        </div>
+        {(actQ.data?.total ?? 0) > pageSize && (
+          <div className="flex items-center gap-2 text-[12.5px]">
+            <button
+              type="button"
+              disabled={offset === 0}
+              onClick={() => setOffset((v) => Math.max(0, v - pageSize))}
+              className="rounded-[6px] border border-[var(--op-divider)] px-3 py-1.5 font-medium hover:bg-[var(--op-surface-subtle)] disabled:opacity-40"
+            >
+              Zurück
+            </button>
+            <button
+              type="button"
+              disabled={!actQ.data?.hasMore}
+              onClick={() => setOffset((v) => v + pageSize)}
+              className="rounded-[6px] border border-[var(--op-divider)] px-3 py-1.5 font-medium hover:bg-[var(--op-surface-subtle)] disabled:opacity-40"
+            >
+              Weiter
+            </button>
+          </div>
+        )}
       </div>
 
       <Panel className="p-3 sm:p-4">

@@ -10,9 +10,11 @@ import (
 	"log/slog"
 	"net/http"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata"
 
 	"dev.openportfolio/app/internal/account"
 	"dev.openportfolio/app/internal/backup"
@@ -37,11 +39,20 @@ type Config struct {
 	ConfigFiles    []string
 	Timezone       string
 	SyntheticMode  bool // Only honored in development mode for opt-in synthetic Coinbase fixture client
+	SyntheticAsOf  string
+	Now            func() time.Time // Optional injectable clock for deterministic timezone/midnight testing (K09)
 	CoinbaseClient coinbase.ReadOnlyClient
+}
+
+type apiRoutePattern struct {
+	segments []string
+	methods  []string
 }
 
 type Server struct {
 	cfg        Config
+	loc        *time.Location
+	nowFn      func() time.Time
 	store      *db.Store
 	accounts   *account.Service
 	ledger     *ledger.Service
@@ -52,6 +63,7 @@ type Server struct {
 	coinbase   *coinbase.Service
 	credit     *credit.Service
 	extractor  imports.PdfTextExtractor
+	apiRoutes  []apiRoutePattern
 	handler    http.Handler
 }
 
@@ -94,8 +106,24 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 	cbSyncSvc.SetReceiptsDir(cfg.ReceiptsDir)
 	creditSvc := credit.NewService(store, acctSvc, mdSvc)
 
+	tzName := strings.TrimSpace(cfg.Timezone)
+	if tzName == "" {
+		tzName = "Europe/Vienna"
+	}
+	loc, err := time.LoadLocation(tzName)
+	if err != nil {
+		return nil, fmt.Errorf("invalid timezone %q: %w", tzName, err)
+	}
+	cfg.Timezone = tzName
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
 	s := &Server{
 		cfg:        cfg,
+		loc:        loc,
+		nowFn:      nowFn,
 		store:      store,
 		accounts:   acctSvc,
 		ledger:     ledgerSvc,
@@ -109,86 +137,100 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 	}
 
 	mux := http.NewServeMux()
+	routeMethods := map[string][]string{}
+	registerAPI := func(method, pattern string, h http.HandlerFunc) {
+		mux.HandleFunc(method+" "+pattern, h)
+		routeMethods[pattern] = append(routeMethods[pattern], method)
+	}
+
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 
 	// Portfolios & Saved Views (separate, consolidated & custom)
-	mux.HandleFunc("GET /api/v1/portfolios", s.handleListPortfolios)
-	mux.HandleFunc("POST /api/v1/portfolios", s.handleCreatePortfolio)
-	mux.HandleFunc("PATCH /api/v1/portfolios/{id}", s.handleUpdatePortfolio)
-	mux.HandleFunc("GET /api/v1/views", s.handleListViews)
-	mux.HandleFunc("POST /api/v1/views", s.handleCreateView)
-	mux.HandleFunc("PUT /api/v1/views/{id}", s.handleUpdateView)
-	mux.HandleFunc("DELETE /api/v1/views/{id}", s.handleDeleteView)
+	registerAPI(http.MethodGet, "/api/v1/portfolios", s.handleListPortfolios)
+	registerAPI(http.MethodPost, "/api/v1/portfolios", s.handleCreatePortfolio)
+	registerAPI(http.MethodPatch, "/api/v1/portfolios/{id}", s.handleUpdatePortfolio)
+	registerAPI(http.MethodGet, "/api/v1/views", s.handleListViews)
+	registerAPI(http.MethodPost, "/api/v1/views", s.handleCreateView)
+	registerAPI(http.MethodPut, "/api/v1/views/{id}", s.handleUpdateView)
+	registerAPI(http.MethodDelete, "/api/v1/views/{id}", s.handleDeleteView)
 
 	// Accounts, Instruments & Credit Facilities
-	mux.HandleFunc("GET /api/v1/accounts", s.handleListAccounts)
-	mux.HandleFunc("POST /api/v1/accounts", s.handleCreateAccount)
-	mux.HandleFunc("GET /api/v1/accounts/{id}/balance", s.handleAccountBalance)
-	mux.HandleFunc("GET /api/v1/instruments", s.handleListInstruments)
-	mux.HandleFunc("POST /api/v1/instruments", s.handleCreateInstrument)
-	mux.HandleFunc("POST /api/v1/credit-facilities", s.handleCreateCreditFacility)
-	mux.HandleFunc("GET /api/v1/credit-facilities/{id}", s.handleGetCreditFacility)
-	mux.HandleFunc("POST /api/v1/credit-facilities/{id}/collateral-accounts", s.handleAssignCollateral)
+	registerAPI(http.MethodGet, "/api/v1/accounts", s.handleListAccounts)
+	registerAPI(http.MethodPost, "/api/v1/accounts", s.handleCreateAccount)
+	registerAPI(http.MethodGet, "/api/v1/accounts/{id}/balance", s.handleAccountBalance)
+	registerAPI(http.MethodGet, "/api/v1/instruments", s.handleListInstruments)
+	registerAPI(http.MethodPost, "/api/v1/instruments", s.handleCreateInstrument)
+	registerAPI(http.MethodPost, "/api/v1/credit-facilities", s.handleCreateCreditFacility)
+	registerAPI(http.MethodGet, "/api/v1/credit-facilities/{id}", s.handleGetCreditFacility)
+	registerAPI(http.MethodPost, "/api/v1/credit-facilities/{id}/collateral-accounts", s.handleAssignCollateral)
 
 	// Ledger, Transfers, Positions & Costs
-	mux.HandleFunc("GET /api/v1/activities", s.handleListActivities)
-	mux.HandleFunc("POST /api/v1/activities", s.handlePostActivity)
-	mux.HandleFunc("GET /api/v1/activities/{id}", s.handleGetActivity)
-	mux.HandleFunc("POST /api/v1/activities/{id}/revisions", s.handleReviseActivity)
-	mux.HandleFunc("POST /api/v1/transfers", s.handlePostTransfer)
-	mux.HandleFunc("POST /api/v1/transfers/{groupId}/revisions", s.handleReviseTransferGroup)
+	registerAPI(http.MethodGet, "/api/v1/activities", s.handleListActivities)
+	registerAPI(http.MethodPost, "/api/v1/activities", s.handlePostActivity)
+	registerAPI(http.MethodGet, "/api/v1/activities/{id}", s.handleGetActivity)
+	registerAPI(http.MethodPost, "/api/v1/activities/{id}/revisions", s.handleReviseActivity)
+	registerAPI(http.MethodPost, "/api/v1/transfers", s.handlePostTransfer)
+	registerAPI(http.MethodPost, "/api/v1/transfers/{groupId}/revisions", s.handleReviseTransferGroup)
 	// Valuation, Performance, Allocation, Income, Credit & Market Data (M2b/M2c)
-	mux.HandleFunc("GET /api/v1/summary", s.handleGetSummary)
-	mux.HandleFunc("GET /api/v1/positions", s.handleListPositions)
-	mux.HandleFunc("GET /api/v1/positions/{instrumentId}", s.handleGetPositionDetail)
-	mux.HandleFunc("GET /api/v1/performance", s.handleGetPerformance)
-	mux.HandleFunc("GET /api/v1/allocation", s.handleGetAllocation)
-	mux.HandleFunc("GET /api/v1/income", s.handleGetIncome)
-	mux.HandleFunc("GET /api/v1/credit", s.handleGetCredit)
+	registerAPI(http.MethodGet, "/api/v1/summary", s.handleGetSummary)
+	registerAPI(http.MethodGet, "/api/v1/positions", s.handleListPositions)
+	registerAPI(http.MethodGet, "/api/v1/positions/{instrumentId}", s.handleGetPositionDetail)
+	registerAPI(http.MethodGet, "/api/v1/performance", s.handleGetPerformance)
+	registerAPI(http.MethodGet, "/api/v1/allocation", s.handleGetAllocation)
+	registerAPI(http.MethodGet, "/api/v1/income", s.handleGetIncome)
+	registerAPI(http.MethodGet, "/api/v1/credit", s.handleGetCredit)
 
 	// M4 Credit, Versioned Collateral, History & Read-Only Stress/Trade Simulators (MCP-ready REST contracts)
-	mux.HandleFunc("GET /api/v1/credit/risk", s.handleGetCreditRisk)
-	mux.HandleFunc("GET /api/v1/credit/collateral", s.handleGetCreditCollateral)
-	mux.HandleFunc("GET /api/v1/credit/history", s.handleGetCreditHistory)
-	mux.HandleFunc("POST /api/v1/credit/stress", s.handleStressTest)
-	mux.HandleFunc("POST /api/v1/credit/simulate-trade", s.handleSimulateTrade)
-	mux.HandleFunc("GET /api/v1/credit/lending-factors", s.handleListLendingFactors)
-	mux.HandleFunc("POST /api/v1/credit/lending-factors", s.handleUpsertLendingFactor)
-	mux.HandleFunc("GET /api/v1/credit/rates", s.handleListCreditRates)
-	mux.HandleFunc("POST /api/v1/credit/rates", s.handleUpsertCreditRate)
-	mux.HandleFunc("GET /api/v1/credit/reported-snapshots", s.handleListReportedSnapshots)
-	mux.HandleFunc("POST /api/v1/credit/reported-snapshots", s.handleUpsertReportedSnapshot)
-	mux.HandleFunc("GET /api/v1/credit/scenarios", s.handleListStressScenarios)
-	mux.HandleFunc("POST /api/v1/credit/scenarios", s.handleUpsertStressScenario)
-	mux.HandleFunc("DELETE /api/v1/credit/scenarios/{id}", s.handleDeleteStressScenario)
-	mux.HandleFunc("POST /api/v1/market-data/prices", s.handleUpsertPrices)
-	mux.HandleFunc("POST /api/v1/market-data/fx", s.handleUpsertFX)
-	mux.HandleFunc("GET /api/v1/costs", s.handleGetCosts)
+	registerAPI(http.MethodGet, "/api/v1/credit/risk", s.handleGetCreditRisk)
+	registerAPI(http.MethodGet, "/api/v1/credit/collateral", s.handleGetCreditCollateral)
+	registerAPI(http.MethodGet, "/api/v1/credit/history", s.handleGetCreditHistory)
+	registerAPI(http.MethodPost, "/api/v1/credit/stress", s.handleStressTest)
+	registerAPI(http.MethodPost, "/api/v1/credit/simulate-trade", s.handleSimulateTrade)
+	registerAPI(http.MethodGet, "/api/v1/credit/lending-factors", s.handleListLendingFactors)
+	registerAPI(http.MethodPost, "/api/v1/credit/lending-factors", s.handleUpsertLendingFactor)
+	registerAPI(http.MethodGet, "/api/v1/credit/rates", s.handleListCreditRates)
+	registerAPI(http.MethodPost, "/api/v1/credit/rates", s.handleUpsertCreditRate)
+	registerAPI(http.MethodGet, "/api/v1/credit/reported-snapshots", s.handleListReportedSnapshots)
+	registerAPI(http.MethodPost, "/api/v1/credit/reported-snapshots", s.handleUpsertReportedSnapshot)
+	registerAPI(http.MethodGet, "/api/v1/credit/scenarios", s.handleListStressScenarios)
+	registerAPI(http.MethodPost, "/api/v1/credit/scenarios", s.handleUpsertStressScenario)
+	registerAPI(http.MethodDelete, "/api/v1/credit/scenarios/{id}", s.handleDeleteStressScenario)
+	registerAPI(http.MethodPost, "/api/v1/market-data/prices", s.handleUpsertPrices)
+	registerAPI(http.MethodPost, "/api/v1/market-data/fx", s.handleUpsertFX)
+	registerAPI(http.MethodGet, "/api/v1/costs", s.handleGetCosts)
 
 	// Two-phase Imports & Historical Parqet Migration Preparation
-	mux.HandleFunc("GET /api/v1/imports", s.handleListImports)
-	mux.HandleFunc("POST /api/v1/imports", s.handleCreateImport)
-	mux.HandleFunc("GET /api/v1/imports/migration/plan", s.handleGetMigrationPlan)
-	mux.HandleFunc("PUT /api/v1/imports/migration/policies", s.handleUpsertCutoverPolicy)
-	mux.HandleFunc("GET /api/v1/imports/{batchId}", s.handleGetImport)
-	mux.HandleFunc("POST /api/v1/imports/{batchId}/commit", s.handleCommitImport)
+	registerAPI(http.MethodGet, "/api/v1/imports", s.handleListImports)
+	registerAPI(http.MethodPost, "/api/v1/imports", s.handleCreateImport)
+	registerAPI(http.MethodGet, "/api/v1/imports/migration/plan", s.handleGetMigrationPlan)
+	registerAPI(http.MethodPut, "/api/v1/imports/migration/policies", s.handleUpsertCutoverPolicy)
+	registerAPI(http.MethodGet, "/api/v1/imports/{batchId}", s.handleGetImport)
+	registerAPI(http.MethodPost, "/api/v1/imports/{batchId}/commit", s.handleCommitImport)
 
 	// Coinbase Read-Only Integration, CSV Fallback & Per-Asset Balance Reconciliation (M3)
-	mux.HandleFunc("GET /api/v1/integrations/coinbase", s.handleCoinbaseStatus)
-	mux.HandleFunc("POST /api/v1/integrations/coinbase/sync", s.handleCoinbaseSync)
-	mux.HandleFunc("POST /api/v1/integrations/coinbase/reconcile", s.handleCoinbaseReconcile)
-	mux.HandleFunc("POST /api/v1/integrations/coinbase/csv-import", s.handleCoinbaseCSVImport)
+	registerAPI(http.MethodGet, "/api/v1/integrations/coinbase", s.handleCoinbaseStatus)
+	registerAPI(http.MethodPost, "/api/v1/integrations/coinbase/sync", s.handleCoinbaseSync)
+	registerAPI(http.MethodPost, "/api/v1/integrations/coinbase/reconcile", s.handleCoinbaseReconcile)
+	registerAPI(http.MethodPost, "/api/v1/integrations/coinbase/csv-import", s.handleCoinbaseCSVImport)
 
 	// Admin Backup & Verification
-	mux.HandleFunc("POST /api/v1/admin/backups", s.handleCreateBackup)
-	mux.HandleFunc("POST /api/v1/admin/backups/verify", s.handleVerifyBackup)
+	registerAPI(http.MethodPost, "/api/v1/admin/backups", s.handleCreateBackup)
+	registerAPI(http.MethodPost, "/api/v1/admin/backups/verify", s.handleVerifyBackup)
+
+	for pat, methods := range routeMethods {
+		sort.Strings(methods)
+		s.apiRoutes = append(s.apiRoutes, apiRoutePattern{
+			segments: strings.Split(strings.Trim(pat, "/"), "/"),
+			methods:  methods,
+		})
+	}
 
 	// Embedded SPA via go:embed (serves React/Vite dist in M2+ and M1 status shell today)
 	assetsFS, err := web.Assets()
 	if err != nil {
 		return nil, err
 	}
-	mux.Handle("/", spaHandler(assetsFS))
+	mux.Handle("/", s.spaHandler(assetsFS))
 
 	s.handler = s.withSecurityAndCaching(mux)
 	return s, nil
@@ -210,6 +252,23 @@ func isSafeRequestID(v string) bool {
 	return true
 }
 
+const defaultCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+
+func (s *Server) todayLocalISO() string {
+	return s.nowFn().In(s.loc).Format("2006-01-02")
+}
+
+func (s *Server) resolveAsOf(raw string) (string, error) {
+	v, err := validateOptionalAsOf(raw)
+	if err != nil {
+		return "", err
+	}
+	if v == "" {
+		return s.todayLocalISO(), nil
+	}
+	return v, nil
+}
+
 func (s *Server) withSecurityAndCaching(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqID := strings.TrimSpace(r.Header.Get("X-Request-Id"))
@@ -220,6 +279,7 @@ func (s *Server) withSecurityAndCaching(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
 
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			// Financial API responses must never be cached by browser or Service Worker.
@@ -234,6 +294,8 @@ func (s *Server) withSecurityAndCaching(next http.Handler) http.Handler {
 					return
 				}
 			}
+		} else {
+			w.Header().Set("Content-Security-Policy", defaultCSP)
 		}
 
 		next.ServeHTTP(w, r)
@@ -241,14 +303,25 @@ func (s *Server) withSecurityAndCaching(next http.Handler) http.Handler {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":       "ok",
-		"service":      "openportfolio",
-		"milestone":    "M4",
-		"pdfExtractor": s.extractor.BackendName(),
-		"timezone":     s.cfg.Timezone,
-		"timestampUtc": time.Now().UTC().Format(time.RFC3339),
-	})
+	now := s.nowFn()
+	payload := map[string]any{
+		"status":        "ok",
+		"service":       "openportfolio",
+		"milestone":     "M4",
+		"pdfExtractor":  s.extractor.BackendName(),
+		"timezone":      s.cfg.Timezone,
+		"serverDate":    now.In(s.loc).Format("2006-01-02"),
+		"timestampUtc":  now.UTC().Format(time.RFC3339),
+		"syntheticMode": s.cfg.SyntheticMode,
+	}
+	if s.cfg.SyntheticMode {
+		synAsOf := strings.TrimSpace(s.cfg.SyntheticAsOf)
+		if synAsOf == "" {
+			synAsOf = "2026-12-11"
+		}
+		payload["syntheticAsOf"] = synAsOf
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleListPortfolios(w http.ResponseWriter, r *http.Request) {
@@ -543,6 +616,11 @@ func (s *Server) handleListActivities(w http.ResponseWriter, r *http.Request) {
 		filter.Offset = v
 	}
 
+	total, err := s.ledger.CountActivitiesFiltered(r.Context(), filter)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
 	items, err := s.ledger.ListActivitiesFiltered(r.Context(), filter)
 	if err != nil {
 		writeDomainError(w, r, err)
@@ -585,7 +663,17 @@ func (s *Server) handleListActivities(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, ea)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+	effLimit := filter.Limit
+	if effLimit <= 0 || effLimit > 500 {
+		effLimit = 100
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":   out,
+		"total":   total,
+		"limit":   effLimit,
+		"offset":  filter.Offset,
+		"hasMore": filter.Offset+len(out) < total,
+	})
 }
 
 func (s *Server) handlePostActivity(w http.ResponseWriter, r *http.Request) {
@@ -704,7 +792,7 @@ func validateOptionalRange(rawFrom, rawTo string) (string, string, error) {
 
 func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
 	scope := r.URL.Query().Get("scope")
-	asOf, err := validateOptionalAsOf(r.URL.Query().Get("asOf"))
+	asOf, err := s.resolveAsOf(r.URL.Query().Get("asOf"))
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -719,7 +807,7 @@ func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListPositions(w http.ResponseWriter, r *http.Request) {
 	scope := r.URL.Query().Get("scope")
-	asOf, err := validateOptionalAsOf(r.URL.Query().Get("asOf"))
+	asOf, err := s.resolveAsOf(r.URL.Query().Get("asOf"))
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -754,11 +842,35 @@ func (s *Server) handleListPositions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetPositionDetail(w http.ResponseWriter, r *http.Request) {
-	scope := r.URL.Query().Get("scope")
-	asOf, err := validateOptionalAsOf(r.URL.Query().Get("asOf"))
+	q := r.URL.Query()
+	scope := q.Get("scope")
+	asOf, err := s.resolveAsOf(q.Get("asOf"))
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
+	}
+	fromDate, toDate, err := validateOptionalRange(q.Get("from"), q.Get("to"))
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	limit := 200
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		v, err := strconv.Atoi(rawLimit)
+		if err != nil || v <= 0 || v > 500 {
+			writeDomainError(w, r, domain.ValidationError("INVALID_LIMIT", "limit must be between 1 and 500"))
+			return
+		}
+		limit = v
+	}
+	offset := 0
+	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
+		v, err := strconv.Atoi(rawOffset)
+		if err != nil || v < 0 {
+			writeDomainError(w, r, domain.ValidationError("INVALID_OFFSET", "offset must be a non-negative integer"))
+			return
+		}
+		offset = v
 	}
 	instID := r.PathValue("instrumentId")
 
@@ -774,32 +886,79 @@ func (s *Server) handleGetPositionDetail(w http.ResponseWriter, r *http.Request)
 			break
 		}
 	}
+	// K37: Strict scope isolation — never fall back to scope=all and leak foreign depot positions.
 	if found == nil {
-		// Fall back across all scopes if user navigated directly by instrumentId
-		allItems, _, err := s.valuation.EvaluatePositions(r.Context(), "all", asOf)
-		if err == nil {
-			for i := range allItems {
-				if allItems[i].InstrumentID == instID {
-					found = &allItems[i]
-					break
-				}
-			}
-		}
-	}
-	if found == nil {
-		writeDomainError(w, r, domain.NotFoundError("POSITION_NOT_FOUND", "position not found"))
+		writeDomainError(w, r, domain.NotFoundError("POSITION_NOT_FOUND", "position not found in requested scope"))
 		return
 	}
-	quotes, _ := s.marketdata.ListPriceSeries(r.Context(), instID, "2020-01-01", summary.AsOf)
-	instActs, _ := s.ledger.ListActivitiesFiltered(r.Context(), ledger.ActivityFilter{
+	priceFrom := "1900-01-01"
+	if fromDate != "" {
+		priceFrom = fromDate
+	}
+	effectiveTo := summary.AsOf
+	if toDate != "" && toDate < effectiveTo {
+		effectiveTo = toDate
+	}
+	quotes, err := s.marketdata.ListPriceSeries(r.Context(), instID, priceFrom, effectiveTo)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	actFilter := ledger.ActivityFilter{
+		AccountID:    strings.TrimSpace(q.Get("accountId")),
 		InstrumentID: instID,
-		Limit:        200,
-	})
+		From:         fromDate,
+		To:           effectiveTo,
+		Limit:        limit,
+		Offset:       offset,
+	}
+	rawScope := strings.TrimSpace(scope)
+	lowerScope := strings.ToLower(rawScope)
+	switch {
+	case lowerScope == "flatex":
+		actFilter.Provider = string(account.ProviderFlatex)
+	case lowerScope == "coinbase":
+		actFilter.Provider = string(account.ProviderCoinbase)
+	case strings.HasPrefix(lowerScope, "view:"):
+		sv, err := s.accounts.GetSavedView(r.Context(), rawScope[5:])
+		if err != nil {
+			writeDomainError(w, r, err)
+			return
+		}
+		if len(sv.AccountIDs) == 0 {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"position":        found,
+				"asOf":            summary.AsOf,
+				"quotes":          quotes,
+				"activities":      []ledger.Event{},
+				"totalActivities": 0,
+				"limit":           limit,
+				"offset":          offset,
+				"hasMore":         false,
+			})
+			return
+		}
+		actFilter.AccountIDs = sv.AccountIDs
+	}
+	totalActs, err := s.ledger.CountActivitiesFiltered(r.Context(), actFilter)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	instActs, err := s.ledger.ListActivitiesFiltered(r.Context(), actFilter)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"position":   found,
-		"asOf":       summary.AsOf,
-		"quotes":     quotes,
-		"activities": instActs,
+		"position":        found,
+		"asOf":            summary.AsOf,
+		"quotes":          quotes,
+		"activities":      instActs,
+		"totalActivities": totalActs,
+		"limit":           limit,
+		"offset":          offset,
+		"hasMore":         offset+len(instActs) < totalActs,
 	})
 }
 
@@ -809,6 +968,9 @@ func (s *Server) handleGetPerformance(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
+	}
+	if toDate == "" {
+		toDate = s.todayLocalISO()
 	}
 	res, err := s.valuation.GetPerformance(r.Context(), scope, fromDate, toDate)
 	if err != nil {
@@ -820,7 +982,7 @@ func (s *Server) handleGetPerformance(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetAllocation(w http.ResponseWriter, r *http.Request) {
 	scope := r.URL.Query().Get("scope")
-	asOf, err := validateOptionalAsOf(r.URL.Query().Get("asOf"))
+	asOf, err := s.resolveAsOf(r.URL.Query().Get("asOf"))
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -835,7 +997,12 @@ func (s *Server) handleGetAllocation(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetIncome(w http.ResponseWriter, r *http.Request) {
 	scope := r.URL.Query().Get("scope")
-	res, err := s.valuation.GetIncome(r.Context(), scope)
+	asOf, err := validateOptionalAsOf(r.URL.Query().Get("asOf"))
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	res, err := s.valuation.GetIncomeAsOf(r.Context(), scope, asOf)
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -845,7 +1012,7 @@ func (s *Server) handleGetIncome(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetCredit(w http.ResponseWriter, r *http.Request) {
 	scope := r.URL.Query().Get("scope")
-	asOf, err := validateOptionalAsOf(r.URL.Query().Get("asOf"))
+	asOf, err := s.resolveAsOf(r.URL.Query().Get("asOf"))
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -1046,10 +1213,54 @@ func (s *Server) handleVerifyBackup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, m)
 }
 
-func spaHandler(assets fs.FS) http.Handler {
+func (s *Server) matchAllowedMethods(urlPath string) []string {
+	segs := strings.Split(strings.Trim(path.Clean(urlPath), "/"), "/")
+	for _, rt := range s.apiRoutes {
+		if len(rt.segments) != len(segs) {
+			continue
+		}
+		matched := true
+		for i, patSeg := range rt.segments {
+			if strings.HasPrefix(patSeg, "{") && strings.HasSuffix(patSeg, "}") {
+				if segs[i] == "" {
+					matched = false
+					break
+				}
+				continue
+			}
+			if patSeg != segs[i] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return rt.methods
+		}
+	}
+	return nil
+}
+
+func isStaticAssetPath(clean string) bool {
+	if strings.HasPrefix(clean, "assets/") {
+		return true
+	}
+	ext := strings.ToLower(path.Ext(clean))
+	switch ext {
+	case ".js", ".mjs", ".css", ".map", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff", ".woff2", ".ttf", ".json", ".webmanifest", ".txt", ".xml":
+		return true
+	}
+	return false
+}
+
+func (s *Server) spaHandler(assets fs.FS) http.Handler {
 	fileServer := http.FileServer(http.FS(assets))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
+			if allowed := s.matchAllowedMethods(r.URL.Path); len(allowed) > 0 {
+				w.Header().Set("Allow", strings.Join(allowed, ", "))
+				writeProblem(w, w.Header().Get("X-Request-Id"), http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "HTTP method not allowed for this endpoint")
+				return
+			}
 			writeProblem(w, w.Header().Get("X-Request-Id"), http.StatusNotFound, "ENDPOINT_NOT_FOUND", "API route not found")
 			return
 		}
@@ -1066,7 +1277,17 @@ func spaHandler(assets fs.FS) http.Handler {
 			fileServer.ServeHTTP(w, r)
 			return
 		}
-		// SPA fallback to index.html for client-side routes.
+		// K32: Missing static assets MUST return 404, never mask failures with index.html.
+		if isStaticAssetPath(clean) {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
+		// SPA fallback to index.html for client-side navigation routes only.
 		w.Header().Set("Cache-Control", "no-cache")
 		data, err := fs.ReadFile(assets, "index.html")
 		if err != nil {

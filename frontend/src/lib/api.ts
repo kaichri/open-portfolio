@@ -1,11 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { computeRangeStart, todayInViennaISO } from '@/lib/valuationDate';
 
 export type PortfolioScope = 'all' | 'flatex' | 'coinbase' | `view:${string}`;
 export type TimeRange = '1M' | '3M' | 'YTD' | '1J' | 'MAX';
 export type QuoteQuality = 'CURRENT' | 'STALE' | 'MISSING';
-
-// Default evaluation date aligned to the synthetic test portfolio reference clock (Europe/Vienna).
-export const DEFAULT_AS_OF = '2026-12-11';
 
 export class ApiProblemError extends Error {
   status: number;
@@ -192,6 +190,18 @@ export interface PositionDetailDTO {
   asOf: string;
   quotes: PriceQuoteDTO[];
   activities: ActivityDTO[];
+  totalActivities?: number;
+  limit?: number;
+  offset?: number;
+  hasMore?: boolean;
+}
+
+export interface ActivitiesPageDTO {
+  items: ActivityDTO[];
+  total?: number;
+  limit?: number;
+  offset?: number;
+  hasMore?: boolean;
 }
 
 export interface SeriesPointDTO {
@@ -335,76 +345,119 @@ export interface AccountDTO {
   collateralEligible: boolean;
 }
 
-function rangeStartDate(range: TimeRange): string {
-  switch (range) {
-    case '1M':
-      return '2026-11-11';
-    case '3M':
-      return '2026-09-11';
-    case 'YTD':
-      return '2026-01-01';
-    case '1J':
-      return '2026-01-15';
-    case 'MAX':
-    default:
-      return '2024-01-01';
-  }
-}
-
-export function useSummary(scope: PortfolioScope, asOf = DEFAULT_AS_OF) {
+export function useSummary(scope: PortfolioScope, asOf?: string, enabled = true) {
+  const effectiveAsOf = asOf ?? todayInViennaISO();
   return useQuery({
-    queryKey: ['summary', scope, asOf],
-    queryFn: () => apiFetch<SummaryDTO>(`/api/v1/summary?scope=${scope}&asOf=${asOf}`),
+    queryKey: ['summary', scope, effectiveAsOf],
+    enabled: enabled && Boolean(effectiveAsOf),
+    queryFn: () =>
+      apiFetch<SummaryDTO>(`/api/v1/summary?scope=${encodeURIComponent(scope)}&asOf=${encodeURIComponent(effectiveAsOf)}`),
   });
 }
 
-export function usePositions(scope: PortfolioScope, asOf = DEFAULT_AS_OF) {
+export function usePositions(scope: PortfolioScope, asOf?: string, enabled = true) {
+  const effectiveAsOf = asOf ?? todayInViennaISO();
   return useQuery({
-    queryKey: ['positions', scope, asOf],
-    queryFn: () => apiFetch<PositionsListDTO>(`/api/v1/positions?scope=${scope}&asOf=${asOf}`),
+    queryKey: ['positions', scope, effectiveAsOf],
+    enabled: enabled && Boolean(effectiveAsOf),
+    queryFn: () =>
+      apiFetch<PositionsListDTO>(
+        `/api/v1/positions?scope=${encodeURIComponent(scope)}&asOf=${encodeURIComponent(effectiveAsOf)}`,
+      ),
   });
 }
 
-export function usePositionDetail(instrumentId: string, scope: PortfolioScope, asOf = DEFAULT_AS_OF) {
+export function usePositionDetail(
+  instrumentId: string,
+  scope: PortfolioScope,
+  asOf?: string,
+  opts?: { limit?: number; offset?: number; enabled?: boolean },
+) {
+  const effectiveAsOf = asOf ?? todayInViennaISO();
+  const limit = opts?.limit ?? 50;
+  const offset = opts?.offset ?? 0;
+  const enabled = opts?.enabled ?? true;
   return useQuery({
-    queryKey: ['position-detail', instrumentId, scope, asOf],
-    queryFn: () => apiFetch<PositionDetailDTO>(`/api/v1/positions/${encodeURIComponent(instrumentId)}?scope=${scope}&asOf=${asOf}`),
+    queryKey: ['position-detail', instrumentId, scope, effectiveAsOf, limit, offset],
+    enabled: enabled && Boolean(effectiveAsOf) && Boolean(instrumentId),
+    queryFn: () =>
+      apiFetch<PositionDetailDTO>(
+        `/api/v1/positions/${encodeURIComponent(instrumentId)}?scope=${encodeURIComponent(scope)}&asOf=${encodeURIComponent(effectiveAsOf)}&limit=${limit}&offset=${offset}`,
+      ),
   });
 }
 
-export function usePerformance(scope: PortfolioScope, range: TimeRange, asOf = DEFAULT_AS_OF) {
-  const from = rangeStartDate(range);
+export function usePerformance(scope: PortfolioScope, range: TimeRange, asOf?: string, enabled = true) {
+  const effectiveAsOf = asOf ?? todayInViennaISO();
+  const from = computeRangeStart(effectiveAsOf, range);
   return useQuery({
-    queryKey: ['performance', scope, from, asOf],
-    queryFn: () => apiFetch<PerformanceDTO>(`/api/v1/performance?scope=${scope}&from=${from}&to=${asOf}`),
+    queryKey: ['performance', scope, range, from, effectiveAsOf],
+    enabled: enabled && Boolean(effectiveAsOf),
+    queryFn: () =>
+      apiFetch<PerformanceDTO>(
+        `/api/v1/performance?scope=${encodeURIComponent(scope)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(effectiveAsOf)}`,
+      ),
   });
 }
 
-export function useAllocation(scope: PortfolioScope, asOf = DEFAULT_AS_OF) {
+export function useAllocation(scope: PortfolioScope, asOf?: string, enabled = true) {
+  const effectiveAsOf = asOf ?? todayInViennaISO();
   return useQuery({
-    queryKey: ['allocation', scope, asOf],
-    queryFn: () => apiFetch<AllocationDTO>(`/api/v1/allocation?scope=${scope}&asOf=${asOf}`),
+    queryKey: ['allocation', scope, effectiveAsOf],
+    enabled: enabled && Boolean(effectiveAsOf),
+    queryFn: () =>
+      apiFetch<AllocationDTO>(
+        `/api/v1/allocation?scope=${encodeURIComponent(scope)}&asOf=${encodeURIComponent(effectiveAsOf)}`,
+      ),
   });
 }
 
-export function useActivities(scope: PortfolioScope) {
+export function useActivities(
+  scope: PortfolioScope,
+  opts?: { to?: string; from?: string; limit?: number; offset?: number; enabled?: boolean },
+) {
+  const limit = opts?.limit ?? 100;
+  const offset = opts?.offset ?? 0;
+  const to = opts?.to;
+  const from = opts?.from;
+  const enabled = opts?.enabled ?? true;
   return useQuery({
-    queryKey: ['activities', scope],
-    queryFn: () => apiFetch<{ items: ActivityDTO[] }>(`/api/v1/activities?scope=${scope}&limit=200`),
+    queryKey: ['activities', scope, from ?? '', to ?? '', limit, offset],
+    enabled,
+    queryFn: () => {
+      const qs = new URLSearchParams({
+        scope,
+        limit: String(limit),
+        offset: String(offset),
+      });
+      if (from) qs.set('from', from);
+      if (to) qs.set('to', to);
+      return apiFetch<ActivitiesPageDTO>(`/api/v1/activities?${qs.toString()}`);
+    },
   });
 }
 
-export function useIncome(scope: PortfolioScope) {
+export function useIncome(scope: PortfolioScope, asOf?: string, enabled = true) {
   return useQuery({
-    queryKey: ['income', scope],
-    queryFn: () => apiFetch<IncomeDTO>(`/api/v1/income?scope=${scope}`),
+    queryKey: ['income', scope, asOf ?? ''],
+    enabled,
+    queryFn: () => {
+      const qs = new URLSearchParams({ scope });
+      if (asOf) qs.set('asOf', asOf);
+      return apiFetch<IncomeDTO>(`/api/v1/income?${qs.toString()}`);
+    },
   });
 }
 
-export function useCredit(scope: PortfolioScope, asOf = DEFAULT_AS_OF) {
+export function useCredit(scope: PortfolioScope, asOf?: string, enabled = true) {
+  const effectiveAsOf = asOf ?? todayInViennaISO();
   return useQuery({
-    queryKey: ['credit', scope, asOf],
-    queryFn: () => apiFetch<CreditDetailDTO>(`/api/v1/credit?scope=${scope}&asOf=${asOf}`),
+    queryKey: ['credit', scope, effectiveAsOf],
+    enabled: enabled && Boolean(effectiveAsOf),
+    queryFn: () =>
+      apiFetch<CreditDetailDTO>(
+        `/api/v1/credit?scope=${encodeURIComponent(scope)}&asOf=${encodeURIComponent(effectiveAsOf)}`,
+      ),
   });
 }
 
@@ -950,26 +1003,34 @@ export interface SavedStressScenarioDTO {
   updatedAt: string;
 }
 
-export function useCreditRisk(asOf: string = DEFAULT_AS_OF) {
+export function useCreditRisk(asOf?: string, enabled = true) {
+  const effectiveAsOf = asOf ?? todayInViennaISO();
   return useQuery({
-    queryKey: ['credit-risk', asOf],
-    queryFn: () => apiFetch<CreditRiskResponseDTO>(`/api/v1/credit/risk?asOf=${encodeURIComponent(asOf)}`),
+    queryKey: ['credit-risk', effectiveAsOf],
+    enabled: enabled && Boolean(effectiveAsOf),
+    queryFn: () => apiFetch<CreditRiskResponseDTO>(`/api/v1/credit/risk?asOf=${encodeURIComponent(effectiveAsOf)}`),
   });
 }
 
-export function useCreditCollateral(asOf: string = DEFAULT_AS_OF) {
+export function useCreditCollateral(asOf?: string, enabled = true) {
+  const effectiveAsOf = asOf ?? todayInViennaISO();
   return useQuery({
-    queryKey: ['credit-collateral', asOf],
-    queryFn: () => apiFetch<CollateralResponseDTO>(`/api/v1/credit/collateral?asOf=${encodeURIComponent(asOf)}`),
+    queryKey: ['credit-collateral', effectiveAsOf],
+    enabled: enabled && Boolean(effectiveAsOf),
+    queryFn: () =>
+      apiFetch<CollateralResponseDTO>(`/api/v1/credit/collateral?asOf=${encodeURIComponent(effectiveAsOf)}`),
   });
 }
 
-export function useCreditHistory(from = '2025-01-01', to = DEFAULT_AS_OF) {
+export function useCreditHistory(from?: string, to?: string, enabled = true) {
+  const effectiveTo = to ?? todayInViennaISO();
+  const effectiveFrom = from ?? computeRangeStart(effectiveTo, '1J');
   return useQuery({
-    queryKey: ['credit-history', from, to],
+    queryKey: ['credit-history', effectiveFrom, effectiveTo],
+    enabled: enabled && Boolean(effectiveTo),
     queryFn: () =>
       apiFetch<CreditHistoryResponseDTO>(
-        `/api/v1/credit/history?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
+        `/api/v1/credit/history?from=${encodeURIComponent(effectiveFrom)}&to=${encodeURIComponent(effectiveTo)}`,
       ),
   });
 }
