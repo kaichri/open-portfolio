@@ -165,7 +165,16 @@ func PlanRestore(ctx context.Context, opts RestoreOptions) (RestorePlan, error) 
 		return RestorePlan{}, err
 	}
 	ioH := ioHooksFromRestore(opts.Hooks)
-	_, details, err := verifyBackupDetailed(ctx, opts.BackupDir, VerifyOptions{ScratchDir: opts.ScratchDir, ioHooks: ioH})
+	// L-11: When PlanRestore/--dry-run has no explicit ScratchDir/env, prefer os.TempDir() if it has ample space
+	// (avoiding even transient .verify-scratch-* inside <targetDir>/backups during read-only planning),
+	// falling back to bundle parent automatically for very large DBs in tight tmpfs containers.
+	planScratch := opts.ScratchDir
+	if strings.TrimSpace(planScratch) == "" && strings.TrimSpace(os.Getenv("OPENPORTFOLIO_VERIFY_SCRATCH_DIR")) == "" {
+		if avail, aErr := availableDiskSpace(os.TempDir()); aErr == nil && avail >= (32<<20) {
+			planScratch = os.TempDir()
+		}
+	}
+	_, details, err := verifyBackupDetailed(ctx, opts.BackupDir, VerifyOptions{ScratchDir: planScratch, ioHooks: ioH})
 	if err != nil {
 		return RestorePlan{}, fmt.Errorf("verify backup for restore plan: %w", err)
 	}

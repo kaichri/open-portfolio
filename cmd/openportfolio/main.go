@@ -264,7 +264,7 @@ func runVerifyBackupCLI(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if fs.NArg() < 1 {
+	if fs.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: openportfolio verify-backup [--scratch-dir <dir>] <backup-dir>")
 		return 2
 	}
@@ -294,7 +294,7 @@ func runRestoreCLI(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if fs.NArg() < 2 {
+	if fs.NArg() < 2 || fs.NArg() > 4 {
 		fmt.Fprintln(os.Stderr, "usage: openportfolio restore [--dry-run] [--confirm-plan <sha256>] [--allow-incomplete-bundle] [--allow-remove-target-receipts] [--allow-replace-target-receipts] [--allow-remove-target-config] [--allow-replace-target-config] [--repair-install-marker] [--scratch-dir <dir>] <backup-dir> <target-db-path> [target-receipts-dir] [target-config-dir]")
 		return 2
 	}
@@ -351,26 +351,26 @@ func runRecoverRestoreCLI(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if fs.NArg() < 1 {
+	if fs.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: openportfolio recover-restore [--legacy] [--repair-install-marker] [--db-file <name>] [--receipts-dir <name>] [--config-dir <name>] [--scratch-dir <dir>] <target-data-dir>")
 		return 2
 	}
 	targetDir := fs.Arg(0)
 
+	layout, err := backup.ResolveTargetLayoutFromDir(targetDir, *dbFile, *receiptsDir, *configDir)
+	if err != nil {
+		slog.Error("invalid target layout", "error", err.Error())
+		return 1
+	}
+
 	if *legacyMode {
-		report, err := backup.InspectLegacyRestoreArtifacts(context.Background(), targetDir, true)
+		report, err := backup.InspectLegacyRestoreArtifactsWithLayout(context.Background(), layout, true)
 		_ = json.NewEncoder(os.Stdout).Encode(report)
 		if err != nil {
 			slog.Error("legacy restore inspection requires manual recovery", "error", err.Error())
 			return 1
 		}
 		return 0
-	}
-
-	layout, err := backup.ResolveTargetLayoutFromDir(targetDir, *dbFile, *receiptsDir, *configDir)
-	if err != nil {
-		slog.Error("invalid target layout", "error", err.Error())
-		return 1
 	}
 
 	if *repairMarker {

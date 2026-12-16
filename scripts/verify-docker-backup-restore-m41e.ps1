@@ -153,17 +153,25 @@ try {
     if ($cliVerJson.schemaVersion -ne "2.1" -or $cliVerJson.bundleComplete -ne $true) { throw "CLI :ro verify JSON mismatch" }
     Write-Host "CLI_RO_VERIFY_JSON_OK schema=$($cliVerJson.schemaVersion) complete=$($cliVerJson.bundleComplete)"
 
-    # Live-lock test: MUST FAIL while Container A is still running!
+    # Live-lock test: MUST FAIL with TARGET_IN_USE while Container A is still running (T-32)!
     $ErrorActionPreference = "Continue"
     $lockOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
         --tmpfs /tmp:size=32m -v "${srcVol}:/data" -v "${bkVol}:/backups:ro" `
         $imageTag restore "/backups/$bundleName" /data/openportfolio.sqlite /data/receipts /data/config 2>&1
     $lockExit = $LASTEXITCODE
     $ErrorActionPreference = "Stop"
-    if ($lockExit -eq 0) { throw "LIVE-LOCK FAILURE: restore succeeded against an active running server!" }
-    Write-Host "LIVE_LOCK_REJECTED_OK exit=$lockExit"
+    $lockText = ($lockOut -join " ")
+    if ($lockExit -ne 1 -or $lockText -notmatch "TARGET_IN_USE") { throw "LIVE-LOCK FAILURE: expected exit=1 TARGET_IN_USE, got exit=$lockExit out=$lockText" }
+    Write-Host "LIVE_LOCK_REJECTED_OK exit=$lockExit code=TARGET_IN_USE"
 
-    Write-Host "`n==> [6/9] Offline Restore into empty Volume B + Production Boot + Full Financial Domain Parity (T-23a / T-37)..."
+    Write-Host "`n==> [6/9] Dry-Run Exit 0 on empty Volume B + Offline Restore + Production Boot + Full Financial Domain Parity (T-23a / T-32 / T-37)..."
+    $dryFreshOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+        --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -v "${dstVol}:/restore-target" `
+        $imageTag restore --dry-run "/backups/$bundleName" /restore-target/openportfolio.sqlite /restore-target/receipts /restore-target/config
+    if ($LASTEXITCODE -ne 0) { throw "Expected --dry-run exit 0 on fresh empty volume B, got $LASTEXITCODE" }
+    $dryFreshPlan = ($dryFreshOut -join "`n") | ConvertFrom-Json
+    if ($dryFreshPlan.restoreAllowed -ne $true -or [string]::IsNullOrWhiteSpace($dryFreshPlan.planDigest)) { throw "Fresh dry-run plan unexpected" }
+    Write-Host "DRY_RUN_FRESH_OK exit=0 digest=$($dryFreshPlan.planDigest)"
     $restoreOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
         --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -v "${dstVol}:/restore-target" `
         $imageTag restore "/backups/$bundleName" /restore-target/openportfolio.sqlite /restore-target/receipts /restore-target/config
@@ -281,22 +289,37 @@ try {
     if ($incVerJson.bundleComplete -ne $false) { throw "Expected bundleComplete=false from verify-backup" }
     Write-Host "OPT_OUT_INCOMPLETE_BACKUP_OK bundle=$incBundle missing=$($incObj.manifest.missingReceiptCount)"
 
-    Write-Host "`n==> [9/9] Restore Target Protection (Bypass A & B), --dry-run Exit 3, Wrong Digest, & Authorized --confirm-plan Restore (T-23e / T-32)..."
+    Write-Host "`n==> [9/9] Restore Target Protection (Bypass A & B, Replaced Receipts & Config), --dry-run Exit 3, Wrong/Stale Digest, & Authorized --confirm-plan Restore (T-23e / T-32)..."
     docker stop $dstCtr | Out-Null
-    # Plant an extra target-only config file on Volume B (which ALREADY holds the missing original receipt!).
-    docker run --rm --user 10001:10001 -v "${dstVol}:/dst" alpine:3.21 sh -c "printf 'extra=true\n' > /dst/config/target-only.conf"
-    if ($LASTEXITCODE -ne 0) { throw "plant target-only config failed" }
+    # Plant (1) extra target-only config (Removed), (2) modified openportfolio.conf (Replaced Config),
+    # (3) modified existing receipt file (Replaced Receipt), and (4) extra target-only receipt (Bypass A on complete bundle)!
+    docker run --rm --user 10001:10001 -v "${dstVol}:/dst" alpine:3.21 sh -c "printf 'extra=true\n' > /dst/config/target-only.conf && printf 'timezone=Europe/Vienna\nmodified=true\n' > /dst/config/openportfolio.conf && f=`$(find /dst/receipts/by-hash -type f | sort | tail -n 1) && printf 'TAMPERED_TARGET_RECEIPT\n' > `"`$f`" && mkdir -p /dst/receipts/by-hash/ff && printf 'TARGET_ONLY_RECEIPT\n' > /dst/receipts/by-hash/ff/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    if ($LASTEXITCODE -ne 0) { throw "plant target diffs failed" }
 
-    # 9a. Default restore of incomplete bundle over existing Volume B MUST FAIL!
+    # 9a-BypassA: Complete bundle over target superset + replaced receipt/config MUST be blocked (exit=3 on dry-run)!
     $ErrorActionPreference = "Continue"
-    $null = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+    $bypassAOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+        --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -v "${dstVol}:/target" `
+        $imageTag restore --dry-run "/backups/$bundleName" /target/openportfolio.sqlite /target/receipts /target/config
+    $bypassAExit = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($bypassAExit -ne 3) { throw "Bypass A complete bundle dry-run expected exit 3, got $bypassAExit" }
+    $planA = ($bypassAOut -join "`n") | ConvertFrom-Json
+    if ($planA.receiptsDiff.removed.Count -lt 1 -or $planA.receiptsDiff.replaced.Count -lt 1 -or $planA.configDiff.removed.Count -lt 1 -or $planA.configDiff.replaced.Count -lt 1) {
+        throw "Bypass A plan missing expected Removed/Replaced diffs: $($planA | ConvertTo-Json -Depth 6 -Compress)"
+    }
+    Write-Host "BYPASS_A_REPLACED_DIFFS_OK exit=3 recRem=$($planA.receiptsDiff.removed.Count) recRep=$($planA.receiptsDiff.replaced.Count) cfgRem=$($planA.configDiff.removed.Count) cfgRep=$($planA.configDiff.replaced.Count)"
+
+    # 9a. Default restore of incomplete bundle over existing Volume B MUST FAIL with RESTORE_BLOCKED_CONFIRMATION_REQUIRED!
+    $ErrorActionPreference = "Continue"
+    $defOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
         --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -v "${dstVol}:/target" `
         $imageTag restore "/backups/$incBundle" /target/openportfolio.sqlite /target/receipts /target/config 2>&1
     $defExit = $LASTEXITCODE
     $ErrorActionPreference = "Stop"
-    if ($defExit -eq 0) { throw "Default restore of incomplete bundle over existing target MUST fail!" }
+    if ($defExit -ne 1 -or ($defOut -join " ") -notmatch "RESTORE_BLOCKED_CONFIRMATION_REQUIRED") { throw "Default restore expected exit 1 RESTORE_BLOCKED_CONFIRMATION_REQUIRED, got exit=$defExit out=$($defOut -join ' ')" }
 
-    # 9b. --dry-run MUST exit 3 with pure JSON plan reporting missing-original match + removed receipt + removed config!
+    # 9b. --dry-run MUST exit 3 with pure JSON plan reporting ALL 6 blockers (incomplete, missing-original match, rec removed/replaced, cfg removed/replaced)!
     $ErrorActionPreference = "Continue"
     $dryOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
         --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -v "${dstVol}:/target" `
@@ -305,41 +328,45 @@ try {
     $ErrorActionPreference = "Stop"
     if ($dryExit -ne 3) { throw "Expected --dry-run exit 3 when blocked, got $dryExit out=$($dryOut -join ' ')" }
     $plan = ($dryOut -join "`n") | ConvertFrom-Json
-    if ($plan.restoreAllowed -ne $false -or [string]::IsNullOrWhiteSpace($plan.planDigest) -or $plan.targetOriginalsMatchingMissingDocs.Count -lt 1 -or $plan.configDiff.removed.Count -lt 1) {
+    if ($plan.restoreAllowed -ne $false -or [string]::IsNullOrWhiteSpace($plan.planDigest) -or $plan.targetOriginalsMatchingMissingDocs.Count -lt 1 -or $plan.receiptsDiff.replaced.Count -lt 1 -or $plan.configDiff.removed.Count -lt 1 -or $plan.configDiff.replaced.Count -lt 1) {
         throw "Dry-run plan missing expected blockers/diffs: $($plan | ConvertTo-Json -Depth 6 -Compress)"
     }
     Write-Host "DRY_RUN_PLAN_OK exit=3 digest=$($plan.planDigest) blockers=$($plan.blockingReasons -join ',')"
 
-    # 9c. Wrong digest MUST fail!
-    $ErrorActionPreference = "Continue"
-    $null = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
-        --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -v "${dstVol}:/target" `
-        $imageTag restore --confirm-plan ("0" * 64) --allow-incomplete-bundle --allow-remove-target-receipts --allow-remove-target-config `
-        "/backups/$incBundle" /target/openportfolio.sqlite /target/receipts /target/config 2>&1
-    $wrongDigExit = $LASTEXITCODE
-    $ErrorActionPreference = "Stop"
-    if ($wrongDigExit -eq 0) { throw "Wrong --confirm-plan digest MUST fail!" }
+    # 9c. Wrong digest AND stale digest (planA.planDigest) MUST fail with RESTORE_PLAN_DIGEST_MISMATCH!
+    foreach ($badDig in @(("0" * 64), $planA.planDigest)) {
+        $ErrorActionPreference = "Continue"
+        $badDigOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+            --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -v "${dstVol}:/target" `
+            $imageTag restore --confirm-plan $badDig --allow-incomplete-bundle --allow-remove-target-receipts --allow-replace-target-receipts --allow-remove-target-config --allow-replace-target-config `
+            "/backups/$incBundle" /target/openportfolio.sqlite /target/receipts /target/config 2>&1
+        $badDigExit = $LASTEXITCODE
+        $ErrorActionPreference = "Stop"
+        if ($badDigExit -ne 1 -or ($badDigOut -join " ") -notmatch "RESTORE_PLAN_DIGEST_MISMATCH") { throw "Bad/stale digest expected exit 1 RESTORE_PLAN_DIGEST_MISMATCH, got exit=$badDigExit out=$($badDigOut -join ' ')" }
+    }
 
-    # 9d. Bypass B: --allow-incomplete-bundle WITHOUT --allow-remove-target-receipts MUST fail!
+    # 9d. Bypass B: --allow-incomplete-bundle WITHOUT --allow-remove-target-receipts / --allow-replace-target-receipts MUST fail with RESTORE_BLOCKED_CONFIRMATION_REQUIRED!
     $ErrorActionPreference = "Continue"
-    $null = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+    $bypassBOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
         --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -v "${dstVol}:/target" `
-        $imageTag restore --confirm-plan $plan.planDigest --allow-incomplete-bundle --allow-remove-target-config `
+        $imageTag restore --confirm-plan $plan.planDigest --allow-incomplete-bundle --allow-remove-target-config --allow-replace-target-config `
         "/backups/$incBundle" /target/openportfolio.sqlite /target/receipts /target/config 2>&1
     $bypassBExit = $LASTEXITCODE
     $ErrorActionPreference = "Stop"
-    if ($bypassBExit -eq 0) { throw "Bypass B (--allow-incomplete-bundle without --allow-remove-target-receipts) MUST fail!" }
+    if ($bypassBExit -ne 1 -or ($bypassBOut -join " ") -notmatch "RESTORE_BLOCKED_CONFIRMATION_REQUIRED") { throw "Bypass B expected exit 1 RESTORE_BLOCKED_CONFIRMATION_REQUIRED, got exit=$bypassBExit out=$($bypassBOut -join ' ')" }
 
-    # 9e. Fully authorized restore with exact planDigest + all required flags MUST SUCCEED cleanly!
+    # 9e. Fully authorized restore with exact planDigest + all 5 required flags MUST SUCCEED cleanly!
     $authRestOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
         --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -v "${dstVol}:/target" `
-        $imageTag restore --confirm-plan $plan.planDigest --allow-incomplete-bundle --allow-remove-target-receipts --allow-remove-target-config `
+        $imageTag restore --confirm-plan $plan.planDigest --allow-incomplete-bundle --allow-remove-target-receipts --allow-replace-target-receipts --allow-remove-target-config --allow-replace-target-config `
         "/backups/$incBundle" /target/openportfolio.sqlite /target/receipts /target/config
     if ($LASTEXITCODE -ne 0) { throw "Authorized exception restore failed" }
     $authRestJson = ($authRestOut -join "`n") | ConvertFrom-Json
-    # Verify homogeneous target: target-only.conf MUST be gone!
+    # Verify homogeneous target: target-only.conf MUST be gone and openportfolio.conf MUST match original source hash!
     $leftoverCfg = (docker run --rm --user 10001:10001 -v "${dstVol}:/dst" alpine:3.21 sh -c "ls -1 /dst/config" ) -join ","
+    $restoredCfgHash = (docker run --rm --user 10001:10001 -v "${dstVol}:/dst" alpine:3.21 sha256sum /dst/config/openportfolio.conf) -join ""
     if ($leftoverCfg -match "target-only.conf") { throw "Homogeneous generation violated: target-only.conf still exists!" }
+    if ($restoredCfgHash.Split(' ')[0] -ne $srcCfgHash.Split(' ')[0]) { throw "Replaced config did not restore original source config hash!" }
     Write-Host "AUTHORIZED_EXCEPTION_RESTORE_OK bundleComplete=$($authRestJson.manifest.bundleComplete) remainingConfig=$leftoverCfg"
 
     Write-Host "`nM4.3a EXTENDED STRICT-POLICY DOCKER BACKUP/RESTORE DRILL (T-23 / T-32 / T-37) PASSED!"

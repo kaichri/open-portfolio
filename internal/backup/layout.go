@@ -220,14 +220,61 @@ var reservedTargetNamesLower = map[string]bool{
 	".restore-journal.done.json":            true,
 }
 
+// reservedTargetPrefixesLower defines ALL internal temporary/recovery/marker/scratch prefixes
+// centrally so authorized active layout artifacts can NEVER collide with cleanup targets (B1, M-01, L-08).
+var reservedTargetPrefixesLower = []string{
+	".restore-",
+	".openportfolio.",
+	strings.ToLower(verifyScratchPrefix),
+	strings.ToLower(backupStagePrefix),
+}
+
+// IsReservedTargetName reports whether name collides (case-insensitively) with any internal
+// OpenPortfolio reserved name or reserved temporary/recovery/scratch prefix (M-01, L-08).
+func IsReservedTargetName(name string) bool {
+	lower := strings.ToLower(name)
+	if reservedTargetNamesLower[lower] {
+		return true
+	}
+	for _, pfx := range reservedTargetPrefixesLower {
+		if strings.HasPrefix(lower, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// isActiveLayoutEntry reports whether name (case-insensitively) matches ANY active artifact in layout.
+// Used as defense-in-depth before any cleanup candidate is ever removed (B1, M-01).
+func isActiveLayoutEntry(name string, l TargetLayout) bool {
+	lower := strings.ToLower(name)
+	for _, active := range []string{
+		l.DBFile,
+		l.WALFile(),
+		l.SHMFile(),
+		l.JournalFile(),
+		l.ReceiptsDir,
+		l.ConfigDir,
+	} {
+		if active != "" && strings.ToLower(active) == lower {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateSingleSegmentArtifactName enforces strict single-segment path safety for both
-// TargetLayout artifact names and Manifest databaseFile (B-02, D-07, D-10).
+// TargetLayout artifact names and Manifest databaseFile (B-02, D-07, D-10, M-01, L-08).
+// Top-level active artifacts MUST NOT start with '.' and MUST NOT collide with reserved names/prefixes.
 func ValidateSingleSegmentArtifactName(name, field string) error {
 	if err := validatePathSegmentCommon(name, field); err != nil {
 		return err
 	}
-	lower := strings.ToLower(name)
-	if reservedTargetNamesLower[lower] || strings.HasPrefix(lower, ".restore-") || strings.HasPrefix(lower, ".openportfolio.") {
+	if strings.HasPrefix(name, ".") {
+		return domain.ValidationError("RESERVED_ARTIFACT_NAME",
+			fmt.Sprintf("%s must not start with a leading dot (%q)", field, name))
+	}
+	if IsReservedTargetName(name) {
 		return domain.ValidationError("RESERVED_ARTIFACT_NAME",
 			fmt.Sprintf("%s uses reserved name %q", field, name))
 	}

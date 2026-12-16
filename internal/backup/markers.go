@@ -259,6 +259,14 @@ func crossCheckApplyingAndDone(a ApplyingMarker, d DoneMarker) error {
 		if !d.ExpectActiveDB || d.PreExistingDBCorrupt {
 			return domain.ValidationError("CORRUPT_DONE_MARKER", "COMMITTED contradicts expectActiveDb/preExistingDbCorrupt")
 		}
+		if d.ActiveEvidence.WALSHA256 != "" || d.ActiveEvidence.JournalSHA256 != "" {
+			return domain.ValidationError("CORRUPT_DONE_MARKER", "COMMITTED done marker must not declare WAL or journal hashes")
+		}
+		if d.ActiveEvidence.ExpectReceiptsDir != a.New.HasReceiptsDir ||
+			d.ActiveEvidence.ExpectConfigDir != a.New.HasConfigDir ||
+			d.ActiveEvidence.ConfigFileCount != len(a.New.ConfigFiles) {
+			return domain.ValidationError("CORRUPT_DONE_MARKER", "02-done.json COMMITTED directory expectations disagree with 01-applying.json")
+		}
 		if d.ActiveEvidence.DBSHA256 != a.New.DBSHA256 ||
 			d.ActiveEvidence.MinLedgerEventCount != a.New.LedgerEventCount ||
 			d.ActiveEvidence.MinInputRevision != a.New.InputRevision ||

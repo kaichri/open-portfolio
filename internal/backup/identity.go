@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"dev.openportfolio/app/internal/domain"
@@ -97,9 +99,20 @@ func writeInstallationMarkerNoReplace(root *os.Root, absDir string, layout Targe
 	if err != nil {
 		return InstallationMarker{}, err
 	}
+	return writeInstallationMarkerWithIDNoReplace(root, absDir, layout, id, ioH)
+}
+
+func writeInstallationMarkerWithIDNoReplace(root *os.Root, absDir string, layout TargetLayout, installID string, ioH fsIOHooks) (InstallationMarker, error) {
+	if err := ValidateOpID(installID); err != nil {
+		var genErr error
+		installID, genErr = newOpID()
+		if genErr != nil {
+			return InstallationMarker{}, genErr
+		}
+	}
 	m := InstallationMarker{
 		SchemaVersion: installationMarkerSchemaVersion,
-		InstallID:     id,
+		InstallID:     installID,
 		Layout:        TargetLayout{DBFile: layout.DBFile, ReceiptsDir: layout.ReceiptsDir, ConfigDir: layout.ConfigDir},
 		CreatedAtUTC:  time.Now().UTC().Format(time.RFC3339Nano),
 	}
@@ -115,15 +128,27 @@ func writeInstallationMarkerNoReplace(root *os.Root, absDir string, layout Targe
 
 // replaceCorruptInstallationMarker removes a previously verified corrupt marker and writes a fresh valid one.
 // ONLY called after validated COMMITTED restore with explicit AllowRepairCorruptInstallMarker OR
-// explicit RepairInstallationMarker on a Scratch-verified HEALTHY DB (D-04).
+// explicit RepairInstallationMarker on a Scratch-verified HEALTHY DB (D-04, L-01, L-09).
 func replaceCorruptInstallationMarker(root *os.Root, absDir string, layout TargetLayout, ioH fsIOHooks) (InstallationMarker, error) {
+	return replaceCorruptInstallationMarkerWithID(root, absDir, layout, "", ioH)
+}
+
+func replaceCorruptInstallationMarkerWithID(root *os.Root, absDir string, layout TargetLayout, installID string, ioH fsIOHooks) (InstallationMarker, error) {
+	if ioH.onCleanup != nil {
+		if err := ioH.onCleanup(filepath.Join(absDir, installationMarkerFile)); err != nil {
+			return InstallationMarker{}, fmt.Errorf("remove corrupt installation marker: %w", err)
+		}
+	}
 	if err := root.Remove(installationMarkerFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return InstallationMarker{}, fmt.Errorf("remove corrupt installation marker: %w", err)
 	}
 	if err := syncDirPlatform(absDir, ioH); err != nil {
 		return InstallationMarker{}, err
 	}
-	return writeInstallationMarkerNoReplace(root, absDir, layout, ioH)
+	if installID == "" {
+		return writeInstallationMarkerNoReplace(root, absDir, layout, ioH)
+	}
+	return writeInstallationMarkerWithIDNoReplace(root, absDir, layout, installID, ioH)
 }
 
 // EnsureInstallationMarkerLocked creates .openportfolio.installation.json (No-Replace) if absent
@@ -206,10 +231,43 @@ func ensureQuarantineMarker(root *os.Root, absDir string, layout TargetLayout, d
 }
 
 func clearQuarantineMarker(root *os.Root, absDir string, ioH fsIOHooks) error {
+	_, exists, stErr := statStrictRoot(root, absDir, quarantineMarkerFile, ioH)
+	if stErr != nil {
+		return fmt.Errorf("stat quarantine marker before clear: %w", stErr)
+	}
+	if !exists {
+		return nil
+	}
+	if ioH.onCleanup != nil {
+		if err := ioH.onCleanup(filepath.Join(absDir, quarantineMarkerFile)); err != nil {
+			return fmt.Errorf("clear quarantine marker: %w", err)
+		}
+	}
 	if err := root.Remove(quarantineMarkerFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return syncDirPlatform(absDir, ioH)
+}
+
+// cleanOrphanedMarkerTemps best-effort removes orphaned *.tmp files left behind by interrupted
+// installation or quarantine marker writes without ever touching the markers themselves (L-16).
+func cleanOrphanedMarkerTemps(root *os.Root, absDir string, ioH fsIOHooks) {
+	entries, err := os.ReadDir(absDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		if !strings.HasPrefix(name, installationMarkerFile+".") && !strings.HasPrefix(name, quarantineMarkerFile+".") {
+			continue
+		}
+		if info, exists, stErr := statStrictRoot(root, absDir, name, ioH); stErr == nil && exists && isRegularSafeMode(info.Mode()) {
+			_ = root.Remove(name)
+		}
+	}
 }
 
 // RepairInstallationMarker explicitly repairs a corrupt .openportfolio.installation.json
@@ -240,6 +298,12 @@ func RepairInstallationMarker(ctx context.Context, layout TargetLayout) (Install
 	if q := inspectQuarantineMarker(root, canonDir, layout, fsIOHooks{}); q.Exists {
 		return InstallationMarker{}, domain.ConflictError("DB_QUARANTINED_CORRUPT",
 			"cannot repair installation marker while database is quarantined as corrupt")
+	}
+
+	// L-16: Refuse rotating an already valid installation marker (preserves installId identity!).
+	if im := inspectInstallationMarker(root, canonDir, layout, fsIOHooks{}); im.Valid {
+		return InstallationMarker{}, domain.ConflictError("INSTALLATION_MARKER_ALREADY_VALID",
+			"installation marker is already valid; refusing unnecessary installId rotation")
 	}
 
 	// Verify active DB exists and is HEALTHY on an isolated scratch copy.

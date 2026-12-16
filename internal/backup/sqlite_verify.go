@@ -21,10 +21,11 @@ import (
 type SQLiteHealth string
 
 const (
-	SQLiteHealthHealthy      SQLiteHealth = "HEALTHY"
-	SQLiteHealthCorrupt      SQLiteHealth = "CORRUPT"
-	SQLiteHealthIncomplete   SQLiteHealth = "VERIFICATION_INCOMPLETE"
-	SQLiteHealthSchemaTooNew SQLiteHealth = "SCHEMA_VERSION_TOO_NEW"
+	SQLiteHealthHealthy               SQLiteHealth = "HEALTHY"
+	SQLiteHealthCorrupt               SQLiteHealth = "CORRUPT"
+	SQLiteHealthIncomplete            SQLiteHealth = "VERIFICATION_INCOMPLETE"
+	SQLiteHealthSchemaTooNew          SQLiteHealth = "SCHEMA_VERSION_TOO_NEW"
+	SQLiteHealthUninitializedBootstrap SQLiteHealth = "UNINITIALIZED_BOOTSTRAP"
 )
 
 type sqliteInspection struct {
@@ -395,6 +396,15 @@ func inspectOpenScratchSQLite(ctx context.Context, scratchDBPath string) sqliteS
 	// 4c. Full schema_migrations validation (contiguous versions, exact names, exact SHA-256 checksums, TooNew separate, D-06).
 	migRes, err := db.ValidateAppliedMigrations(ctx, conn)
 	if err != nil {
+		// L-13(a): Detect a genuinely empty, valid SQLite file left behind by an interrupted first-time db.Open
+		// BEFORE any migration ran (0 user tables, valid integrity_check, no schema_migrations table yet).
+		if isEmptyUninitializedSQLite(ctx, conn) {
+			return sqliteScratchResult{
+				Health: SQLiteHealthUninitializedBootstrap,
+				Reason: "empty uninitialized SQLite database with zero tables/migrations (interrupted first init)",
+				Err:    err,
+			}
+		}
 		return sqliteScratchResult{Health: classifySQLiteError(ctx, err), Reason: "validate schema_migrations failed", Err: err}
 	}
 	if migRes.TooNew {
@@ -405,6 +415,12 @@ func inspectOpenScratchSQLite(ctx context.Context, scratchDBPath string) sqliteS
 		}
 	}
 	if migRes.Mismatch != "" {
+		if migRes.Count == 0 && isEmptyUninitializedSQLite(ctx, conn) {
+			return sqliteScratchResult{
+				Health: SQLiteHealthUninitializedBootstrap,
+				Reason: "empty uninitialized SQLite database with zero applied migrations (interrupted first init)",
+			}
+		}
 		return sqliteScratchResult{
 			Health: SQLiteHealthCorrupt,
 			Reason: migRes.Mismatch,
@@ -510,10 +526,92 @@ func classifySQLiteError(ctx context.Context, err error) SQLiteHealth {
 	return SQLiteHealthCorrupt
 }
 
-// resolveVerifyScratchParent chooses a writable scratch parent directory OUTSIDE the bundle itself (B-05, D-12, D-13).
+// isEmptyUninitializedSQLite returns true ONLY when a scratch DB that already passed integrity_check
+// contains zero domain tables (only optionally an empty schema_migrations table and sqlite_* internals).
+func isEmptyUninitializedSQLite(ctx context.Context, conn *sql.DB) bool {
+	rows, err := conn.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return false
+		}
+		if name != "schema_migrations" {
+			return false
+		}
+		var cnt int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&cnt); err != nil || cnt != 0 {
+			return false
+		}
+	}
+	return rows.Err() == nil
+}
+
+// isPathInsideOrEqualDir checks whether candidate is equal to or nested inside dir
+// (comparing both cleaned paths and resolved real paths when present) BEFORE any MkdirAll (B1, L-06).
+func isPathInsideOrEqualDir(candidate, dir string) bool {
+	if dir == "" || candidate == "" {
+		return false
+	}
+	checkPair := func(c, d string) bool {
+		cClean := filepath.Clean(c)
+		dClean := filepath.Clean(d)
+		if sameCanonicalDirPath(cClean, dClean) {
+			return true
+		}
+		cFold := strings.ToLower(cClean)
+		dFold := strings.ToLower(dClean)
+		if !strings.HasSuffix(dFold, string(filepath.Separator)) {
+			dFold += string(filepath.Separator)
+		}
+		return strings.HasPrefix(cFold, dFold)
+	}
+	if checkPair(candidate, dir) {
+		return true
+	}
+	realDir, errD := filepath.EvalSymlinks(dir)
+	if errD != nil {
+		realDir = dir
+	}
+	// Resolve deepest existing ancestor of candidate to catch symlink escapes into bundle!
+	cur := filepath.Clean(candidate)
+	var suffix []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			rebuilt := resolved
+			for i := len(suffix) - 1; i >= 0; i-- {
+				rebuilt = filepath.Join(rebuilt, suffix[i])
+			}
+			return checkPair(rebuilt, realDir)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+	return false
+}
+
+// resolveVerifyScratchParent chooses a writable scratch parent directory OUTSIDE the bundle itself (B-05, B1, L-06, D-12, D-13).
 // Preference order: (1) explicit preferredDir, (2) OPENPORTFOLIO_VERIFY_SCRATCH_DIR,
 // (3) parent of backupDir (using .verify-scratch-* prefix) if writable, (4) os.TempDir().
+// CRITICAL (L-06): Inside-bundle validation runs STRICTLY BEFORE os.MkdirAll so verification NEVER creates
+// any directory or temporary artifact inside a bundle!
 func resolveVerifyScratchParent(preferredDir, absBundleDir string) (scratchParent string, cleanupDir bool, err error) {
+	var absBundleClean string
+	if strings.TrimSpace(absBundleDir) != "" {
+		if b, bErr := filepath.Abs(absBundleDir); bErr == nil {
+			absBundleClean = b
+		} else {
+			absBundleClean = absBundleDir
+		}
+	}
+
 	candidates := []string{}
 	if strings.TrimSpace(preferredDir) != "" {
 		candidates = append(candidates, preferredDir)
@@ -522,9 +620,9 @@ func resolveVerifyScratchParent(preferredDir, absBundleDir string) (scratchParen
 		candidates = append(candidates, envDir)
 	}
 	// Try parent directory of the bundle (typically /data/backups) if writable.
-	if absBundleDir != "" {
-		parent := filepath.Dir(absBundleDir)
-		if parent != "" && parent != absBundleDir {
+	if absBundleClean != "" {
+		parent := filepath.Dir(absBundleClean)
+		if parent != "" && parent != absBundleClean {
 			candidates = append(candidates, parent)
 		}
 	}
@@ -535,11 +633,15 @@ func resolveVerifyScratchParent(preferredDir, absBundleDir string) (scratchParen
 		if aErr != nil {
 			continue
 		}
-		if err := os.MkdirAll(absBase, 0o750); err != nil {
+		// L-06: Reject any candidate equal to or nested inside the bundle BEFORE creating directories!
+		if absBundleClean != "" && isPathInsideOrEqualDir(absBase, absBundleClean) {
 			continue
 		}
-		// Never place scratch inside the bundle itself!
-		if absBundleDir != "" && (sameCanonicalDirPath(absBase, absBundleDir) || strings.HasPrefix(strings.ToLower(absBase), strings.ToLower(absBundleDir)+string(filepath.Separator))) {
+		// Reject symlink/junction scratch base if it already exists.
+		if unsafe, uErr := isReparseOrUnsafePath(absBase); uErr != nil || unsafe {
+			continue
+		}
+		if err := os.MkdirAll(absBase, 0o750); err != nil {
 			continue
 		}
 		nonce, nErr := newNonce()

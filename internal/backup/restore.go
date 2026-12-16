@@ -122,6 +122,7 @@ type LegacyInspectionReport struct {
 	LegacyJournals      []string `json:"legacyJournals,omitempty"`
 	LegacyPrevDirs      []string `json:"legacyPrevDirs,omitempty"`
 	LegacyStageDirs     []string `json:"legacyStageDirs,omitempty"`
+	V3TXDirs            []string `json:"v3TxDirs,omitempty"`
 	ActiveDBPresent     bool     `json:"activeDbPresent"`
 	ActiveWALPresent    bool     `json:"activeWalPresent"`
 	ParsedJournalState  string   `json:"parsedJournalState,omitempty"`
@@ -528,11 +529,25 @@ func RestoreFullDetailed(ctx context.Context, opts RestoreOptions) (RestoreResul
 	}
 
 	// Phase 3: Forward Swap (active -> discard, No-Replace new/ -> active, Scratch-only post-swap verify).
-	// Optional 3rd lightweight inventory guard immediately before first active move (D-12).
-	if preMoveSnap, err := captureTargetInventoryReadOnly(targetRoot, layout.TargetDir, layout, ioH); err == nil {
-		if preMoveSnap.hadDB != prevSnap.hadDB || preMoveSnap.dbSHA256 != prevSnap.dbSHA256 || preMoveSnap.walSHA256 != prevSnap.walSHA256 {
-			return handleApplyError(domain.ConflictError("CONCURRENT_SOURCE_MODIFICATION", "active target changed immediately prior to swap"))
-		}
+	// B3 / L-05: Full fail-closed 3rd target inventory guard immediately before the first active move!
+	// Never swallows errors and checks ALL authoritative artifacts (DB, WAL, Journal, Receipts, Config, Marker).
+	preMoveSnap, pmErr := captureTargetInventoryReadOnly(targetRoot, layout.TargetDir, layout, ioH)
+	if pmErr != nil {
+		return handleApplyError(fmt.Errorf("pre-swap target inventory check failed: %w", pmErr))
+	}
+	if preMoveSnap.hadDB != prevSnap.hadDB ||
+		preMoveSnap.dbSHA256 != prevSnap.dbSHA256 ||
+		preMoveSnap.hadWAL != prevSnap.hadWAL ||
+		preMoveSnap.walSHA256 != prevSnap.walSHA256 ||
+		preMoveSnap.hadJournal != prevSnap.hadJournal ||
+		preMoveSnap.journalSHA256 != prevSnap.journalSHA256 ||
+		preMoveSnap.hadReceiptsDir != prevSnap.hadReceiptsDir ||
+		!mapsEqualString(preMoveSnap.receiptFiles, prevSnap.receiptFiles) ||
+		preMoveSnap.hadConfigDir != prevSnap.hadConfigDir ||
+		!mapsEqualString(preMoveSnap.configFiles, prevSnap.configFiles) ||
+		preMoveSnap.installID != prevSnap.installID ||
+		preMoveSnap.installMarkerCorrupt != prevSnap.installMarkerCorrupt {
+		return handleApplyError(domain.ConflictError("CONCURRENT_SOURCE_MODIFICATION", "active target changed immediately prior to swap"))
 	}
 
 	discardNonce, err := newNonce()
@@ -634,8 +649,15 @@ func RestoreFullDetailed(ctx context.Context, opts RestoreOptions) (RestoreResul
 		return handleApplyError(err)
 	}
 
-	// Phase 4: Publish self-contained Write-Once 02-done.json (COMMITTED) + syncDir(txDir) (B-06, B-14)!
+	// Phase 4: Publish self-contained Write-Once 02-done.json (COMMITTED) + syncDir(txDir) (B-06, B-14, L-09)!
 	effectiveInstallID := prevSnap.installID
+	if effectiveInstallID == "" || (prevSnap.installMarkerCorrupt && opts.AllowRepairCorruptInstallMarker) {
+		newID, idErr := newOpID()
+		if idErr != nil {
+			return handleApplyError(idErr)
+		}
+		effectiveInstallID = newID
+	}
 	done := DoneMarker{
 		SchemaVersion:        txMarkerSchemaVersion,
 		OpID:                 opID,
@@ -684,12 +706,38 @@ func RestoreFullDetailed(ctx context.Context, opts RestoreOptions) (RestoreResul
 		return handleApplyError(fmt.Errorf("publish 02-done.json: %w", pubErr))
 	}
 
-	// Commit is now durable! Clear any prior quarantine marker & update/repair installation marker (D-03, D-04).
-	_ = clearQuarantineMarker(targetRoot, layout.TargetDir, ioH)
+	// Commit is now durable! Clear any prior quarantine marker & update/repair installation marker (D-03, D-04, B2/L-01).
+	// L-01: NEVER swallow errors from quarantine clear or installation marker update/repair!
+	// If any fails (e.g. held file), defer TX cleanup so 02-done.json remains durable for retry via recover-restore!
+	if qErr := clearQuarantineMarker(targetRoot, layout.TargetDir, ioH); qErr != nil {
+		slog.Warn("restore committed cleanly but clearing quarantine marker failed; TX retained for retry", "opId", opID, "error", qErr.Error())
+		return RestoreResult{
+			Manifest:       manifest,
+			PlanDigest:     plan1.PlanDigest,
+			CleanupPending: true,
+			CleanupWarning: qErr.Error(),
+		}, fmt.Errorf("POST_COMMIT_FINALIZATION_PENDING: clear quarantine marker failed (commit durable; retry recover-restore): %w", qErr)
+	}
 	if prevSnap.installMarkerCorrupt && opts.AllowRepairCorruptInstallMarker {
-		_, _ = replaceCorruptInstallationMarker(targetRoot, layout.TargetDir, layout, ioH)
+		if _, mErr := replaceCorruptInstallationMarkerWithID(targetRoot, layout.TargetDir, layout, effectiveInstallID, ioH); mErr != nil {
+			slog.Warn("restore committed cleanly but repairing installation marker failed; TX retained for retry", "opId", opID, "error", mErr.Error())
+			return RestoreResult{
+				Manifest:       manifest,
+				PlanDigest:     plan1.PlanDigest,
+				CleanupPending: true,
+				CleanupWarning: mErr.Error(),
+			}, fmt.Errorf("POST_COMMIT_FINALIZATION_PENDING: repair corrupt installation marker failed (commit durable; retry recover-restore): %w", mErr)
+		}
 	} else if prevSnap.installID == "" {
-		_, _ = writeInstallationMarkerNoReplace(targetRoot, layout.TargetDir, layout, ioH)
+		if _, mErr := writeInstallationMarkerWithIDNoReplace(targetRoot, layout.TargetDir, layout, effectiveInstallID, ioH); mErr != nil && !errors.Is(mErr, ErrTargetAlreadyExists) {
+			slog.Warn("restore committed cleanly but writing installation marker failed; TX retained for retry", "opId", opID, "error", mErr.Error())
+			return RestoreResult{
+				Manifest:       manifest,
+				PlanDigest:     plan1.PlanDigest,
+				CleanupPending: true,
+				CleanupWarning: mErr.Error(),
+			}, fmt.Errorf("POST_COMMIT_FINALIZATION_PENDING: write installation marker failed (commit durable; retry recover-restore): %w", mErr)
+		}
 	}
 
 	if err := runRestoreHook(opts.Hooks, func(h *RestoreHooks) func() error { return h.AfterCommitBeforeCleanup }); err != nil {
@@ -1201,6 +1249,37 @@ func recoverSingleTXLocked(ctx context.Context, targetRoot *os.Root, layout Targ
 				"PRE_EXISTING_DB_CORRUPT", ioH); qErr != nil {
 				return RecoveryResult{}, fmt.Errorf("persist quarantine marker: %w", qErr)
 			}
+		} else if done.Outcome == "COMMITTED" {
+			// B2 / L-01: Retry clearing any prior quarantine marker AND finalizing missing/corrupt installation marker
+			// AFTER verified COMMITTED DONE evidence and BEFORE removing 02-done.json!
+			if qErr := clearQuarantineMarker(targetRoot, layout.TargetDir, ioH); qErr != nil {
+				return RecoveryResult{
+					Action:         doneActionName(done),
+					CleanupPending: true,
+					CleanupWarning: qErr.Error(),
+				}, fmt.Errorf("POST_COMMIT_FINALIZATION_PENDING: clear quarantine marker failed: %w", qErr)
+			}
+			im := inspectInstallationMarker(targetRoot, layout.TargetDir, layout, ioH)
+			if im.LayoutMismatch {
+				return RecoveryResult{}, im.Err
+			}
+			if im.Corrupt {
+				if _, mErr := replaceCorruptInstallationMarkerWithID(targetRoot, layout.TargetDir, layout, done.InstallID, ioH); mErr != nil {
+					return RecoveryResult{
+						Action:         doneActionName(done),
+						CleanupPending: true,
+						CleanupWarning: mErr.Error(),
+					}, fmt.Errorf("POST_COMMIT_FINALIZATION_PENDING: repair corrupt installation marker failed: %w", mErr)
+				}
+			} else if !im.Exists {
+				if _, mErr := writeInstallationMarkerWithIDNoReplace(targetRoot, layout.TargetDir, layout, done.InstallID, ioH); mErr != nil && !errors.Is(mErr, ErrTargetAlreadyExists) {
+					return RecoveryResult{
+						Action:         doneActionName(done),
+						CleanupPending: true,
+						CleanupWarning: mErr.Error(),
+					}, fmt.Errorf("POST_COMMIT_FINALIZATION_PENDING: write installation marker failed: %w", mErr)
+				}
+			}
 		}
 
 		// Confirm 02 durability (re-sync txDir in case prior process crashed right after 02 rename, D-13).
@@ -1280,7 +1359,7 @@ func executeDirectRollbackLocked(
 		return RecoveryResult{}, domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", fmt.Sprintf("open prev/: %v", err))
 	}
 	prevAbs := filepath.Join(txAbs, "prev")
-	prevBytes, err := validatePrevDirectoryComplete(ctx, prevRoot, prevAbs, txAbs, layout, applying.Prev, ioH)
+	prevBytes, prevSQLiteBytes, err := validatePrevDirectoryComplete(ctx, prevRoot, prevAbs, txAbs, layout, applying.Prev, ioH)
 	_ = prevRoot.Close()
 	if err != nil {
 		_ = txRoot.Close()
@@ -1303,9 +1382,9 @@ func executeDirectRollbackLocked(
 		return RecoveryResult{}, err
 	}
 
-	// Step 3 (D-05): Free-space check before direct copy from prev/ (prev/ stays intact on ENOSPC!).
+	// Step 3 (B3 / L-04 / D-05): Free-space check against S_prev + S_scratch + 8 MiB BEFORE moving/copying active files!
 	minMargin := uint64(8 << 20)
-	if err := checkFreeSpaceWithHooks(layout.TargetDir, prevBytes+minMargin, ioH); err != nil {
+	if err := checkFreeSpaceWithHooks(layout.TargetDir, prevBytes+prevSQLiteBytes+minMargin, ioH); err != nil {
 		_ = txRoot.Close()
 		return RecoveryResult{}, domain.PreconditionError("ROLLBACK_INSUFFICIENT_SPACE",
 			fmt.Sprintf("insufficient disk space for rollback (prev/ preserved intact; free space and retry recover-restore): %v", err))
@@ -1580,12 +1659,11 @@ func validatePrevDirectoryComplete(
 	layout TargetLayout,
 	exp PrevGenerationManifest,
 	ioH fsIOHooks,
-) (uint64, error) {
-	var totalBytes uint64
+) (totalBytes uint64, sqliteBytes uint64, err error) {
 	checkFile := func(name string, required bool, expHash string) error {
-		info, exists, err := statStrictRoot(prevRoot, absPrevDir, name, ioH)
-		if err != nil {
-			return domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", fmt.Sprintf("stat prev/%s: %v", name, err))
+		info, exists, stErr := statStrictRoot(prevRoot, absPrevDir, name, ioH)
+		if stErr != nil {
+			return domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", fmt.Sprintf("stat prev/%s: %v", name, stErr))
 		}
 		if !required {
 			if exists {
@@ -1596,45 +1674,47 @@ func validatePrevDirectoryComplete(
 		if !exists || !isRegularSafeMode(info.Mode()) {
 			return domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", fmt.Sprintf("missing prev/%s", name))
 		}
-		h, err := hashRegularFileFromRootSafe(prevRoot, absPrevDir, name, ioH)
-		if err != nil || h != expHash {
+		h, hErr := hashRegularFileFromRootSafe(prevRoot, absPrevDir, name, ioH)
+		if hErr != nil || h != expHash {
 			return domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", fmt.Sprintf("checksum mismatch for prev/%s", name))
 		}
-		totalBytes += uint64(info.Size())
+		sz := uint64(info.Size())
+		totalBytes += sz
+		sqliteBytes += sz
 		return nil
 	}
 	if err := checkFile(layout.DBFile, exp.HadDB, exp.DBSHA256); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if err := checkFile(layout.WALFile(), exp.HadWAL, exp.WALSHA256); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if err := checkFile(layout.JournalFile(), exp.HadJournal, exp.JournalSHA256); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	hadRec, gotRec, recBytes, err := scanDirInventoryStrict(prevRoot, absPrevDir, layout.ReceiptsDir, ioH)
 	if err != nil {
-		return 0, domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", fmt.Sprintf("inspect prev receipts: %v", err))
+		return 0, 0, domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", fmt.Sprintf("inspect prev receipts: %v", err))
 	}
 	if hadRec != exp.HadReceiptsDir || !mapsEqualString(gotRec, exp.ReceiptFiles) {
-		return 0, domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", "prev receipts inventory mismatch")
+		return 0, 0, domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", "prev receipts inventory mismatch")
 	}
 	totalBytes += uint64(recBytes)
 
 	hadCfg, gotCfg, cfgBytes, err := scanDirInventoryStrict(prevRoot, absPrevDir, layout.ConfigDir, ioH)
 	if err != nil {
-		return 0, domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", fmt.Sprintf("inspect prev config: %v", err))
+		return 0, 0, domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", fmt.Sprintf("inspect prev config: %v", err))
 	}
 	if hadCfg != exp.HadConfigDir || !mapsEqualString(gotCfg, exp.ConfigFiles) {
-		return 0, domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", "prev config inventory mismatch")
+		return 0, 0, domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", "prev config inventory mismatch")
 	}
 	totalBytes += uint64(cfgBytes)
 
 	// Reject any unexpected top-level entry in prev/!
 	topEntries, err := os.ReadDir(absPrevDir)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	allowed := map[string]bool{
 		layout.DBFile:      exp.HadDB,
@@ -1645,30 +1725,33 @@ func validatePrevDirectoryComplete(
 	}
 	for _, e := range topEntries {
 		if !allowed[e.Name()] {
-			return 0, domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", fmt.Sprintf("unexpected extra entry %q in prev/", e.Name()))
+			return 0, 0, domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", fmt.Sprintf("unexpected extra entry %q in prev/", e.Name()))
 		}
 	}
 
-	// Scratch-only SQLite check when prev was HEALTHY.
+	// Scratch-only SQLite check when prev was HEALTHY (L-12: verify migration counts & max version too!).
 	if exp.HadDB && exp.SQLiteHealth == SQLiteHealthHealthy {
 		sq := verifySQLiteOnScratch(ctx, prevRoot, absPrevDir, layout.DBFile, scratchParent, true, ioH)
 		if sq.Health == SQLiteHealthIncomplete {
 			if sq.Err != nil && strings.Contains(sq.Err.Error(), "INSUFFICIENT_DISK_SPACE") {
-				return 0, domain.PreconditionError("ROLLBACK_INSUFFICIENT_SPACE",
+				return 0, 0, domain.PreconditionError("ROLLBACK_INSUFFICIENT_SPACE",
 					fmt.Sprintf("insufficient disk space for prev SQLite verification: %v", sq.Err))
 			}
-			return 0, domain.PreconditionError("VERIFICATION_INCOMPLETE",
+			return 0, 0, domain.PreconditionError("VERIFICATION_INCOMPLETE",
 				fmt.Sprintf("prev SQLite scratch verification incomplete: %v", sq.Err))
 		}
 		if sq.Health != SQLiteHealthHealthy {
-			return 0, domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED",
+			return 0, 0, domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED",
 				fmt.Sprintf("prev SQLite scratch check returned %s: %v", sq.Health, sq.Err))
 		}
-		if sq.Inspection.ledgerEventCount != exp.LedgerEventCount || sq.Inspection.inputRevision != exp.InputRevision {
-			return 0, domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", "prev SQLite metadata disagrees with 01-applying.json")
+		if sq.Inspection.ledgerEventCount != exp.LedgerEventCount ||
+			sq.Inspection.inputRevision != exp.InputRevision ||
+			sq.Inspection.migrationCount != exp.MigrationCount ||
+			sq.Inspection.maxMigrationVersion != exp.MaxMigrationVersion {
+			return 0, 0, domain.ValidationError("PREVIOUS_GENERATION_INTEGRITY_FAILED", "prev SQLite metadata disagrees with 01-applying.json")
 		}
 	}
-	return totalBytes, nil
+	return totalBytes, sqliteBytes, nil
 }
 
 func verifyActiveRolledBackGeneration(ctx context.Context, targetRoot *os.Root, layout TargetLayout, exp PrevGenerationManifest, scratchParent string, ioH fsIOHooks) error {
@@ -1718,6 +1801,14 @@ func verifyActiveRolledBackGeneration(ctx context.Context, targetRoot *os.Root, 
 
 	if exp.HadDB && exp.SQLiteHealth == SQLiteHealthHealthy {
 		sq := verifySQLiteOnScratch(ctx, targetRoot, layout.TargetDir, layout.DBFile, scratchParent, true, ioH)
+		if sq.Health == SQLiteHealthIncomplete {
+			if sq.Err != nil && (strings.Contains(sq.Err.Error(), "INSUFFICIENT_DISK_SPACE") || strings.Contains(strings.ToLower(sq.Err.Error()), "no space left")) {
+				return domain.PreconditionError("ROLLBACK_INSUFFICIENT_SPACE",
+					fmt.Sprintf("post-rollback Scratch SQLite check ran out of space: %v", sq.Err))
+			}
+			return domain.PreconditionError("VERIFICATION_INCOMPLETE",
+				fmt.Sprintf("post-rollback Scratch SQLite check incomplete: %v", sq.Err))
+		}
 		if sq.Health != SQLiteHealthHealthy {
 			return fmt.Errorf("post-rollback Scratch SQLite check failed (%s): %v", sq.Health, sq.Err)
 		}
@@ -1735,11 +1826,21 @@ func verifyActiveRolledBackGeneration(ctx context.Context, targetRoot *os.Root, 
 func verifyDoneActiveEvidence(ctx context.Context, targetRoot *os.Root, layout TargetLayout, done DoneMarker, txAbs, scratchDir string, ioH fsIOHooks) error {
 	ev := done.ActiveEvidence
 
-	// Case 3: preExistingDbCorrupt == true -> exact forensic verification of DB + WAL + Journal + Receipts + Config (D-02)!
+	// Case 3: preExistingDbCorrupt == true -> exact forensic verification of DB + WAL + Journal + Receipts + Config (D-02, L-12)!
 	if done.PreExistingDBCorrupt {
 		checkExact := func(name, expHash string) error {
+			_, exists, stErr := statStrictRoot(targetRoot, layout.TargetDir, name, ioH)
+			if stErr != nil {
+				return stErr
+			}
 			if expHash == "" {
+				if exists {
+					return domain.ValidationError("DONE_ACTIVE_EVIDENCE_MISMATCH", fmt.Sprintf("unexpected extra active %s in corrupt forensic state", name))
+				}
 				return nil
+			}
+			if !exists {
+				return domain.ValidationError("DONE_ACTIVE_EVIDENCE_MISMATCH", fmt.Sprintf("missing corrupt forensic active %s", name))
 			}
 			h, err := hashRegularFileFromRootSafe(targetRoot, layout.TargetDir, name, ioH)
 			if err != nil || h != expHash {
@@ -1760,25 +1861,15 @@ func verifyDoneActiveEvidence(ctx context.Context, targetRoot *os.Root, layout T
 		if err != nil {
 			return err
 		}
-		if ev.ExpectReceiptsDir && !hadRec {
-			return domain.ValidationError("DONE_ACTIVE_EVIDENCE_MISMATCH", "corrupt rollback receipts directory missing")
-		}
-		for rel, expH := range ev.ReceiptFiles {
-			if gotRec[rel] != expH {
-				return domain.ValidationError("DONE_ACTIVE_EVIDENCE_MISMATCH", fmt.Sprintf("corrupt rollback forensic receipt mismatch for %s", rel))
-			}
+		if hadRec != ev.ExpectReceiptsDir || !mapsEqualString(filterNonTempFiles(gotRec), ev.ReceiptFiles) {
+			return domain.ValidationError("DONE_ACTIVE_EVIDENCE_MISMATCH", "corrupt rollback forensic receipts inventory mismatch")
 		}
 		hadCfg, gotCfg, _, err := scanDirInventoryStrict(targetRoot, layout.TargetDir, layout.ConfigDir, ioH)
 		if err != nil {
 			return err
 		}
-		if ev.ExpectConfigDir && !hadCfg {
-			return domain.ValidationError("DONE_ACTIVE_EVIDENCE_MISMATCH", "corrupt rollback config directory missing")
-		}
-		for rel, expH := range ev.ConfigFiles {
-			if gotCfg[rel] != expH {
-				return domain.ValidationError("DONE_ACTIVE_EVIDENCE_MISMATCH", fmt.Sprintf("corrupt rollback forensic config mismatch for %s", rel))
-			}
+		if hadCfg != ev.ExpectConfigDir || !mapsEqualString(gotCfg, ev.ConfigFiles) {
+			return domain.ValidationError("DONE_ACTIVE_EVIDENCE_MISMATCH", "corrupt rollback forensic config inventory mismatch")
 		}
 		return nil
 	}
@@ -1818,8 +1909,8 @@ func verifyDoneActiveEvidence(ctx context.Context, targetRoot *os.Root, layout T
 			return err
 		}
 		if !dbExists {
-			// Ensure no orphan sidecars exist!
-			for _, sc := range []string{layout.WALFile(), layout.JournalFile()} {
+			// Ensure no orphan sidecars exist (including -shm per L-12)!
+			for _, sc := range []string{layout.WALFile(), layout.JournalFile(), layout.SHMFile()} {
 				if _, scExists, sErr := statStrictRoot(targetRoot, layout.TargetDir, sc, ioH); sErr != nil {
 					return sErr
 				} else if scExists {
@@ -1828,10 +1919,18 @@ func verifyDoneActiveEvidence(ctx context.Context, targetRoot *os.Root, layout T
 			}
 			return nil
 		}
-		// Active DB exists despite expectActiveDb=false: valid ONLY if freshly initialized after rollback
-		// with a valid installation marker whose installId differs from done.PrevInstallID (D-02, no clock heuristic!) + HEALTHY SQLite!
+		// Active DB exists despite expectActiveDb=false: valid ONLY if freshly initialized after rollback:
+		// (a) valid installation marker whose installId differs from done.PrevInstallID (D-02, no clock heuristic!) + HEALTHY SQLite, OR
+		// (b) B2/L-13(b): fresh target (done.PrevInstallID == "") where server crashed right after db.Open before writing marker ->
+		//     verify HEALTHY SQLite on external scratch and safely adopt a fresh installation marker!
 		im := inspectInstallationMarker(targetRoot, layout.TargetDir, layout, ioH)
-		if !im.Valid || im.Marker.InstallID == "" || im.Marker.InstallID == done.PrevInstallID {
+		if im.Corrupt || im.LayoutMismatch {
+			return im.Err
+		}
+		if im.Exists && (im.Marker.InstallID == "" || im.Marker.InstallID == done.PrevInstallID) {
+			return domain.ValidationError("DONE_ACTIVE_EVIDENCE_MISMATCH", "unexpected active db with invalid or stale installation marker for expectActiveDb=false")
+		}
+		if !im.Exists && done.PrevInstallID != "" {
 			return domain.ValidationError("DONE_ACTIVE_EVIDENCE_MISMATCH", "unexpected active db without valid new installation marker for expectActiveDb=false")
 		}
 		scratchParent, cleanScratch, err := resolveDoneScratchParent(scratchDir, txAbs, layout.TargetDir)
@@ -1844,6 +1943,11 @@ func verifyDoneActiveEvidence(ctx context.Context, targetRoot *os.Root, layout T
 		sq := verifySQLiteOnScratch(ctx, targetRoot, layout.TargetDir, layout.DBFile, scratchParent, true, ioH)
 		if sq.Health != SQLiteHealthHealthy {
 			return fmt.Errorf("DONE_ACTIVE_EVIDENCE_MISMATCH: active db verification failed (%s): %v", sq.Health, sq.Err)
+		}
+		if !im.Exists && done.PrevInstallID == "" {
+			if _, wErr := writeInstallationMarkerNoReplace(targetRoot, layout.TargetDir, layout, ioH); wErr != nil && !errors.Is(wErr, ErrTargetAlreadyExists) {
+				return fmt.Errorf("adopt installation marker for fresh post-rollback db: %w", wErr)
+			}
 		}
 		return nil
 	}
@@ -1885,15 +1989,18 @@ func verifyDoneActiveEvidence(ctx context.Context, targetRoot *os.Root, layout T
 	return nil
 }
 
+// resolveDoneScratchParent ALWAYS allocates DONE-evidence verification scratch OUTSIDE txDir (B2 / M-02)!
+// Never writes verify-* inside txAbs so repeated hard-exit crashes during DONE-only verification
+// can NEVER pollute txDir or trigger Barrier-1 INCONSISTENT_TX_CLEANUP_STATE!
 func resolveDoneScratchParent(preferred, txAbs, targetDir string) (string, bool, error) {
 	if strings.TrimSpace(preferred) != "" {
-		return resolveVerifyScratchParent(preferred, "")
+		return resolveVerifyScratchParent(preferred, txAbs)
 	}
-	// Prefer txAbs (already inside targetDir and cleaned up automatically), fall back to os.TempDir() if txAbs is read-only/full.
-	if txAbs != "" {
-		return txAbs, false, nil
+	if strings.TrimSpace(targetDir) != "" {
+		// Allocate <targetDir>/.verify-scratch-<nonce> (clearly distinct from txDir, cleaned immediately & on startup).
+		return resolveVerifyScratchParent(targetDir, txAbs)
 	}
-	return resolveVerifyScratchParent("", targetDir)
+	return resolveVerifyScratchParent("", txAbs)
 }
 
 func cleanNonAuthoritativeTXResidues(txRoot *os.Root, txAbs string, ioH fsIOHooks) error {
@@ -2140,6 +2247,11 @@ func PrepareDataDirForStartup(ctx context.Context, lock *DataDirLock, opts Start
 		return recRes, err
 	}
 
+	// B1/M-01 & L-16: Safely clean orphaned non-authoritative .verify-scratch-* directories & marker *.tmp files
+	// across ALL states (S1/S2/S6) — strictly AFTER ValidateTargetLayoutNames and NEVER touching active layout entries!
+	cleanStaleTargetScratchDirs(root, layout, ioH)
+	cleanOrphanedMarkerTemps(root, layout.TargetDir, ioH)
+
 	if !dbExists {
 		// Orphan sidecar without DB -> S6 Fail-Closed (D-07)!
 		if walExists || jrnExists || shmExists {
@@ -2173,15 +2285,6 @@ func PrepareDataDirForStartup(ctx context.Context, lock *DataDirLock, opts Start
 		return recRes, nil
 	}
 
-	// Best-effort cleanup of any stale .verify-scratch-* left behind by an earlier crashed startup check (D-07, D-13).
-	if topEntries, rErr := os.ReadDir(layout.TargetDir); rErr == nil {
-		for _, e := range topEntries {
-			if strings.HasPrefix(e.Name(), verifyScratchPrefix) {
-				_ = root.RemoveAll(e.Name())
-			}
-		}
-	}
-
 	// S2: Existing non-empty DB -> mandatory Scratch-only health check BEFORE db.Open (D-03, closes P-V2-7)!
 	// Place scratch on the same persistent volume (layout.TargetDir) unless caller explicitly configured ScratchDir
 	// or OPENPORTFOLIO_VERIFY_SCRATCH_DIR, avoiding the 64 MiB /tmp tmpfs limit in hardened Docker containers.
@@ -2196,6 +2299,14 @@ func PrepareDataDirForStartup(ctx context.Context, lock *DataDirLock, opts Start
 	switch sq.Health {
 	case SQLiteHealthHealthy:
 		return recRes, nil
+	case SQLiteHealthUninitializedBootstrap:
+		// B2 / L-13(a): Allow resuming an interrupted first-time bootstrap ONLY when zero marker, zero receipts,
+		// zero backups, and zero sidecars exist (genuinely empty valid SQLite file with 0 tables/migrations).
+		if !im.Exists && len(recFiles) == 0 && !hasBackupBundles && !walExists && !jrnExists && !shmExists {
+			return recRes, nil
+		}
+		return recRes, domain.ConflictError("DAMAGED_INSTALLATION_CORRUPT_DB",
+			"active database is uninitialized on an existing installation; refusing to initialize empty database")
 	case SQLiteHealthSchemaTooNew:
 		return recRes, sq.Err
 	case SQLiteHealthCorrupt:
@@ -2207,35 +2318,105 @@ func PrepareDataDirForStartup(ctx context.Context, lock *DataDirLock, opts Start
 	}
 }
 
-// hasRealBackupBundles inspects backupDir, ignoring known temporary prefixes (.staging-*, .verify-scratch-*)
-// and best-effort cleaning orphaned scratch prefixes (D-07, D-13).
+// cleanStaleTargetScratchDirs removes ONLY non-reparse directories matching verifyScratchPrefix
+// that are guaranteed NOT to match any active TargetLayout artifact (defense-in-depth for B1 / M-01).
+func cleanStaleTargetScratchDirs(root *os.Root, layout TargetLayout, ioH fsIOHooks) {
+	topEntries, err := os.ReadDir(layout.TargetDir)
+	if err != nil {
+		return
+	}
+	for _, e := range topEntries {
+		name := e.Name()
+		if !strings.HasPrefix(name, verifyScratchPrefix) {
+			continue
+		}
+		if isActiveLayoutEntry(name, layout) {
+			continue
+		}
+		info, exists, stErr := statStrictRoot(root, layout.TargetDir, name, ioH)
+		if stErr != nil || !exists || !info.IsDir() || !isDirSafeMode(info.Mode()) {
+			continue
+		}
+		_ = root.RemoveAll(name)
+	}
+}
+
+// hasRealBackupBundles inspects backupDir safely via Reparse check + os.Root (B1 / L-02, L-10):
+// - Rejects symlink/junction/non-dir backupDir fail-closed (NEVER traverses or deletes outside authorized dir!).
+// - Cleans ONLY verified non-reparse directories matching .staging-* / .verify-scratch-* via os.Root.
+// - Counts ONLY non-temp real directories as backup bundles per D-07 (ignoring stray regular files like README.txt).
 func hasRealBackupBundles(backupDir string) (bool, error) {
 	if strings.TrimSpace(backupDir) == "" {
 		return false, nil
 	}
-	entries, err := os.ReadDir(backupDir)
+	info, err := os.Lstat(backupDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
+		return false, fmt.Errorf("stat backup dir %s: %w", backupDir, err)
+	}
+	unsafe, uErr := isReparseOrUnsafePath(backupDir)
+	if uErr != nil {
+		return false, fmt.Errorf("inspect backup dir %s: %w", backupDir, uErr)
+	}
+	if unsafe || !info.IsDir() || !isDirSafeMode(info.Mode()) {
+		return false, domain.ValidationError("UNSAFE_FILESYSTEM_ENTRY",
+			fmt.Sprintf("backup directory %q is a symlink, junction, or non-directory (fail-closed)", backupDir))
+	}
+	backupRoot, err := os.OpenRoot(backupDir)
+	if err != nil {
+		return false, fmt.Errorf("open backup dir root %s: %w", backupDir, err)
+	}
+	defer backupRoot.Close()
+
+	entries, err := os.ReadDir(backupDir)
+	if err != nil {
 		return false, fmt.Errorf("read backup dir %s: %w", backupDir, err)
 	}
+	hasBundle := false
 	for _, e := range entries {
 		name := e.Name()
-		if strings.HasPrefix(name, backupStagePrefix) || strings.HasPrefix(name, verifyScratchPrefix) {
-			_ = os.RemoveAll(filepath.Join(backupDir, name))
+		eInfo, exists, stErr := statStrictRoot(backupRoot, backupDir, name, fsIOHooks{})
+		if stErr != nil {
+			// Reparse/unsafe entry inside backupDir -> fail-closed!
+			return false, stErr
+		}
+		if !exists {
 			continue
 		}
-		return true, nil
+		if strings.HasPrefix(name, backupStagePrefix) || strings.HasPrefix(name, verifyScratchPrefix) {
+			if eInfo.IsDir() && isDirSafeMode(eInfo.Mode()) {
+				_ = backupRoot.RemoveAll(name)
+			}
+			continue
+		}
+		// D-07 / L-10: Only real directories count as backup bundles.
+		if eInfo.IsDir() && isDirSafeMode(eInfo.Mode()) {
+			hasBundle = true
+		}
 	}
-	return false, nil
+	return hasBundle, nil
 }
 
-// InspectLegacyRestoreArtifacts implements D-09: strictly minimal, non-destructive fail-closed diagnosis
-// for M4.1e/M4.2 legacy restore artifacts. Only safe L0 (.restore-stage-* without journal/prev/tx) may be cleaned
-// when cleanSafeStage is true; ALL journal/.restore-prev-* states are left 100% untouched with clear manual steps.
+// InspectLegacyRestoreArtifacts implements D-09 with default layout.
 func InspectLegacyRestoreArtifacts(ctx context.Context, targetDir string, cleanSafeStage bool) (LegacyInspectionReport, error) {
-	canonDir, err := canonicalizeExistingOrParentDir(targetDir)
+	layout, err := DefaultTargetLayout(targetDir)
+	if err != nil {
+		return LegacyInspectionReport{}, err
+	}
+	return InspectLegacyRestoreArtifactsWithLayout(ctx, layout, cleanSafeStage)
+}
+
+// InspectLegacyRestoreArtifactsWithLayout implements D-09 honoring custom TargetLayout (L-16):
+// strictly minimal, non-destructive fail-closed diagnosis for M4.1e/M4.2 legacy restore artifacts.
+// Only safe L0 (.restore-stage-* without journal/prev/tx) may be cleaned when cleanSafeStage is true;
+// ALL journal/.restore-prev-* states are left 100% untouched with clear manual steps.
+func InspectLegacyRestoreArtifactsWithLayout(ctx context.Context, layout TargetLayout, cleanSafeStage bool) (LegacyInspectionReport, error) {
+	if err := ValidateTargetLayoutNames(layout); err != nil {
+		return LegacyInspectionReport{}, err
+	}
+	canonDir, err := canonicalizeExistingOrParentDir(layout.TargetDir)
 	if err != nil {
 		return LegacyInspectionReport{}, err
 	}
@@ -2256,9 +2437,10 @@ func InspectLegacyRestoreArtifacts(ctx context.Context, targetDir string, cleanS
 		LegacyJournals:  inv.legacyJournals,
 		LegacyPrevDirs:  inv.legacyPrevDirs,
 		LegacyStageDirs: inv.legacyStageDirs,
+		V3TXDirs:        inv.txDirs,
 	}
-	_, report.ActiveDBPresent, _ = statStrictRoot(root, canonDir, defaultDBFilename, fsIOHooks{})
-	_, report.ActiveWALPresent, _ = statStrictRoot(root, canonDir, defaultDBFilename+"-wal", fsIOHooks{})
+	_, report.ActiveDBPresent, _ = statStrictRoot(root, canonDir, layout.DBFile, fsIOHooks{})
+	_, report.ActiveWALPresent, _ = statStrictRoot(root, canonDir, layout.WALFile(), fsIOHooks{})
 
 	// Parse legacy journal read-only for operator diagnostics only (never mutates anything).
 	if raw, err := readRegularFileFromRootSafe(root, canonDir, ".restore-journal.json", maxMarkerJSONBytes); err == nil {

@@ -612,6 +612,15 @@ func verifyBundleRootDetailed(ctx context.Context, bundleRoot *os.Root, absBundl
 		}
 		return Manifest{}, verifiedBundleDetails{}, domain.ValidationError("BACKUP_SQLITE_INVALID", sqRes.Reason)
 	}
+	// B3 / L-03: Unambiguously bind the ACTUALLY verified scratch SQLite copy to manifest.databaseSha256!
+	if sqRes.DBHash != m.DatabaseSHA256 {
+		return Manifest{}, verifiedBundleDetails{}, domain.ValidationError("BUNDLE_DB_HASH_DRIFT",
+			"verified scratch database SHA-256 disagrees with manifest.databaseSha256 (bundle modified during verification)")
+	}
+	if sqRes.HadWAL || sqRes.HadJournal {
+		return Manifest{}, verifiedBundleDetails{}, domain.ValidationError("BUNDLE_SQLITE_SIDECARS_FORBIDDEN",
+			"backup bundle must not contain SQLite sidecars during scratch verification")
+	}
 	insp := sqRes.Inspection
 
 	// Cross-check ALL SQLite metadata counts & DocumentReceipts grammar (by-hash/<aa>/<sha>) & BundleComplete!

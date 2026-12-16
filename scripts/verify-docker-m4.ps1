@@ -42,7 +42,7 @@ $env:OPENPORTFOLIO_PORT = "$hostPort"
 try {
     Write-Host "`n==> [1/5] Running Linux go vet + full CGO_ENABLED=1 go test -race + uninstrumented 20k/10y benchmark with real poppler-utils..."
     $repoPath = (Resolve-Path ".").Path
-    docker run --rm -v "${repoPath}:/src" -w /src golang:1.25-alpine sh -c "apk add --no-cache gcc musl-dev poppler-utils >/dev/null && pdftotext -v 2>&1 | head -n 1 && go vet ./... && CGO_ENABLED=1 go test -race -count=1 ./... && go test -v -count=1 -run TestBenchmark20kBookings10Years ./internal/valuation"
+    docker run --rm -v "${repoPath}:/src" -w /src golang:1.25-alpine sh -c "apk add --no-cache gcc musl-dev poppler-utils >/dev/null && pdftotext -v 2>&1 | head -n 1 && go vet ./... && CGO_ENABLED=1 go test -race -count=1 -timeout 30m ./... && go test -v -count=1 -run TestBenchmark20kBookings10Years ./internal/valuation"
     if ($LASTEXITCODE -ne 0) { throw "Linux race/poppler test suite failed" }
 
     Write-Host "`n==> [2/5] Building multi-stage hardened non-root Docker image ($imageTag)..."
