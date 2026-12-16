@@ -1,4 +1,4 @@
-# OpenPortfolio · M5-Deploymentplan und Betrieb auf der Synology DS423+
+# OpenPortfolio · M5.1-Deployment und Betrieb auf der Synology DS423+
 
 Stand: 2026-12-16 · Zielrelease **v0.1.0 (MVP First)**
 
@@ -19,11 +19,11 @@ nicht erfunden.
 - Kein separater Datenbankcontainer, kein Node-Runtime-Container, kein zusätzlicher interner
   Reverse Proxy.
 - Persistente Daten außerhalb des Container-Dateisystems:
-  - `/data` (Volume `openportfolio_data`): SQLite, Originalbelege, Konfiguration.
-  - `/backups` (Volume `openportfolio_backups`): separate Backup-Bundles außerhalb des aktiven
+  - `/data` (Compose-Volume-Schlüssel `openportfolio_data`): SQLite, Originalbelege, Konfiguration.
+  - `/backups` (Compose-Volume-Schlüssel `openportfolio_backups`): separate Backup-Bundles außerhalb des aktiven
     Datenverzeichnisses.
-- Der interne HTTP-Port `8080` wird ausschließlich an `127.0.0.1:<LOOPBACK_PORT>` gebunden und ist
-  nur für den Synology Reverse Proxy erreichbar. Keine direkte LAN-/WAN-Exposition.
+- Der interne HTTP-Port `8080` wird an `127.0.0.1:<LOOPBACK_PORT>` für den Synology Reverse Proxy
+  veröffentlicht. Die LAN-Isolation wird vor Ort nach Abschnitt 8 bestätigt.
 - Bestehende NAS-Dienste (weitere selbst gehostete Dienste) bleiben unverändert;
   OpenPortfolio ist vollständig eigenständig und benötigt keine dieser Dienste.
 
@@ -34,7 +34,7 @@ nicht erfunden.
 | [docker-compose.prod.yml](../../docker-compose.prod.yml) | Eigenständiges gehärtetes Produktionsprofil (Non-Root, `read_only`, `cap_drop: [ALL]`, `no-new-privileges`, Loopback-Port, Secrets, Healthcheck, Log-Rotation, Limits) |
 | [deploy/nas/openportfolio.env.example](../../deploy/nas/openportfolio.env.example) | Vorlage für die private Container-Env-Datei (außerhalb von Git kopieren, Modus `0600`) |
 | [Dockerfile](../../Dockerfile) | 3-Stage-Build; OCI-Labels `version`/`revision`, Runtime als UID/GID `10001` |
-| [scripts/verify-docker-m5.ps1](../../scripts/verify-docker-m5.ps1) | Isolierte lokale Qualifikation des Produktionsprofils inkl. Auth, Backup-Token, Restore-Drill und Ressourcenmessung |
+| [M5.1-Qualifikation](../reviews/m5.1-remediation-report.md) | Lokale Prüfergebnisse und ausstehende Bestätigungen auf der NAS |
 
 ## 3. Authentifizierung und Secrets
 
@@ -52,8 +52,11 @@ nicht erfunden.
   oder widerrufene Sitzungen liefern `401`.
 - Sitzungsrotation bei jeder Anmeldung: eine vorhandene Sitzung aus dem präsentierten Cookie wird
   widerrufen, danach werden neues Token und neues CSRF-Token ausgestellt.
-- CSRF-Schutz: Alle zustandsändernden Browser-Anfragen (`POST`, `PUT`, `PATCH`, `DELETE` außer den
-  Auth-Endpunkten) benötigen den zum Sitzungscookie passenden Header `X-CSRF-Token`.
+- Jeder Serverstart löscht unter dem exklusiven Installations-Lock alle Browser-Sitzungen, bevor
+  der HTTP-Listener öffnet. Nach Neustart oder Offline-Restore erneut anmelden. Schlägt das Löschen
+  fehl, bricht der Serverstart ab. Backup und Verify lassen Sitzungen bestehen.
+- CSRF-Schutz: Zustandsändernde Browser-Anfragen mit Sitzungscookie einschließlich Logout
+  benötigen den passenden Header `X-CSRF-Token`. Der öffentliche Login ist ausgenommen.
 - Login-Rate-Limit: 5 Fehlversuche pro Client und 15 Minuten sowie 20 Fehlversuche global pro
   15 Minuten (Sliding Window, in-memory; ein Neustart setzt den Zähler zurück). Fehlermeldungen
   sind generisch (`401 INVALID_CREDENTIALS`, identisch für falschen Benutzer und falsches Passwort);
@@ -77,30 +80,52 @@ nicht erfunden.
 
 ### 3.3 Secrets außerhalb des Git-Repositories
 
-Zwei private Dateien auf der NAS (oder im Betreiber-Zugriffsspeicher) außerhalb des Git-Checkouts,
-jeweils Modus `0600`:
+Private Dateien liegen außerhalb von Git-Checkout und Docker-Build-Kontext. Ihr Verzeichnis
+gehört dem Betreiber und hat Modus `0700` oder eine entsprechend restriktive DSM-ACL.
 
 1. **Owner-Hash-Datei** (Compose-Secret, wird nach `/run/secrets/openportfolio_owner_password_hash`
-   gemountet): enthält genau eine Zeile mit dem Argon2id-PHC-String. Der Hash wird bewusst nicht
-   in die Env-Datei geschrieben, weil Compose `$`-Zeichen in Env-Dateien als Variablen interpretiert.
-2. **Env-Datei** (Vorlage `deploy/nas/openportfolio.env.example`): optionale Laufzeitwerte wie
-   `OPENPORTFOLIO_AUTH_TOKEN`, `OPENPORTFOLIO_SESSION_TTL`, `OPENPORTFOLIO_TRUSTED_PROXIES`.
+   gemountet): eine Zeile mit dem Argon2id-PHC-String. Host-Eigentümer `10001:10001`
+   und Modus `0600` setzen. Alternativ per DSM-ACL ausschließlich der auf dem Host auf
+   Container-UID `10001` abgebildeten Identität Leserecht gewähren und allgemeine sowie
+   geerbte Gruppen-/Freigaberechte entfernen. Compose übernimmt Rechte und Eigentümer des
+   Datei-Bind-Mounts. Die Compose-Attribute `uid`, `gid` und `mode` greifen für File-backed
+   Secrets nicht. [Docker-Referenz](https://docs.docker.com/reference/compose-file/services/#secrets)
+2. **Runtime-Env-Datei** (Vorlage `deploy/nas/openportfolio.env.example`): optionale Laufzeitwerte
+   wie `OPENPORTFOLIO_AUTH_TOKEN`, `OPENPORTFOLIO_SESSION_TTL` und
+   `OPENPORTFOLIO_TRUSTED_PROXIES`. Modus `0600`, lesbar für den Compose-Ausführer auf dem Host.
+3. **Compose-Env-Datei** (Abschnitt 4): Modus `0600`, lesbar für den Compose-Ausführer und die
+   Identität der geplanten Backup-Aufgabe. Sie enthält Pfade und Deployment-Parameter.
 
-Hash erzeugen (Klartext weder in Dateien noch in Shell-History schreiben):
+Hash für die Erstinstallation mit dem gebauten Image aus Abschnitt 4 erzeugen. Die Werte für
+`owner_hash_file` und `image_tag` entsprechen der Compose-Env-Datei. Der folgende Aufruf liest
+das Passwort in einer interaktiven Shell ohne Echo und übergibt es ausschließlich über stdin.
+Shell-Tracing bleibt aus.
 
 ```sh
-# Auf der NAS oder lokal mit demselben Image/Binary:
-read -rsp 'Owner-Passwort: ' OP_PW; printf '%s' "$OP_PW" | \
-  docker compose -f docker-compose.prod.yml run --rm -T openportfolio hash-password \
-  > <PRIVATES-VERZEICHNIS>/openportfolio_owner_password_hash; unset OP_PW
-chmod 600 <PRIVATES-VERZEICHNIS>/openportfolio_owner_password_hash
-cp deploy/nas/openportfolio.env.example <PRIVATES-VERZEICHNIS>/openportfolio.env
-chmod 600 <PRIVATES-VERZEICHNIS>/openportfolio.env
+owner_hash_file='<PRIVATES-VERZEICHNIS>/openportfolio_owner_password_hash'
+image_tag='<IMAGE-TAG>'
+(
+  set +x
+  umask 077
+  tty_state=$(stty -g) || exit 1
+  hash_tmp=$(mktemp "${owner_hash_file}.XXXXXX") || exit 1
+  trap 'stty "$tty_state"; rm -f "$hash_tmp"' EXIT
+  trap 'exit 1' HUP INT TERM
+  printf 'Owner-Passwort: ' >&2
+  stty -echo && IFS= read -r op_pw || exit 1
+  stty "$tty_state"
+  printf '\n' >&2
+  printf '%s' "$op_pw" | docker run --rm -i --network none "$image_tag" hash-password > "$hash_tmp" &&
+    chmod 600 "$hash_tmp" &&
+    mv "$hash_tmp" "$owner_hash_file"
+)
+# Nach erfolgreicher Erzeugung durch den Betreiber mit den nötigen Dateirechten:
+chown 10001:10001 "$owner_hash_file"
 ```
 
 `hash-password` lehnt zu kurze Passwörter ab und gibt ausschließlich den PHC-String auf stdout aus.
-Der Produktionsstart verweigert ohne gültigen Owner-Hash den Start (`fail-closed`). Ein zu kurzes
-oder fehlendes technisches Token sowie `OPENPORTFOLIO_COOKIE_SECURE=false`,
+Der Produktionsstart verweigert ohne lesbaren und gültigen Owner-Hash den Start (`fail-closed`).
+Ein gesetztes, zu kurzes technisches Token sowie `OPENPORTFOLIO_COOKIE_SECURE=false`,
 `OPENPORTFOLIO_SEED_SYNTHETIC=true` oder unbekannte Umgebungen werden in Produktion abgelehnt.
 
 ## 4. Produktionsprofil starten
@@ -114,42 +139,79 @@ oder fehlendes technisches Token sowie `OPENPORTFOLIO_COOKIE_SECURE=false`,
 | `OPENPORTFOLIO_OWNER_PASSWORD_HASH_FILE` | Absoluter Pfad zur privaten Owner-Hash-Datei (Compose-Secret). |
 | `OPENPORTFOLIO_IMAGE` | Versionskontrolliertes Image-Tag, Standard `openportfolio:v0.1.0`. |
 | `OPENPORTFOLIO_VERSION`, `OPENPORTFOLIO_REVISION` | OCI-Labels beim Build (z. B. `v0.1.0` und Git-Commit). |
-| `OPENPORTFOLIO_DATA_VOLUME`, `OPENPORTFOLIO_BACKUP_VOLUME` | Optional abweichende Volume-Namen (Default `openportfolio_data`, `openportfolio_backups`). Müssen auf lokalem Btrfs/ext4 liegen, niemals SMB/NFS. |
+| `OPENPORTFOLIO_DATA_VOLUME`, `OPENPORTFOLIO_BACKUP_VOLUME` | Optional abweichende Docker-Volume-Namen. Standard im Projekt `openportfolio`: `openportfolio_openportfolio_data` und `openportfolio_openportfolio_backups`. Beide separat, lokal auf Btrfs/ext4 und schreibbar für UID 10001. |
 | `OPENPORTFOLIO_TIMEZONE` | Optional, Default `Europe/Vienna`. |
 | `OPENPORTFOLIO_TRUSTED_PROXIES` | Optional in der Env-Datei: tatsächliche Quell-IP/CIDR des Synology Reverse Proxy (Docker-Bridge-Gateway). Vor Aktivierung auf der NAS bestätigen; leer = Forwarded-Header werden ignoriert. |
 
-### 4.2 Bauen und starten
+### 4.2 Einheitlicher Compose-Aufruf
+
+Zuerst die Runtime-Env-Datei gemäß Abschnitt 3.3 anlegen. Eine separate private Compose-Env-Datei
+mit diesen Angaben speichern (alle Platzhalter ersetzen, Pfade absolut):
 
 ```sh
-# Im Checkout; alle Pfade als absolute Pfade außerhalb des Repositories setzen:
-export OPENPORTFOLIO_IMAGE=openportfolio:v0.1.0
-export OPENPORTFOLIO_VERSION=v0.1.0
-export OPENPORTFOLIO_REVISION=<GIT-COMMIT>
-export OPENPORTFOLIO_LOOPBACK_PORT=<LOOPBACK_PORT>
-export OPENPORTFOLIO_ENV_FILE=<PRIVATES-VERZEICHNIS>/openportfolio.env
-export OPENPORTFOLIO_OWNER_PASSWORD_HASH_FILE=<PRIVATES-VERZEICHNIS>/openportfolio_owner_password_hash
+OPENPORTFOLIO_IMAGE='<IMAGE-TAG>'
+OPENPORTFOLIO_VERSION='<VERSION>'
+OPENPORTFOLIO_REVISION='<GIT-COMMIT>'
+OPENPORTFOLIO_LOOPBACK_PORT='<LOOPBACK_PORT>'
+OPENPORTFOLIO_ENV_FILE='<PRIVATES-VERZEICHNIS>/openportfolio.env'
+OPENPORTFOLIO_OWNER_PASSWORD_HASH_FILE='<PRIVATES-VERZEICHNIS>/openportfolio_owner_password_hash'
+```
 
-# Konfiguration validieren (ohne Secrets auszugeben; kein `config`-Dump in Logs):
-docker compose -f docker-compose.prod.yml -p openportfolio config --quiet
+Diese Funktion am Beginn jeder Betreiber-Shell oder des Skripts für die geplante Aufgabe
+definieren. Absolute Pfade erlauben den Aufruf aus jedem Arbeitsverzeichnis. Bereits exportierte
+gleichnamige Projektvariablen vorher aus der Shell entfernen. Compose gibt ihnen Vorrang vor
+der Env-Datei. [Docker-Referenz](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/)
 
-# Image reproduzierbar aus dem versionierten Checkout bauen:
-docker compose -f docker-compose.prod.yml -p openportfolio build
+```sh
+op_compose() {
+  docker compose --env-file '<PRIVATE-COMPOSE-ENV-DATEI>' \
+    -f '<DEPLOY-VERZEICHNIS>/docker-compose.prod.yml' -p openportfolio "$@"
+}
+```
 
-# Start (Loopback-Port und Secret-Datei werden erst beim Start eingebunden):
-docker compose -f docker-compose.prod.yml -p openportfolio up -d --no-build
-docker compose -f docker-compose.prod.yml -p openportfolio ps
+### 4.3 Bauen, Secret prüfen und starten
+
+```sh
+op_compose config --quiet
+op_compose config --services
+op_compose build openportfolio
+
+# Jetzt Owner-Hash mit dem gebauten Image erzeugen und Host-Rechte setzen (Abschnitt 3.3).
+# Vor Freigabe des Starts Lesbarkeit und read-only Mount unter UID/GID 10001 prüfen.
+# Gibt bei Erfolg nur die Dateimetadaten aus.
+op_compose run --rm --no-deps -T --entrypoint sh openportfolio -ec '
+  path=/run/secrets/openportfolio_owner_password_hash
+  test "$(id -u):$(id -g)" = 10001:10001
+  test -r "$path"
+  test -s "$path"
+  grep -q " $path ro[, ]" /proc/self/mountinfo
+  stat -c "%u:%g %a" "$path"
+'
+
+# Erwartung bei POSIX-Rechten: 10001:10001 600. Bei DSM-ACL zusätzlich die effektiven Host-ACLs prüfen.
+# Erster Start mit leerem Datenvolume.
+op_compose up -d --no-build openportfolio
+op_compose ps
+# Bei Bedarf geplant stoppen:
+op_compose stop openportfolio
 ```
 
 Container-Eigenschaften des Profils:
 
-- Dienst/Container `openportfolio` (Compose-Projekt `openportfolio`), UID/GID `10001:10001`.
+- Compose-Dienst und Projekt `openportfolio`, UID/GID `10001:10001`.
 - `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `tmpfs /tmp` (64 MiB),
-  `pids_limit: 64`, `mem_limit: 256m`, `cpus: 1.0`, `restart: unless-stopped`,
+  `mem_limit: 256m`, `restart: unless-stopped`,
   `stop_signal: SIGTERM`, Log-Rotation (`json-file`, 10 MiB × 3).
 - Kein Docker-Socket, keine privilegierte Ausführung, keine zusätzlichen Host-Mounts; nur
   `/data`, `/backups` und das read-only Secret unter `/run/secrets/openportfolio_owner_password_hash`.
 - Healthcheck: `wget -qO- http://127.0.0.1:8080/healthz` alle 60 s (Startfenster 10 s, 3 Versuche).
 - `OPENPORTFOLIO_ENV=production` ist fest gesetzt; synthetische Seeds sind in Produktion gesperrt.
+
+Die DS423+-Messung vom 13.12.2026 dokumentiert einen cgroup-v1-Host ohne CFS-Bandbreite und
+ohne PID-Controller. Das MVP-Profil lässt die CPU-Quote und das PID-Limit weg und behält das
+Speicherlimit. Vor Ort Docker Engine, Compose, `docker info`, `/proc/cgroups` und die
+gemounteten Controller unter `/sys/fs/cgroup` prüfen. Speicherlimit, Volume-Schreibbarkeit und
+Härtung am gestarteten Container verifizieren. [Unabhängiger M5-Review, B-03](../reviews/m5-independent-verification.md#41-bestätigte-materielle-blocker)
 
 ## 5. Reverse Proxy, HTTPS und Header-Vertrauen
 
@@ -157,17 +219,17 @@ OpenPortfolio folgt den bestehenden Synology-/DDNS-/TLS-Konventionen der anderen
 **keine** neuen WAN-Portfreigaben und keine Änderungen an bestehenden Diensten vorgenommen.
 
 1. In DSM 7 unter **Systemsteuerung → Anmeldeportal → Erweitert → Reverse Proxy** eine neue Regel
-   für den vorgesehenen bestehenden Hostnamen anlegen (Parameter vom Betreiber bestätigen):
-   - Quelle: `HTTPS`, Hostname `<NAS-DDNS-HOSTNAME>`, Port `443`, gesamter Origin `/`.
+   für einen eigenen, konfliktfreien Hostnamen anlegen (Parameter vom Betreiber bestätigen):
+   - Quelle: `HTTPS`, Hostname `<OPENPORTFOLIO-HOSTNAME>`, Port `443`, gesamter Origin `/`.
    - Ziel: `HTTP`, Host `127.0.0.1`, Port `<LOOPBACK_PORT>`, Pfade unverändert, `Host`-Header
      beibehalten.
-   - Bestehendes TLS-Zertifikat für `<NAS-DDNS-HOSTNAME>` verwenden; HSTS wird von OpenPortfolio
+   - Bestehendes TLS-Zertifikat mit Abdeckung für `<OPENPORTFOLIO-HOSTNAME>` verwenden; HSTS wird von OpenPortfolio
      bei korrekt erkannter HTTPS-Verbindung selbst gesetzt (`Strict-Transport-Security:
      max-age=31536000`).
 2. Keine Pfad-Einschränkung auf `/login` oder `/api`: die PWA benötigt `/`, `/assets/*`, `/login`,
    `/api/v1/*`, `/healthz`, `/sw.js`, `/manifest.webmanifest`.
 3. Keine zusätzliche Router-Portfreigabe: der interne Port `8080` bleibt ausschließlich an
-   `127.0.0.1` gebunden (`docker port openportfolio` prüfen). Auch LAN-Clients nutzen HTTPS über
+   `127.0.0.1` gebunden (`op_compose port openportfolio 8080` prüfen). Auch LAN-Clients nutzen HTTPS über
    den Reverse Proxy; Authentifizierung ist im LAN und von außen identisch verpflichtend.
 4. Alle API-Antworten sind `Cache-Control: no-store`; statische Assets werden von der PWA
    (Service Worker) gecacht, niemals `/api/*`, `/healthz` oder `/mcp`. Der Server setzt keine
@@ -198,12 +260,12 @@ außerhalb von `/data`. Es wird keine neue Backup-Orchestrierung eingeführt.
 
 ### 6.2 Regelmäßige Sicherung
 
-- In der Synology-Aufgabenplanung (Zeitpunkt, z. B. nachts, vom Betreiber festzulegen) täglich
-  folgenden Befehl ausführen (Container-Env enthält das technische Backup-Token; das Token
-  erscheint nicht in der Aufgaben-Kommandozeile):
+- In der Synology-Aufgabenplanung die Funktion aus Abschnitt 4.2 gefolgt von diesem Befehl
+  hinterlegen. Die Aufgabenidentität benötigt Docker-Zugriff und Leserecht für die privaten
+  Env-Dateien. Das technische Backup-Token kommt aus der Container-Umgebung.
 
 ```sh
-docker compose -f <DEPLOY-VERZEICHNIS>/docker-compose.prod.yml exec -T openportfolio \
+op_compose exec -T openportfolio \
   sh -c 'wget -qO- --header="Authorization: Bearer $OPENPORTFOLIO_AUTH_TOKEN" --post-data="{}" http://127.0.0.1:8080/api/v1/admin/backups'
 ```
 
@@ -215,8 +277,9 @@ docker compose -f <DEPLOY-VERZEICHNIS>/docker-compose.prod.yml exec -T openportf
 - Verifikation eines Bundles:
 
 ```sh
-docker compose -f <DEPLOY-VERZEICHNIS>/docker-compose.prod.yml run --rm openportfolio \
-  verify-backup --scratch-dir /tmp /backups/<BUNDLE-ID>
+bundle_id='<BUNDLE-ID>'
+op_compose run --rm --no-deps -T openportfolio \
+  verify-backup --scratch-dir /tmp "/backups/$bundle_id"
 ```
 
 ### 6.3 Off-NAS-Sicherung vor produktiven Finanzdaten
@@ -230,30 +293,33 @@ Verschlüsselung und Aufbewahrung sind Betreiberentscheidungen; die Kopie darf k
 
 ### 6.4 Restore-Ablauf (dokumentiert und getestet)
 
-Ein Restore erfolgt **niemals** während der Container läuft (exklusiver Datenverzeichnis-Lock →
-`TARGET_IN_USE`). Ablauf für die aktive Installation:
+Ein Restore erfolgt ausschließlich offline. Bei laufendem Server blockiert der exklusive
+Installations-Lock den Zugriff mit `TARGET_IN_USE`. Ablauf für die gestoppte Installation
+mit der Funktion aus Abschnitt 4.2:
 
 ```sh
-# 1. Dienst stoppen (Ausfallfenster einplanen)
-docker compose -f docker-compose.prod.yml -p openportfolio stop openportfolio
+bundle_id='<BUNDLE-ID>'
 
-# 2. Bundle verifizieren (read-only Scratch im tmpfs)
-docker compose -f docker-compose.prod.yml -p openportfolio run --rm openportfolio \
-  verify-backup --scratch-dir /tmp /backups/<BUNDLE-ID>
+# 1. Dienst stoppen (Ausfallfenster einplanen)
+op_compose stop openportfolio
+
+# 2. Bundle verifizieren (Scratch im tmpfs)
+op_compose run --rm --no-deps -T openportfolio \
+  verify-backup --scratch-dir /tmp "/backups/$bundle_id"
 
 # 3. Dry-Run: Plan und planDigest prüfen (Exit 0 = erlaubt, 3 = blockiert)
-docker compose -f docker-compose.prod.yml -p openportfolio run --rm openportfolio \
-  restore --dry-run --scratch-dir /tmp /backups/<BUNDLE-ID> \
+op_compose run --rm --no-deps -T openportfolio \
+  restore --dry-run --scratch-dir /tmp "/backups/$bundle_id" \
   /data/openportfolio.sqlite /data/receipts /data/config
 
 # 4. Restore ausführen (bei blockiertem Plan nur nach Prüfung mit --confirm-plan <DIGEST>
 #    und den explizit genannten --allow-*-Flags gemäß CLI-Vertrag)
-docker compose -f docker-compose.prod.yml -p openportfolio run --rm openportfolio \
-  restore --scratch-dir /tmp /backups/<BUNDLE-ID> \
+op_compose run --rm --no-deps -T openportfolio \
+  restore --scratch-dir /tmp "/backups/$bundle_id" \
   /data/openportfolio.sqlite /data/receipts /data/config
 
 # 5. Starten und prüfen
-docker compose -f docker-compose.prod.yml -p openportfolio start openportfolio
+op_compose start openportfolio
 # Healthcheck, Anmeldung, Stichprobe Buchungen/Salden/Belege; bei unterbrochenem Restore
 # führt der Startup-Guard die Recovery automatisch aus (manuell: `recover-restore`).
 ```
@@ -262,29 +328,28 @@ Der Restore sichert vorhandene Zielartefakte vor dem Austausch, ersetzt sie atom
 Fehlern den vorherigen Stand wieder her. Die Details (Manifest `2.1`, Plan-Digest, Flags) sind im
 CLI-Vertrag in [api-requirements.md](../architecture/api-requirements.md) dokumentiert.
 
-### 6.5 Repräsentativer Restore-Test
-
-`scripts/verify-docker-m5.ps1` führt im isolierten Produktionsprofil einen vollständigen
-Backup-/Restore-Drill mit ausschließlich synthetischen Daten aus: synthetisches Konto,
-Deposit-Buchung `1234.56 EUR` und Portfolio werden über die authentifizierte API angelegt, per
-geplantem Backup-Kommando gesichert, verifiziert, in ein frisches Volume restored und in einem
-zweiten Produktionscontainer nach Anmeldung auf Konto, Buchung, Portfolio und `netEur = 1234.56`
-verglichen. Zusätzlich besteht der bestehende vollständige M4.1e-Domain-Paritäts-Drill weiter.
+Der anschließende Serverstart verwirft auch die Sitzungen aus dem Bundle. Vorherige Cookies
+bleiben nach dem Wiederanlauf ungültig.
 
 ## 7. Update- und Rollback-Verfahren
 
 - **Versionierung:** Jedes Image wird mit eindeutigem Tag (`openportfolio:vX.Y.Z`),
   `OPENPORTFOLIO_VERSION` und `OPENPORTFOLIO_REVISION` gebaut. Image-ID und Git-Commit werden im
   Betreiberprotokoll festgehalten. `latest` wird nicht verwendet.
-- **Update:** Vorher verifiziertes Backup erstellen; aktuelle Image-ID notieren; neues Image bauen
-  bzw. bereitstellen; `docker compose -f docker-compose.prod.yml -p openportfolio up -d --no-build`;
-  Healthcheck, Logs ohne Fehler und Login-Smoke-Test prüfen. Datenmigrationen laufen versioniert
-  beim Start (vorwärts; bestehende Migrationen bleiben unverändert).
-- **Rollback:** Vorheriges Image behalten und mit
-  `OPENPORTFOLIO_IMAGE=<VORHERIGES-TAG> docker compose -f docker-compose.prod.yml -p openportfolio up -d --no-build`
-  zurückschalten. Wurde mit dem neuen Stand bereits eine neue Schema-Migration angewandt, kann das
-  ältere Binary den neueren Schemastand ablehnen; dann ist der dokumentierte Restore des
-  Pre-Update-Backups der Rückweg. Kein automatisches Löschen alter Images/Bundles im MVP.
+- **Update:** Backup und Verify nach Abschnitt 6 durchführen. Vorheriges Image samt Tag, Image-ID
+  und Revision aufbewahren. Im freigegebenen Checkout und in der privaten Compose-Env-Datei
+  Image-Tag, Version und Revision auf den neuen Stand setzen. Dann `op_compose config --quiet`,
+  `op_compose build openportfolio` und `op_compose up -d --no-build openportfolio`. Healthcheck,
+  Logs und erneute Anmeldung prüfen. Datenmigrationen laufen beim Start vorwärts.
+- **Rollback:** Image-Tag, Version und Revision des zuvor qualifizierten Stands wieder in der
+  Compose-Env-Datei setzen. `op_compose config --quiet` und
+  `op_compose up -d --no-build openportfolio` ausführen und prüfen. Bei inkompatiblem Schema
+  den Dienst stoppen und in der Compose-Env-Datei für Verify, Dry-Run und Offline-Restore des
+  Pre-Update-Bundles das neuere Image verwenden (Abschnitt 6.4, Schritte 1–4). Erst danach auf
+  das vorherige Image umstellen und per `op_compose up -d --no-build openportfolio` starten. Den Verlust
+  von Änderungen seit dem Backup vorher freigeben lassen. Das Rollback-Image muss die
+  M5.1-Invalidierung enthalten. Für die Erstinstallation ist der Rückweg
+  `op_compose stop openportfolio`. Daten- und Backup-Volumes bleiben erhalten.
 
 ## 8. LAN-/WAN-Smoke-Tests nach der Installation
 
@@ -294,30 +359,35 @@ curl -fsS http://127.0.0.1:<LOOPBACK_PORT>/healthz
 curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:<LOOPBACK_PORT>/api/v1/summary   # 401
 
 # Über den Reverse Proxy (LAN und WAN, gleicher Hostname):
-curl -sSI https://<NAS-DDNS-HOSTNAME>/healthz            # 200
-curl -sSI https://<NAS-DDNS-HOSTNAME>/login              # 200 HTML + CSP
-curl -sS -o /dev/null -w '%{http_code}\n' https://<NAS-DDNS-HOSTNAME>/api/v1/summary  # 401
+curl -sSI https://<OPENPORTFOLIO-HOSTNAME>/healthz            # 200
+curl -sSI https://<OPENPORTFOLIO-HOSTNAME>/login              # 200 HTML + CSP
+curl -sS -o /dev/null -w '%{http_code}\n' https://<OPENPORTFOLIO-HOSTNAME>/api/v1/summary  # 401
 ```
 
 Danach im Browser (LAN-Gerät und WAN-Gerät): Login mit falschem Passwort → generische Meldung;
 korrekter Login → Weiterleitung zur ursprünglich gewünschten Seite; Cookie in den Entwicklerwerkzeugen
 als `HttpOnly`, `Secure`, `SameSite=Strict`, Präfix `__Host-` prüfen; Abmelden → danach API `401`;
-PWA-Installation und kurzer Offline-/Online-Check; Service-Worker-Cache enthält keine `/api/`-URLs.
-Von einem zweiten LAN-Gerät prüfen, dass `<NAS-LAN-IP>:<LOOPBACK_PORT>` nicht erreichbar ist und
-`docker port openportfolio` ausschließlich `127.0.0.1:<LOOPBACK_PORT>->8080/tcp` zeigt.
+nach Container-Neustart erneut anmelden und Daten prüfen.
+Von einem zweiten LAN-Gerät prüfen, dass `<NAS-LAN-IP>:<LOOPBACK_PORT>` unerreichbar ist und
+`op_compose port openportfolio 8080` ausschließlich `127.0.0.1:<LOOPBACK_PORT>` zeigt.
+Docker Engine vor Version 28 kann Loopback-Ports im selben L2-Netz erreichbar machen. Bei
+Erreichbarkeit den Dienst stoppen und erst nach einer freigegebenen Gegenmaßnahme erneut starten.
+[Docker-Portpublizierung](https://docs.docker.com/engine/network/port-publishing/#publishing-ports)
 
 ## 9. Erforderliche Betreiberentscheidungen
 
 | Entscheidung | Status / Hinweis |
 | --- | --- |
-| Bestehender Hostname, DDNS und TLS-Zertifikat für den Reverse Proxy | Zu bestätigen; keine neuen WAN-Portfreigaben |
+| Eigener freier Hostname, DDNS/DNS und TLS-Zertifikat am Reverse Proxy | TLS-Abdeckung und Erreichbarkeit aus LAN/WAN über die bestehende HTTPS-Oberfläche bestätigen |
 | Loopback-Port (`OPENPORTFOLIO_LOOPBACK_PORT`) | Frei wählen; nur `127.0.0.1` |
-| Private Pfade für Env-Datei und Owner-Hash-Datei | Außerhalb Git, Modus `0600` |
+| Deploy-Pfad und private Pfade für Compose-Env, Runtime-Env und Owner-Hash | Abschnitt 3.3; Besitzer und effektive ACL vor Ort prüfen |
 | Initiales Owner-Passwort | Mit `hash-password` erzeugen, sicher hinterlegen; kein Klartext in Git/Logs |
 | `OPENPORTFOLIO_TRUSTED_PROXIES` | Tatsächliche Proxy-Quelladresse auf der NAS verifizieren oder leer lassen |
-| Sicherungszeitpunkt, Aufbewahrungszahl N | Synology-Aufgabenplanung; täglich empfohlen |
+| Docker-/Compose-Version, Cgroups und Loopback-Isolation | Hostdaten und negativer Zugriffstest aus einem zweiten LAN-Gerät |
+| Daten- und Backup-Volume | Namen, lokales Dateisystem und Schreibbarkeit für UID 10001 bestätigen |
+| Backup-Token, Sicherungszeitpunkt, Aufgabenidentität und Aufbewahrungszahl N | Synology-Aufgabenplanung |
 | Off-NAS-Sicherungsziel und Verschlüsselung | Vor produktivem Finanzdatenimport zwingend einrichten und testen |
-| Update-Fenster und Rollback-Image-Aufbewahrung | Vor erstem Update festlegen |
+| Freigegebene Image-Version/Revision, Wartungsfenster und Rückweg | Erststart und spätere Update-/Restore-Fenster festlegen |
 | Freigabe des tatsächlichen Deployments | Ausdrückliche Freigabe des Auftraggebers erforderlich |
 
 ## 10. Nicht Bestandteil des MVP (Release-Backlog)

@@ -2,7 +2,7 @@ name: openportfolio
 
 # OpenPortfolio · eigenständiges Produktionsprofil für die Synology DS423+
 #
-# Vor dem Start zu bestätigende Betreiberparameter (siehe docs/operations/nas-deployment.md):
+# Betreiberparameter aus der expliziten Compose-Env-Datei (siehe docs/operations/nas-deployment.md):
 #   OPENPORTFOLIO_LOOPBACK_PORT               freier Loopback-Port auf der NAS für den Synology Reverse Proxy
 #   OPENPORTFOLIO_ENV_FILE                    Pfad zur privaten Env-Datei AUSSERHALB von Git (z. B. 0600)
 #   OPENPORTFOLIO_OWNER_PASSWORD_HASH_FILE    Pfad zur privaten Datei mit dem Argon2id-PHC-Hash (AUSSERHALB von Git)
@@ -13,7 +13,8 @@ name: openportfolio
 # Kein Docker-Socket, keine zusätzlichen Host-Mounts, keine öffentliche Portfreigabe.
 # Der interne HTTP-Port 8080 wird ausschließlich an 127.0.0.1 gebunden.
 # Der Owner-Passwort-Hash wird als Compose-Secret gemountet, damit Compose keine $-Zeichen
-# im PHC-String interpretiert.
+# im PHC-String interpretiert. File-backed Secrets behalten Host-Eigentümer und -Rechte:
+# UID 10001 muss lesen können, z. B. Eigentümer 10001:10001 und Modus 0600 auf dem Host.
 
 services:
   openportfolio:
@@ -33,9 +34,8 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
-    pids_limit: 64
+    # DS423+: Die dokumentierte DSM-Konfiguration hat weder CFS-Bandbreite noch einen PID-Controller.
     mem_limit: 256m
-    cpus: 1.0
     stop_signal: SIGTERM
     stop_grace_period: 30s
     env_file:
@@ -56,9 +56,9 @@ services:
       - "127.0.0.1:${OPENPORTFOLIO_LOOPBACK_PORT:?Set OPENPORTFOLIO_LOOPBACK_PORT to a free loopback port for the Synology reverse proxy}:8080"
     volumes:
       # Persistente Daten (SQLite, Originalbelege, Config) — lokales Btrfs/ext4, niemals SMB/NFS.
-      - "${OPENPORTFOLIO_DATA_VOLUME:-openportfolio_data}:/data"
+      - "openportfolio_data:/data"
       # Separat gesichertes Backup-Ziel außerhalb des aktiven Datenverzeichnisses.
-      - "${OPENPORTFOLIO_BACKUP_VOLUME:-openportfolio_backups}:/backups"
+      - "openportfolio_backups:/backups"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
       interval: 60s
@@ -77,4 +77,6 @@ secrets:
 
 volumes:
   openportfolio_data:
+    name: "${OPENPORTFOLIO_DATA_VOLUME:-${COMPOSE_PROJECT_NAME}_openportfolio_data}"
   openportfolio_backups:
+    name: "${OPENPORTFOLIO_BACKUP_VOLUME:-${COMPOSE_PROJECT_NAME}_openportfolio_backups}"

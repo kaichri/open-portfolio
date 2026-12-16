@@ -1,7 +1,7 @@
 # Isolated M5 production-profile Docker verification (synthetic data only):
 # 1. Builds docker-compose.prod.yml with OCI labels, verifies fail-closed production startup
 # 2. Starts hardened production container (non-root 10001, read_only, cap_drop ALL, loopback-only port, no docker socket)
-# 3. Verifies browser auth: cookie flags, generic errors, CSRF, rotation, restart persistence, logout, rate limit
+# 3. Verifies browser auth: cookie flags, generic errors, CSRF, rotation, restart invalidation, logout, rate limit
 # 4. Verifies technical backup token scoping, scheduled backup command (docker exec wget), backup verify
 # 5. Runs a production-config restore drill with synthetic data into a fresh volume and compares domain state
 # 6. Measures idle/post-load RAM/CPU/PIDs and cleans up ONLY its own ephemeral project resources
@@ -109,33 +109,42 @@ $script:tmpBody = Join-Path $tmpDir "body.txt"
 $script:tmpReq = Join-Path $tmpDir "reqbody.txt"
 $envFile = Join-Path $tmpDir "openportfolio.env"
 $ownerHashFile = Join-Path $tmpDir "openportfolio_owner_password_hash"
+$composeEnvFile = Join-Path $tmpDir "compose.env"
+
+function Invoke-TestCompose {
+    & docker compose --env-file $composeEnvFile -f (Join-Path $repoPath "docker-compose.prod.yml") -p $project @args
+}
 
 Write-Host "==> Isolated M5 verification identity: PROJECT=$project IMAGE=$imageTag PORT=$hostPort RESTORE_PORT=$restorePort"
 
-$prevImage = $env:OPENPORTFOLIO_IMAGE
-$prevEnvFile = $env:OPENPORTFOLIO_ENV_FILE
-$prevHashFile = $env:OPENPORTFOLIO_OWNER_PASSWORD_HASH_FILE
-$prevPort = $env:OPENPORTFOLIO_LOOPBACK_PORT
-$prevVersion = $env:OPENPORTFOLIO_VERSION
-$prevRevision = $env:OPENPORTFOLIO_REVISION
+$composeValues = @{
+    OPENPORTFOLIO_IMAGE = $imageTag
+    OPENPORTFOLIO_ENV_FILE = $envFile
+    OPENPORTFOLIO_OWNER_PASSWORD_HASH_FILE = $ownerHashFile
+    OPENPORTFOLIO_LOOPBACK_PORT = "$hostPort"
+    OPENPORTFOLIO_VERSION = "v0.1.0-verify"
+    OPENPORTFOLIO_REVISION = (git -C $repoPath rev-parse --short HEAD)
+    OPENPORTFOLIO_DATA_VOLUME = "$project-data"
+    OPENPORTFOLIO_BACKUP_VOLUME = "$project-backups"
+}
+$previousValues = @{}
 
 try {
+    foreach ($key in $composeValues.Keys) {
+        $previousValues[$key] = [Environment]::GetEnvironmentVariable($key)
+        [Environment]::SetEnvironmentVariable($key, $null)
+    }
+    $composeLines = foreach ($key in $composeValues.Keys) { "$key='$($composeValues[$key])'" }
+    [System.IO.File]::WriteAllLines($composeEnvFile, $composeLines, [System.Text.UTF8Encoding]::new($false))
     Push-Location $repoPath
     try {
         Write-Host "`n==> [1/9] Building production-profile image with OCI labels..."
-        # Placeholder secret/env files are required for compose interpolation/validation before runtime secrets exist.
+        # Compose reads the runtime-env file during config and build.
         Write-EnvFile -Path $envFile -BackupToken $backupToken
-        Write-OwnerHashFile -Path $ownerHashFile -OwnerHash $placeholderHash
-        $env:OPENPORTFOLIO_IMAGE = $imageTag
-        $env:OPENPORTFOLIO_ENV_FILE = $envFile
-        $env:OPENPORTFOLIO_OWNER_PASSWORD_HASH_FILE = $ownerHashFile
-        $env:OPENPORTFOLIO_LOOPBACK_PORT = "$hostPort"
-        $env:OPENPORTFOLIO_VERSION = "v0.1.0-verify"
-        $env:OPENPORTFOLIO_REVISION = (git rev-parse --short HEAD)
 
-        docker compose -f docker-compose.prod.yml -p $project build
+        Invoke-TestCompose build
         if ($LASTEXITCODE -ne 0) { throw "production compose build failed" }
-        docker compose -f docker-compose.prod.yml -p $project config --quiet
+        Invoke-TestCompose config --quiet
         if ($LASTEXITCODE -ne 0) { throw "production compose config validation failed" }
         $imgSize = docker images $imageTag --format "{{.Repository}}:{{.Tag}} {{.Size}}"
         Write-Host "IMAGE_SIZE=$imgSize"
@@ -158,22 +167,22 @@ try {
 
         $hashOut = ($ownerPassword | docker run --rm -i $imageTag hash-password 2>&1 | Out-String)
         $ownerHash = ($hashOut -split "`n" | Where-Object { $_ -match '^\$argon2id\$v=19\$' } | Select-Object -First 1)
-        if ([string]::IsNullOrWhiteSpace($ownerHash)) { throw "hash-password CLI did not return an Argon2id PHC string: $hashOut" }
+        if ([string]::IsNullOrWhiteSpace($ownerHash)) { throw "hash-password CLI did not return an Argon2id PHC string" }
         $ownerHash = $ownerHash.Trim()
         Write-OwnerHashFile -Path $ownerHashFile -OwnerHash $ownerHash
 
         Write-Host "`n==> [3/9] Starting isolated hardened production container (loopback 127.0.0.1:$hostPort)..."
         $swStart = [System.Diagnostics.Stopwatch]::StartNew()
-        docker compose -f docker-compose.prod.yml -p $project up -d --no-build
+        Invoke-TestCompose up -d --no-build
         if ($LASTEXITCODE -ne 0) { throw "production compose up failed" }
         $base = "http://127.0.0.1:$hostPort"
         $health = Wait-Health -Base $base
         $swStart.Stop()
-        if ($null -eq $health) { docker compose -f docker-compose.prod.yml -p $project logs; throw "production container did not become healthy" }
+        if ($null -eq $health) { Invoke-TestCompose logs; throw "production container did not become healthy" }
         if ($health.syntheticMode -ne $false) { throw "production container must not report syntheticMode=true" }
         Write-Host "CONTAINER_READY_MS=$([math]::Round($swStart.Elapsed.TotalMilliseconds, 1)) HEALTH=$($health | ConvertTo-Json -Compress)"
 
-        $cid = (docker compose -f docker-compose.prod.yml -p $project ps -q openportfolio).Trim()
+        $cid = (Invoke-TestCompose ps -q openportfolio).Trim()
         if ([string]::IsNullOrWhiteSpace($cid)) { throw "container id not found" }
         $inspect = (docker inspect $cid | ConvertFrom-Json)[0]
         if ($inspect.Config.User -ne "10001:10001") { throw "unexpected container user: $($inspect.Config.User)" }
@@ -214,7 +223,7 @@ try {
         Write-Host "`n==> [5/9] Verifying login, generic errors, cookie security, CSRF, session rotation and synthetic data..."
         $wrongLogin = Invoke-Login -Base $base -User $ownerUser -Password "wrong-password-123"
         if ($wrongLogin.Status -ne 401 -or $wrongLogin.Body -notmatch "INVALID_CREDENTIALS" -or $wrongLogin.Body -match "wrong-password") {
-            throw "wrong password must return generic 401: status=$($wrongLogin.Status) body=$($wrongLogin.Body) cookies=$(Get-SetCookieLine $wrongLogin.Headers)"
+            throw "wrong password must return a generic 401 without a session cookie"
         }
         if ((Get-SetCookieLine $wrongLogin.Headers) -ne "") { throw "failed login must not set a session cookie" }
 
@@ -222,7 +231,7 @@ try {
         if ($login.Status -ne 200) { throw "login failed: $($login.Status) $($login.Body)" }
         $setCookie = Get-SetCookieLine $login.Headers
         if ($setCookie -notmatch "^__Host-openportfolio_session=" -or $setCookie -notmatch "(?i)HttpOnly" -or $setCookie -notmatch "(?i)Secure" -or $setCookie -notmatch "(?i)SameSite=Strict" -or $setCookie -notmatch "(?i)Path=/") {
-            throw "cookie attributes invalid: $setCookie"
+            throw "production cookie attributes invalid"
         }
         $cookiePair = ($setCookie -split ";")[0]
         $authJson = $login.Body | ConvertFrom-Json
@@ -264,17 +273,23 @@ try {
         if ($newCookieAfterRotate.Status -ne 200) { throw "rotated new session must be valid" }
         Write-Host "SESSION_ROTATION_OK old=401 new=200"
 
-        Write-Host "`n==> [6/9] Restarting container to verify SQLite + session persistence..."
-        docker compose -f docker-compose.prod.yml -p $project restart openportfolio
+        Write-Host "`n==> [6/9] Restarting container to verify data persistence and session invalidation..."
+        Invoke-TestCompose restart openportfolio
         if ($LASTEXITCODE -ne 0) { throw "container restart failed" }
         $healthAfterRestart = Wait-Health -Base $base
         if ($null -eq $healthAfterRestart) { throw "container unhealthy after restart" }
-        $acctsAfterRestart = Invoke-Curl -Method "GET" -Url "$base/api/v1/accounts" -Headers @("Cookie: $rotateCookiePair")
-        if ($acctsAfterRestart.Status -ne 200 -or $acctsAfterRestart.Body -notmatch "Synthetic M5 Cash") { throw "session or synthetic account did not persist across restart" }
-        $sumAfterRestart = Invoke-Curl -Method "GET" -Url "$base/api/v1/summary?scope=all&asOf=2026-12-15" -Headers @("Cookie: $rotateCookiePair")
+        $staleAfterRestart = Invoke-Curl -Method "GET" -Url "$base/api/v1/accounts" -Headers @("Cookie: $rotateCookiePair")
+        if ($staleAfterRestart.Status -ne 401) { throw "restart must invalidate the previous session" }
+        $loginAfterRestart = Invoke-Login -Base $base -User $ownerUser -Password $ownerPassword
+        if ($loginAfterRestart.Status -ne 200) { throw "login after restart failed" }
+        $cookieAfterRestart = ((Get-SetCookieLine $loginAfterRestart.Headers) -split ";")[0]
+        $csrfAfterRestart = ($loginAfterRestart.Body | ConvertFrom-Json).csrfToken
+        $acctsAfterRestart = Invoke-Curl -Method "GET" -Url "$base/api/v1/accounts" -Headers @("Cookie: $cookieAfterRestart")
+        if ($acctsAfterRestart.Status -ne 200 -or $acctsAfterRestart.Body -notmatch "Synthetic M5 Cash") { throw "synthetic account did not persist across restart" }
+        $sumAfterRestart = Invoke-Curl -Method "GET" -Url "$base/api/v1/summary?scope=all&asOf=2026-12-15" -Headers @("Cookie: $cookieAfterRestart")
         $sumAfterRestartJson = $sumAfterRestart.Body | ConvertFrom-Json
         if ($sumAfterRestart.Status -ne 200 -or $sumAfterRestartJson.netEur -ne $sumBeforeJson.netEur) { throw "restart changed synthetic summary" }
-        Write-Host "RESTART_PERSISTENCE_OK session=valid account=persisted netEur=$($sumAfterRestartJson.netEur)"
+        Write-Host "RESTART_OK previousSession=401 account=persisted netEur=$($sumAfterRestartJson.netEur)"
 
         Write-Host "`n==> [7/9] Verifying scoped backup token, scheduled backup command and backup verify..."
         $scoped = Invoke-Curl -Method "GET" -Url "$base/api/v1/summary?scope=all" -Headers @("Authorization: Bearer $backupToken")
@@ -289,6 +304,15 @@ try {
         $verifyResp = Invoke-Curl -Method "POST" -Url "$base/api/v1/admin/backups/verify" -Headers @("Authorization: Bearer $backupToken") -Body $verifyPayload -ContentType "application/json"
         if ($verifyResp.Status -ne 200 -or $verifyResp.Body -notmatch '"integrityCheck":\s*"ok"') { throw "backup verify failed: $($verifyResp.Status) $($verifyResp.Body)" }
         Write-Host "BACKUP_OK bundle=$bundleId tokenScope=403 verify=200"
+
+        $logoutNoCsrf = Invoke-Curl -Method "POST" -Url "$base/api/v1/auth/logout" -Headers @("Cookie: $cookieAfterRestart")
+        if ($logoutNoCsrf.Status -ne 403) { throw "logout without CSRF expected 403, got $($logoutNoCsrf.Status)" }
+        $logout = Invoke-Curl -Method "POST" -Url "$base/api/v1/auth/logout" -Headers @("Cookie: $cookieAfterRestart", "X-CSRF-Token: $csrfAfterRestart")
+        if ($logout.Status -ne 204) { throw "logout expected 204, got $($logout.Status)" }
+        if ((Get-SetCookieLine $logout.Headers) -notmatch "(?i)Max-Age=0|(?i)Max-Age=-1|(?i)Expires=Thu, 01 Jan 1970") { throw "logout must clear cookie" }
+        $afterLogout = Invoke-Curl -Method "GET" -Url "$base/api/v1/summary?scope=all" -Headers @("Cookie: $cookieAfterRestart")
+        if ($afterLogout.Status -ne 401) { throw "revoked session expected 401, got $($afterLogout.Status)" }
+        Write-Host "LOGOUT_OK logout=204 cleared=true revoked=401"
 
         Write-Host "`n==> [8/9] Offline restore drill into fresh volume + production boot with synthetic data parity..."
         $bkVol = ($inspect.Mounts | Where-Object { $_.Destination -eq "/backups" } | Select-Object -First 1).Name
@@ -306,6 +330,8 @@ try {
         $baseB = "http://127.0.0.1:$restorePort"
         $healthB = Wait-Health -Base $baseB
         if ($null -eq $healthB) { throw "restored container did not become healthy" }
+        $oldCookieAfterRestore = Invoke-Curl -Method "GET" -Url "$baseB/api/v1/summary?scope=all" -Headers @("Cookie: $cookieAfterRestart")
+        if ($oldCookieAfterRestore.Status -ne 401) { throw "the backup must not revive the logged-out session" }
         $loginB = Invoke-Login -Base $baseB -User $ownerUser -Password $ownerPassword
         if ($loginB.Status -ne 200) { throw "login on restored container failed: $($loginB.Status)" }
         $cookieB = ((Get-SetCookieLine $loginB.Headers) -split ";")[0]
@@ -318,26 +344,19 @@ try {
         if ($portsB.Status -ne 200 -or $portsB.Body -notmatch "Synthetic M5 Portfolio") { throw "restored portfolio missing" }
         $sumBJson = $sumB.Body | ConvertFrom-Json
         if ($sumB.Status -ne 200 -or $sumBJson.netEur -ne $sumBeforeJson.netEur) { throw "restored summary netEur mismatch: $($sumBJson.netEur) vs $($sumBeforeJson.netEur)" }
-        Write-Host "RESTORE_PARITY_OK accounts=ok activities=ok portfolios=ok netEur=$($sumBJson.netEur)"
+        Write-Host "RESTORE_PARITY_OK oldCookie=401 accounts=ok activities=ok portfolios=ok netEur=$($sumBJson.netEur)"
         docker stop $restoreCtr | Out-Null
 
-        Write-Host "`n==> [9/9] Verifying logout, rate limit and final resource usage..."
-        $logoutNoCsrf = Invoke-Curl -Method "POST" -Url "$base/api/v1/auth/logout" -Headers @("Cookie: $rotateCookiePair")
-        if ($logoutNoCsrf.Status -ne 403) { throw "logout without CSRF expected 403, got $($logoutNoCsrf.Status)" }
-        $logout = Invoke-Curl -Method "POST" -Url "$base/api/v1/auth/logout" -Headers @("Cookie: $rotateCookiePair", "X-CSRF-Token: $rotateCsrf")
-        if ($logout.Status -ne 204) { throw "logout expected 204, got $($logout.Status)" }
-        if ((Get-SetCookieLine $logout.Headers) -notmatch "(?i)Max-Age=0|(?i)Max-Age=-1|(?i)Expires=Thu, 01 Jan 1970") { throw "logout must clear cookie" }
-        $afterLogout = Invoke-Curl -Method "GET" -Url "$base/api/v1/summary?scope=all" -Headers @("Cookie: $rotateCookiePair")
-        if ($afterLogout.Status -ne 401) { throw "revoked session expected 401, got $($afterLogout.Status)" }
+        Write-Host "`n==> [9/9] Verifying rate limit and final resource usage..."
         for ($i = 1; $i -le 5; $i++) {
             $fail = Invoke-Login -Base $base -User $ownerUser -Password "wrong-rate-limit-$i"
             if ($fail.Status -ne 401) { throw "rate-limit failure $i expected 401, got $($fail.Status)" }
         }
         $limited = Invoke-Login -Base $base -User $ownerUser -Password $ownerPassword
         if ($limited.Status -ne 429 -or (Get-HeaderValue -RawHeaders $limited.Headers -Name "Retry-After") -eq "") { throw "6th login attempt expected 429 with Retry-After, got $($limited.Status)" }
-        Write-Host "LOGOUT_RATE_LIMIT_OK logout=204 cleared=true revoked=401 rateLimit=429"
+        Write-Host "RATE_LIMIT_OK rateLimit=429"
 
-        $cid = (docker compose -f docker-compose.prod.yml -p $project ps -q openportfolio).Trim()
+        $cid = (Invoke-TestCompose ps -q openportfolio).Trim()
         $loadStats = docker stats --no-stream --format "MEM={{.MemUsage}} CPU={{.CPUPerc}} PIDS={{.PIDs}} IO={{.BlockIO}}" $cid
         Write-Host "CONTAINER_POST_LOAD_STATS=$loadStats"
     } finally {
@@ -351,7 +370,7 @@ try {
         Write-Host "`n==> Cleaning up ONLY isolated verification project $project and image $imageTag..."
         Push-Location $repoPath
         try {
-            & docker compose -f docker-compose.prod.yml -p $project down -v --remove-orphans 2>&1 | Out-Null
+            Invoke-TestCompose down -v --remove-orphans 2>&1 | Out-Null
         } finally {
             Pop-Location
         }
@@ -359,15 +378,9 @@ try {
     } else {
         Write-Warning "Refusing cleanup: unexpected project name '$project'"
     }
-    foreach ($v in @("OPENPORTFOLIO_IMAGE","OPENPORTFOLIO_ENV_FILE","OPENPORTFOLIO_OWNER_PASSWORD_HASH_FILE","OPENPORTFOLIO_LOOPBACK_PORT","OPENPORTFOLIO_VERSION","OPENPORTFOLIO_REVISION")) {
-        Remove-Item "Env:$v" -ErrorAction SilentlyContinue
+    foreach ($key in $previousValues.Keys) {
+        [Environment]::SetEnvironmentVariable($key, $previousValues[$key])
     }
-    if ($prevImage) { $env:OPENPORTFOLIO_IMAGE = $prevImage }
-    if ($prevEnvFile) { $env:OPENPORTFOLIO_ENV_FILE = $prevEnvFile }
-    if ($prevHashFile) { $env:OPENPORTFOLIO_OWNER_PASSWORD_HASH_FILE = $prevHashFile }
-    if ($prevPort) { $env:OPENPORTFOLIO_LOOPBACK_PORT = $prevPort }
-    if ($prevVersion) { $env:OPENPORTFOLIO_VERSION = $prevVersion }
-    if ($prevRevision) { $env:OPENPORTFOLIO_REVISION = $prevRevision }
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpDir
 }
 Write-Host "`nALL M5 ISOLATED DOCKER VERIFICATIONS PASSED!"

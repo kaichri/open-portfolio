@@ -266,6 +266,12 @@ func runServe() error {
 		return fmt.Errorf("init http server: %w", err)
 	}
 
+	// The installation lock excludes offline restore through shutdown. Clear
+	// any sessions recovered from a backup before opening the HTTP listener.
+	if err := auth.InvalidateSessions(ctx, store); err != nil {
+		return fmt.Errorf("invalidate browser sessions: %w", err)
+	}
+
 	httpServer := &http.Server{
 		Addr:              listenAddr,
 		Handler:           srv.Handler(),

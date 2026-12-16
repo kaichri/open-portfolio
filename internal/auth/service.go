@@ -48,6 +48,14 @@ type Service struct {
 	limiter     *LoginLimiter
 }
 
+// InvalidateSessions removes all persisted browser sessions, including any from a restored backup.
+func InvalidateSessions(ctx context.Context, store *db.Store) error {
+	return store.WithWriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM owner_sessions`)
+		return err
+	})
+}
+
 func NewService(store *db.Store, opts Options) (*Service, error) {
 	if store == nil {
 		return nil, errors.New("auth store must not be nil")

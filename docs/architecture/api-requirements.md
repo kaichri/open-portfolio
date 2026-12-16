@@ -72,8 +72,10 @@ gültigen Hash ist fail-closed.
 | `/api/v1/auth/logout` | POST | Idempotent `204`; bei gültiger Sitzung CSRF-Pflicht (`X-CSRF-Token`), widerruft serverseitige Sitzung und löscht das Cookie. |
 
 - **Sitzungen:** Tabelle `owner_sessions` (Migration `0008`), nur SHA-256-Hash des Tokens gespeichert,
-  `credential_fingerprint` bindet Sitzungen an den aktuellen Passwort-Hash (Passwortwechsel invalidiert
-  alle Sitzungen). Abgelaufen/widerrufen → `401 UNAUTHORIZED` und Cookie-Löschung.
+  `credential_fingerprint` bindet Sitzungen an den aktuellen Passwort-Hash. Jeder Serverstart
+  invalidiert unter dem Installations-Lock sämtliche Sitzungen, auch nach einem Offline-Restore.
+  Abgelaufene, widerrufene oder durch Neustart invalidierte Cookies führen an privaten Endpunkten
+  zu `401 UNAUTHORIZED` und Cookie-Löschung.
 - **CSRF:** Alle zustandsändernden `/api/v1/*`-Anfragen mit Sitzungscookie benötigen den passenden
   Header `X-CSRF-Token` (sonst `403 CSRF_INVALID`). `GET`/`HEAD`/`OPTIONS` sind ausgenommen.
 - **Abdeckung:** Alle `/api/v1/*`-Endpunkte außer den Auth-Endpunkten benötigen Authentifizierung;
