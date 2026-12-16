@@ -34,15 +34,13 @@ func main() {
 
 	switch cmd {
 	case "serve":
-		if err := runServe(); err != nil {
-			slog.Error("server exited with error", "error", err.Error())
-			os.Exit(1)
+		var serveArgs []string
+		if len(os.Args) > 2 {
+			serveArgs = os.Args[2:]
 		}
+		os.Exit(runServeCLI(serveArgs))
 	case "backup":
-		if err := runBackup(); err != nil {
-			slog.Error("backup failed", "error", err.Error())
-			os.Exit(1)
-		}
+		os.Exit(runBackupCLI(os.Args[2:]))
 	case "verify-backup":
 		os.Exit(runVerifyBackupCLI(os.Args[2:]))
 	case "restore":
@@ -53,6 +51,40 @@ func main() {
 		fmt.Fprintf(os.Stderr, "unknown command %q (supported: serve, backup, verify-backup, restore, recover-restore)\n", cmd)
 		os.Exit(2)
 	}
+}
+
+func runServeCLI(args []string) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "usage: openportfolio serve")
+		return 2
+	}
+	if err := runServe(); err != nil {
+		slog.Error("server exited with error", "error", err.Error())
+		return 1
+	}
+	return 0
+}
+
+func runBackupCLI(args []string) int {
+	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "usage: openportfolio backup")
+		return 2
+	}
+	if err := runBackup(); err != nil {
+		slog.Error("backup failed", "error", err.Error())
+		return 1
+	}
+	return 0
 }
 
 func runServe() error {
@@ -85,10 +117,22 @@ func runServe() error {
 		return errors.New("refusing OPENPORTFOLIO_SEED_SYNTHETIC=true outside explicit development mode")
 	}
 
-	// B-02 / D-04: Validate canonical TargetLayout and bind OPENPORTFOLIO_CONFIG_FILES strictly under <targetDir>/<configDir>.
+	// B-02 / D-04 / M-03 / M-04: Validate canonical TargetLayout, BackupDir, ScratchDir, and OPENPORTFOLIO_CONFIG_FILES
+	// strictly BEFORE creating directories, acquiring lock, or running any recovery/cleanup!
 	layout, err := backup.ResolveTargetLayout(dbPath, receiptsDir, configDir)
 	if err != nil {
 		return fmt.Errorf("invalid data directory layout: %w", err)
+	}
+	canonBackupDir, _, err := backup.ValidateBackupDirForLayout(layout, backupDir)
+	if err != nil {
+		return fmt.Errorf("invalid OPENPORTFOLIO_BACKUP_DIR: %w", err)
+	}
+	backupDir = canonBackupDir
+	scratchDir := strings.TrimSpace(os.Getenv("OPENPORTFOLIO_VERIFY_SCRATCH_DIR"))
+	if scratchDir != "" {
+		if _, err := backup.ValidateScratchDir(scratchDir, layout.ReceiptsPath(), layout.ConfigPath()); err != nil {
+			return fmt.Errorf("invalid OPENPORTFOLIO_VERIFY_SCRATCH_DIR: %w", err)
+		}
 	}
 	cfgFiles := parseConfigFilesEnv()
 	if err := backup.ValidateConfigFilesInLayout(layout, cfgFiles); err != nil {
@@ -188,7 +232,8 @@ func runServe() error {
 }
 
 func runBackup() error {
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	// B-13: Parse strict backup policy env BEFORE lock or DB open!
 	allowIncomplete, err := backup.ParseRequireAllReceiptsEnv(os.Getenv("OPENPORTFOLIO_BACKUP_REQUIRE_ALL_RECEIPTS"))
@@ -202,9 +247,21 @@ func runBackup() error {
 	receiptsDir := envOr("OPENPORTFOLIO_RECEIPTS_DIR", filepath.Join(dataDir, "receipts"))
 	configDir := envOr("OPENPORTFOLIO_CONFIG_DIR", filepath.Join(filepath.Dir(dbPath), "config"))
 
+	// B-02 / M-03 / M-04: Complete path validation BEFORE creating targetDir, acquiring lock, or any cleanup!
 	layout, err := backup.ResolveTargetLayout(dbPath, receiptsDir, configDir)
 	if err != nil {
 		return fmt.Errorf("invalid data directory layout: %w", err)
+	}
+	canonBackupDir, _, err := backup.ValidateBackupDirForLayout(layout, backupDir)
+	if err != nil {
+		return fmt.Errorf("invalid OPENPORTFOLIO_BACKUP_DIR: %w", err)
+	}
+	backupDir = canonBackupDir
+	scratchDir := strings.TrimSpace(os.Getenv("OPENPORTFOLIO_VERIFY_SCRATCH_DIR"))
+	if scratchDir != "" {
+		if _, err := backup.ValidateScratchDir(scratchDir, layout.ReceiptsPath(), layout.ConfigPath()); err != nil {
+			return fmt.Errorf("invalid OPENPORTFOLIO_VERIFY_SCRATCH_DIR: %w", err)
+		}
 	}
 	cfgFiles := parseConfigFilesEnv()
 	if err := backup.ValidateConfigFilesInLayout(layout, cfgFiles); err != nil {
@@ -268,7 +325,9 @@ func runVerifyBackupCLI(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: openportfolio verify-backup [--scratch-dir <dir>] <backup-dir>")
 		return 2
 	}
-	m, err := backup.VerifyBackupWithOptions(context.Background(), fs.Arg(0), backup.VerifyOptions{
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	m, err := backup.VerifyBackupWithOptions(ctx, fs.Arg(0), backup.VerifyOptions{
 		ScratchDir: *scratchDir,
 	})
 	if err != nil {
@@ -317,8 +376,11 @@ func runRestoreCLI(args []string) int {
 		opts.TargetConfigDir = fs.Arg(3)
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	if *dryRun {
-		plan, err := backup.PlanRestore(context.Background(), opts)
+		plan, err := backup.PlanRestore(ctx, opts)
 		if err != nil {
 			slog.Error("restore dry-run failed", "error", err.Error())
 			return 1
@@ -330,7 +392,7 @@ func runRestoreCLI(args []string) int {
 		return 0
 	}
 
-	res, err := backup.RestoreFullDetailed(context.Background(), opts)
+	res, err := backup.RestoreFullDetailed(ctx, opts)
 	if err != nil {
 		slog.Error("restore failed", "error", err.Error())
 		return 1
@@ -363,8 +425,11 @@ func runRecoverRestoreCLI(args []string) int {
 		return 1
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	if *legacyMode {
-		report, err := backup.InspectLegacyRestoreArtifactsWithLayout(context.Background(), layout, true)
+		report, err := backup.InspectLegacyRestoreArtifactsWithLayout(ctx, layout, true)
 		_ = json.NewEncoder(os.Stdout).Encode(report)
 		if err != nil {
 			slog.Error("legacy restore inspection requires manual recovery", "error", err.Error())
@@ -374,7 +439,7 @@ func runRecoverRestoreCLI(args []string) int {
 	}
 
 	if *repairMarker {
-		marker, err := backup.RepairInstallationMarker(context.Background(), layout)
+		marker, err := backup.RepairInstallationMarker(ctx, layout)
 		if err != nil {
 			slog.Error("installation marker repair failed", "error", err.Error())
 			return 1
@@ -383,7 +448,7 @@ func runRecoverRestoreCLI(args []string) int {
 		return 0
 	}
 
-	res, err := backup.RecoverInterruptedRestoreWithLayout(context.Background(), layout, *scratchDir, nil)
+	res, err := backup.RecoverInterruptedRestoreWithLayout(ctx, layout, *scratchDir, nil)
 	if err != nil {
 		slog.Error("restore recovery failed", "error", err.Error())
 		return 1

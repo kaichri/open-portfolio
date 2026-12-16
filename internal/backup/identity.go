@@ -44,6 +44,7 @@ type installationMarkerStatus struct {
 	Exists         bool
 	Valid          bool
 	Corrupt        bool
+	IOErr          bool
 	LayoutMismatch bool
 	Marker         InstallationMarker
 	Err            error
@@ -52,7 +53,7 @@ type installationMarkerStatus struct {
 func inspectInstallationMarker(root *os.Root, absDir string, expectedLayout TargetLayout, ioH fsIOHooks) installationMarkerStatus {
 	info, exists, err := statStrictRoot(root, absDir, installationMarkerFile, ioH)
 	if err != nil {
-		return installationMarkerStatus{Exists: true, Corrupt: true, Err: fmt.Errorf("stat installation marker: %w", err)}
+		return installationMarkerStatus{Exists: true, IOErr: true, Err: fmt.Errorf("stat installation marker: %w", err)}
 	}
 	if !exists {
 		return installationMarkerStatus{Exists: false}
@@ -62,7 +63,10 @@ func inspectInstallationMarker(root *os.Root, absDir string, expectedLayout Targ
 	}
 	raw, err := readRegularFileFromRootSafe(root, absDir, installationMarkerFile, maxMarkerJSONBytes)
 	if err != nil {
-		return installationMarkerStatus{Exists: true, Corrupt: true, Err: fmt.Errorf("read installation marker: %w", err)}
+		if de, ok := domain.AsDomainError(err); ok && de.Code == "FILE_TOO_LARGE" {
+			return installationMarkerStatus{Exists: true, Corrupt: true, Err: domain.ValidationError("CORRUPT_INSTALLATION_MARKER", err.Error())}
+		}
+		return installationMarkerStatus{Exists: true, IOErr: true, Err: fmt.Errorf("read installation marker: %w", err)}
 	}
 	var m InstallationMarker
 	if err := decodeStrictJSON(raw, &m); err != nil {
@@ -157,6 +161,9 @@ func replaceCorruptInstallationMarkerWithID(root *os.Root, absDir string, layout
 func EnsureInstallationMarkerLocked(lock *DataDirLock, layout TargetLayout) (InstallationMarker, error) {
 	if lock == nil || lock.Root() == nil {
 		return InstallationMarker{}, fmt.Errorf("valid DataDirLock required")
+	}
+	if err := ValidateTargetLayoutNames(layout); err != nil {
+		return InstallationMarker{}, err
 	}
 	st := inspectInstallationMarker(lock.Root(), lock.CanonicalDir(), layout, fsIOHooks{})
 	if st.Valid {
@@ -273,7 +280,9 @@ func cleanOrphanedMarkerTemps(root *os.Root, absDir string, ioH fsIOHooks) {
 // RepairInstallationMarker explicitly repairs a corrupt .openportfolio.installation.json
 // ONLY when no TX/quarantine/legacy state exists and the active DB passes Scratch-only HEALTHY check (D-04).
 func RepairInstallationMarker(ctx context.Context, layout TargetLayout) (InstallationMarker, error) {
-	if err := ValidateTargetLayoutNames(layout); err != nil {
+	var err error
+	layout, err = validateAndCanonicalizeLayout(layout)
+	if err != nil {
 		return InstallationMarker{}, err
 	}
 	lock, err := AcquireDataDirLockExisting(layout.TargetDir)
@@ -301,7 +310,11 @@ func RepairInstallationMarker(ctx context.Context, layout TargetLayout) (Install
 	}
 
 	// L-16: Refuse rotating an already valid installation marker (preserves installId identity!).
-	if im := inspectInstallationMarker(root, canonDir, layout, fsIOHooks{}); im.Valid {
+	im := inspectInstallationMarker(root, canonDir, layout, fsIOHooks{})
+	if im.IOErr {
+		return InstallationMarker{}, im.Err
+	}
+	if im.Valid {
 		return InstallationMarker{}, domain.ConflictError("INSTALLATION_MARKER_ALREADY_VALID",
 			"installation marker is already valid; refusing unnecessary installId rotation")
 	}

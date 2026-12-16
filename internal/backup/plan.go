@@ -228,11 +228,11 @@ type targetInventorySnapshot struct {
 func captureTargetInventoryReadOnly(root *os.Root, absDir string, layout TargetLayout, ioH fsIOHooks) (targetInventorySnapshot, error) {
 	var snap targetInventorySnapshot
 
-	// Installation marker (D-04).
+	// Installation marker (D-04, L-21b: stat/read I/O errors fail closed instead of folding into corrupt!).
 	im := inspectInstallationMarker(root, absDir, layout, ioH)
 	if im.Valid {
 		snap.installID = im.Marker.InstallID
-	} else if im.LayoutMismatch {
+	} else if im.IOErr || im.LayoutMismatch {
 		return targetInventorySnapshot{}, im.Err
 	} else if im.Corrupt {
 		snap.installMarkerCorrupt = true

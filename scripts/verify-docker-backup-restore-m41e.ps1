@@ -177,6 +177,7 @@ try {
         $imageTag restore "/backups/$bundleName" /restore-target/openportfolio.sqlite /restore-target/receipts /restore-target/config
     if ($LASTEXITCODE -ne 0) { throw "Offline restore into empty volume B failed" }
     $restoreJson = ($restoreOut -join "`n") | ConvertFrom-Json
+    if ($restoreJson.cleanupPending -ne $false) { throw "Expected cleanupPending=false on clean fresh restore, got $($restoreJson.cleanupPending)" }
     Write-Host "OFFLINE_RESTORE_JSON_OK schema=$($restoreJson.manifest.schemaVersion) cleanupPending=$($restoreJson.cleanupPending)"
 
     docker run -d --name $dstCtr `
@@ -318,6 +319,7 @@ try {
     $defExit = $LASTEXITCODE
     $ErrorActionPreference = "Stop"
     if ($defExit -ne 1 -or ($defOut -join " ") -notmatch "RESTORE_BLOCKED_CONFIRMATION_REQUIRED") { throw "Default restore expected exit 1 RESTORE_BLOCKED_CONFIRMATION_REQUIRED, got exit=$defExit out=$($defOut -join ' ')" }
+    Write-Host "DEFAULT_RESTORE_BLOCKED_OK exit=$defExit code=RESTORE_BLOCKED_CONFIRMATION_REQUIRED"
 
     # 9b. --dry-run MUST exit 3 with pure JSON plan reporting ALL 6 blockers (incomplete, missing-original match, rec removed/replaced, cfg removed/replaced)!
     $ErrorActionPreference = "Continue"
@@ -344,6 +346,7 @@ try {
         $ErrorActionPreference = "Stop"
         if ($badDigExit -ne 1 -or ($badDigOut -join " ") -notmatch "RESTORE_PLAN_DIGEST_MISMATCH") { throw "Bad/stale digest expected exit 1 RESTORE_PLAN_DIGEST_MISMATCH, got exit=$badDigExit out=$($badDigOut -join ' ')" }
     }
+    Write-Host "STALE_AND_WRONG_DIGEST_REJECTED_OK exit=1 code=RESTORE_PLAN_DIGEST_MISMATCH"
 
     # 9d. Bypass B: --allow-incomplete-bundle WITHOUT --allow-remove-target-receipts / --allow-replace-target-receipts MUST fail with RESTORE_BLOCKED_CONFIRMATION_REQUIRED!
     $ErrorActionPreference = "Continue"
@@ -354,6 +357,7 @@ try {
     $bypassBExit = $LASTEXITCODE
     $ErrorActionPreference = "Stop"
     if ($bypassBExit -ne 1 -or ($bypassBOut -join " ") -notmatch "RESTORE_BLOCKED_CONFIRMATION_REQUIRED") { throw "Bypass B expected exit 1 RESTORE_BLOCKED_CONFIRMATION_REQUIRED, got exit=$bypassBExit out=$($bypassBOut -join ' ')" }
+    Write-Host "BYPASS_B_REJECTED_OK exit=$bypassBExit code=RESTORE_BLOCKED_CONFIRMATION_REQUIRED"
 
     # 9e. Fully authorized restore with exact planDigest + all 5 required flags MUST SUCCEED cleanly!
     $authRestOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
@@ -362,12 +366,74 @@ try {
         "/backups/$incBundle" /target/openportfolio.sqlite /target/receipts /target/config
     if ($LASTEXITCODE -ne 0) { throw "Authorized exception restore failed" }
     $authRestJson = ($authRestOut -join "`n") | ConvertFrom-Json
+    if ($authRestJson.cleanupPending -ne $false) { throw "Expected cleanupPending=false on clean authorized restore, got $($authRestJson.cleanupPending)" }
     # Verify homogeneous target: target-only.conf MUST be gone and openportfolio.conf MUST match original source hash!
     $leftoverCfg = (docker run --rm --user 10001:10001 -v "${dstVol}:/dst" alpine:3.21 sh -c "ls -1 /dst/config" ) -join ","
     $restoredCfgHash = (docker run --rm --user 10001:10001 -v "${dstVol}:/dst" alpine:3.21 sha256sum /dst/config/openportfolio.conf) -join ""
     if ($leftoverCfg -match "target-only.conf") { throw "Homogeneous generation violated: target-only.conf still exists!" }
     if ($restoredCfgHash.Split(' ')[0] -ne $srcCfgHash.Split(' ')[0]) { throw "Replaced config did not restore original source config hash!" }
-    Write-Host "AUTHORIZED_EXCEPTION_RESTORE_OK bundleComplete=$($authRestJson.manifest.bundleComplete) remainingConfig=$leftoverCfg"
+    Write-Host "AUTHORIZED_EXCEPTION_RESTORE_OK bundleComplete=$($authRestJson.manifest.bundleComplete) cleanupPending=$($authRestJson.cleanupPending) remainingConfig=$leftoverCfg"
+
+    # 9f. T-32 CleanupPending end-to-end Docker proof: plant a DONE-only COMMITTED TX dir with chmod 0500
+    #     so recover-restore verifies active DB cleanly, fails only to unlink 02-done.json -> exit 0 + cleanupPending=true,
+    #     then after chmod 0700 retries cleanly -> exit 0 + cleanupPending=false + 0 TX residues!
+    $txOpId = "0123456789abcdef0123456789abcdef"
+    $doneObj = @{
+        schemaVersion        = 3
+        opId                 = $txOpId
+        state                = "DONE"
+        outcome              = "COMMITTED"
+        preExistingDbCorrupt = $false
+        layout               = @{
+            dbFile      = "openportfolio.sqlite"
+            receiptsDir = "receipts"
+            configDir   = "config"
+        }
+        prevInstallId        = ""
+        expectActiveDb       = $true
+        activeEvidence       = @{
+            dbSha256            = $authRestJson.manifest.databaseSha256
+            minLedgerEventCount = [int]$authRestJson.manifest.ledgerEventCount
+            minInputRevision    = [int]$authRestJson.manifest.inputRevision
+            migrationCount      = [int]$authRestJson.manifest.migrationCount
+            maxMigrationVersion = [int]$authRestJson.manifest.maxMigrationVersion
+            expectReceiptsDir   = ($authRestJson.manifest.receiptFileCount -gt 0)
+            receiptFiles        = $authRestJson.manifest.receiptFiles
+            expectConfigDir     = ($authRestJson.manifest.configFileCount -gt 0)
+            configFiles         = $authRestJson.manifest.configFiles
+            configFileCount     = [int]$authRestJson.manifest.configFileCount
+        }
+        completedAtUtc       = "2026-12-16T00:00:00Z"
+    }
+    $doneJsonStr = $doneObj | ConvertTo-Json -Depth 10 -Compress
+    $doneB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($doneJsonStr))
+    docker run --rm --user 10001:10001 -v "${dstVol}:/target" alpine:3.21 sh -c "mkdir -p /target/.restore-tx-$txOpId && echo '$doneB64' | base64 -d > /target/.restore-tx-$txOpId/02-done.json && chmod 0500 /target/.restore-tx-$txOpId"
+    if ($LASTEXITCODE -ne 0) { throw "plant read-only DONE TX for CleanupPending proof failed" }
+
+    $cpPendingOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+        --tmpfs /tmp:size=64m -v "${dstVol}:/target" `
+        $imageTag recover-restore /target
+    if ($LASTEXITCODE -ne 0) { throw "CleanupPending recover-restore expected exit 0 (non-blocking), got $LASTEXITCODE" }
+    $cpPendingJson = ($cpPendingOut -join "`n") | ConvertFrom-Json
+    if ($cpPendingJson.action -ne "FINALIZED_COMMIT" -or $cpPendingJson.cleanupPending -ne $true -or [string]::IsNullOrWhiteSpace($cpPendingJson.cleanupWarning)) {
+        throw "Expected FINALIZED_COMMIT with cleanupPending=true & warning, got: $($cpPendingJson | ConvertTo-Json -Compress)"
+    }
+    Write-Host "CLEANUP_PENDING_TRUE_OK action=$($cpPendingJson.action) cleanupPending=$($cpPendingJson.cleanupPending)"
+
+    docker run --rm --user 10001:10001 -v "${dstVol}:/target" alpine:3.21 sh -c "chmod 0700 /target/.restore-tx-$txOpId"
+    if ($LASTEXITCODE -ne 0) { throw "chmod 0700 TX dir failed" }
+
+    $cpClearOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+        --tmpfs /tmp:size=64m -v "${dstVol}:/target" `
+        $imageTag recover-restore /target
+    if ($LASTEXITCODE -ne 0) { throw "CleanupPending retry recover-restore failed with exit $LASTEXITCODE" }
+    $cpClearJson = ($cpClearOut -join "`n") | ConvertFrom-Json
+    if ($cpClearJson.action -ne "FINALIZED_COMMIT" -or $cpClearJson.cleanupPending -ne $false) {
+        throw "Expected FINALIZED_COMMIT with cleanupPending=false on retry, got: $($cpClearJson | ConvertTo-Json -Compress)"
+    }
+    $remTxCount = (docker run --rm --user 10001:10001 -v "${dstVol}:/target" alpine:3.21 sh -c "ls -1d /target/.restore-tx-* 2>/dev/null | wc -l").Trim()
+    if ($remTxCount -ne "0") { throw "Expected 0 remaining .restore-tx-* dirs after retry, got $remTxCount" }
+    Write-Host "CLEANUP_PENDING_RETRY_CLEARED_OK action=$($cpClearJson.action) cleanupPending=$($cpClearJson.cleanupPending) remainingTx=0"
 
     Write-Host "`nM4.3a EXTENDED STRICT-POLICY DOCKER BACKUP/RESTORE DRILL (T-23 / T-32 / T-37) PASSED!"
 }

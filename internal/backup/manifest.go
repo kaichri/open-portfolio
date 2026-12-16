@@ -326,8 +326,8 @@ func VerifyBackupInRootWithOptions(ctx context.Context, backupRootDir, bundleID 
 	if err != nil {
 		return Manifest{}, domain.ValidationError("BACKUP_INVALID", "backup root cannot be resolved")
 	}
-	if unsafe, uErr := isReparseOrUnsafePath(absRoot); uErr != nil || unsafe {
-		return Manifest{}, domain.ValidationError("BACKUP_INVALID", "backup root must be a regular non-symlink directory")
+	if err := validatePathChainSafe(absRoot, true, "BACKUP_INVALID"); err != nil {
+		return Manifest{}, err
 	}
 	root, err := os.OpenRoot(absRoot)
 	if err != nil {
@@ -383,12 +383,14 @@ func verifyBackupDetailed(ctx context.Context, backupDir string, opts VerifyOpti
 	if err != nil {
 		return Manifest{}, verifiedBundleDetails{}, domain.ValidationError("BACKUP_INVALID", fmt.Sprintf("resolve backup dir: %v", err))
 	}
+	if err := validatePathChainSafe(absDir, true, "BACKUP_INVALID"); err != nil {
+		return Manifest{}, verifiedBundleDetails{}, err
+	}
 	info, err := os.Lstat(absDir)
 	if err != nil {
 		return Manifest{}, verifiedBundleDetails{}, domain.NotFoundError("BACKUP_NOT_FOUND", fmt.Sprintf("stat backup dir: %v", err))
 	}
-	unsafe, uErr := isReparseOrUnsafePath(absDir)
-	if uErr != nil || unsafe || !isDirSafeMode(info.Mode()) {
+	if !isDirSafeMode(info.Mode()) {
 		return Manifest{}, verifiedBundleDetails{}, domain.ValidationError("BACKUP_INVALID", "backup path must be a regular non-symlink directory")
 	}
 	bundleRoot, err := os.OpenRoot(absDir)

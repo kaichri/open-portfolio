@@ -108,6 +108,9 @@ func ResolveTargetLayout(targetDBPath, targetReceiptsDir, targetConfigDir string
 	if strings.TrimSpace(targetDBPath) == "" {
 		return TargetLayout{}, domain.ValidationError("INVALID_RESTORE_OPTIONS", "targetDbPath is required")
 	}
+	if err := validateRawPathSegments(targetDBPath, "dbFile"); err != nil {
+		return TargetLayout{}, err
+	}
 	absDB, err := filepath.Abs(targetDBPath)
 	if err != nil {
 		return TargetLayout{}, domain.ValidationError("INVALID_TARGET_PATH", "cannot resolve targetDbPath")
@@ -123,6 +126,9 @@ func ResolveTargetLayout(targetDBPath, targetReceiptsDir, targetConfigDir string
 	resolveChild := func(rawPath, defaultName, field string) (string, error) {
 		if strings.TrimSpace(rawPath) == "" {
 			return defaultName, nil
+		}
+		if err := validateRawPathSegments(rawPath, field); err != nil {
+			return "", err
 		}
 		absP, err := filepath.Abs(rawPath)
 		if err != nil {
@@ -236,12 +242,33 @@ func IsReservedTargetName(name string) bool {
 	if reservedTargetNamesLower[lower] {
 		return true
 	}
+	return hasReservedInternalPrefix(name)
+}
+
+// hasReservedInternalPrefix reports whether name starts (case-insensitively) with any
+// internal OpenPortfolio temporary, recovery, marker, staging, or scratch prefix (M-01, M-03, L-08).
+func hasReservedInternalPrefix(name string) bool {
+	lower := strings.ToLower(name)
 	for _, pfx := range reservedTargetPrefixesLower {
 		if strings.HasPrefix(lower, pfx) {
 			return true
 		}
 	}
 	return false
+}
+
+// IsReservedBackupSegment reports whether seg is forbidden as a backup-root path segment
+// inside targetDir (rejects leading dots, all internal prefixes, manifest.json, SHA256SUMS,
+// while allowing normal names such as "backups" or "custom-backups", M-03).
+func IsReservedBackupSegment(seg string) bool {
+	if strings.HasPrefix(seg, ".") {
+		return true
+	}
+	lower := strings.ToLower(seg)
+	if lower == strings.ToLower(defaultBackupsDirName) {
+		return false
+	}
+	return reservedTargetNamesLower[lower] || hasReservedInternalPrefix(seg)
 }
 
 // isActiveLayoutEntry reports whether name (case-insensitively) matches ANY active artifact in layout.
@@ -418,31 +445,107 @@ func ValidateConfigFilesInLayout(layout TargetLayout, configFiles []string) erro
 }
 
 // canonicalizeExistingOrParentDir resolves abs path and validates that neither the directory
-// nor any existing path component traversed is a symlink or Windows reparse point/junction.
+// nor ANY existing ancestor path component from the filesystem root down to dir is a symlink,
+// Windows junction, or other reparse point/irregular entry (B1, M-04, L-17).
 func canonicalizeExistingOrParentDir(dir string) (string, error) {
+	return canonicalizeExistingOrParentDirWithCode(dir, "UNSAFE_TARGET_DIR")
+}
+
+// validateRawPathSegments checks all path segments after the volume root against Windows/POSIX
+// naming semantics (trailing dot/space, ADS colons, control chars, Windows device names) BEFORE
+// filepath.Abs / Win32 GetFullPathNameW (which otherwise silently strips trailing dots/spaces) (M-03).
+func validateRawPathSegments(rawPath, field string) error {
+	if strings.TrimSpace(rawPath) == "" {
+		return domain.ValidationError("INVALID_TARGET_PATH", fmt.Sprintf("%s is required", field))
+	}
+	rawRest := strings.TrimPrefix(rawPath, filepath.VolumeName(rawPath))
+	for _, seg := range strings.FieldsFunc(rawRest, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == "." || seg == ".." {
+			continue
+		}
+		if err := validatePathSegmentCommon(seg, field); err != nil {
+			return err
+		}
+	}
+	abs, err := filepath.Abs(rawPath)
+	if err != nil {
+		return domain.ValidationError("INVALID_TARGET_PATH", fmt.Sprintf("cannot resolve %s", field))
+	}
+	vol := filepath.VolumeName(abs)
+	rest := strings.TrimPrefix(abs, vol)
+	parts := strings.FieldsFunc(rest, func(r rune) bool { return r == '/' || r == '\\' })
+	for _, seg := range parts {
+		if err := validatePathSegmentCommon(seg, field); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validatePathChainSafe walks EVERY existing path component top-down from the filesystem root
+// down to absPath, rejecting any symlink, Windows junction/reparse point, or non-directory ancestor
+// BEFORE any directory creation, enumeration, or cleanup (B1, M-04, L-17).
+func validatePathChainSafe(absPath string, requireLeafDir bool, errCode string) error {
+	clean := filepath.Clean(absPath)
+	var chain []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		chain = append(chain, cur)
+		cur = parent
+	}
+	// Walk top-down (closest to root first) so an ancestor symlink/junction is ALWAYS caught
+	// even when deeper components do not exist yet!
+	for i := len(chain) - 1; i >= 0; i-- {
+		p := chain[i]
+		info, err := os.Lstat(p)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			return domain.ValidationError(errCode, fmt.Sprintf("cannot inspect path component %q: %v", filepath.Base(p), err))
+		}
+		unsafe, uErr := isReparseOrUnsafePath(p)
+		if uErr != nil {
+			return domain.ValidationError(errCode, fmt.Sprintf("cannot inspect path component %q: %v", filepath.Base(p), uErr))
+		}
+		if unsafe {
+			return domain.ValidationError(errCode, fmt.Sprintf("symlink, junction, or reparse point rejected in path component %q", filepath.Base(p)))
+		}
+		if i > 0 {
+			if !isDirSafeMode(info.Mode()) {
+				return domain.ValidationError(errCode, fmt.Sprintf("path ancestor %q must be a regular directory", filepath.Base(p)))
+			}
+		} else if requireLeafDir && !isDirSafeMode(info.Mode()) {
+			return domain.ValidationError(errCode, fmt.Sprintf("path %q must be a regular non-symlink directory", filepath.Base(p)))
+		}
+	}
+	return nil
+}
+
+func canonicalizeExistingOrParentDirWithCode(dir, errCode string) (string, error) {
+	if err := validateRawPathSegments(dir, "directory"); err != nil {
+		return "", err
+	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return "", domain.ValidationError("INVALID_TARGET_DIR", "cannot resolve target directory")
+		return "", domain.ValidationError("INVALID_TARGET_DIR", "cannot resolve directory path")
 	}
 	abs = filepath.Clean(abs)
-	// Walk from existing ancestor down to abs checking for symlinks/reparse points.
-	st, err := os.Lstat(abs)
-	if err == nil {
-		unsafe, uErr := isReparseOrUnsafePath(abs)
-		if uErr != nil {
-			return "", domain.ValidationError("UNSAFE_TARGET_DIR", fmt.Sprintf("cannot inspect target directory: %v", uErr))
-		}
-		if unsafe || !st.IsDir() {
-			return "", domain.ValidationError("UNSAFE_TARGET_DIR", "target directory must be a regular non-symlink directory")
-		}
+	if err := validatePathChainSafe(abs, true, errCode); err != nil {
+		return "", err
+	}
+	if _, err := os.Lstat(abs); err == nil {
 		eval, err := filepath.EvalSymlinks(abs)
 		if err != nil {
-			return "", domain.ValidationError("UNSAFE_TARGET_DIR", fmt.Sprintf("cannot canonicalize target directory: %v", err))
+			return "", domain.ValidationError(errCode, fmt.Sprintf("cannot canonicalize directory: %v", err))
 		}
 		return filepath.Clean(eval), nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return "", domain.ValidationError("UNSAFE_TARGET_DIR", fmt.Sprintf("stat target directory: %v", err))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", domain.ValidationError(errCode, fmt.Sprintf("stat directory: %v", err))
 	}
 	// Directory does not exist yet: canonicalize nearest existing ancestor and re-append clean relative tail.
 	var tail []string
@@ -450,27 +553,223 @@ func canonicalizeExistingOrParentDir(dir string) (string, error) {
 	for {
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return "", domain.ValidationError("INVALID_TARGET_DIR", "target directory root does not exist")
+			return "", domain.ValidationError("INVALID_TARGET_DIR", "directory root does not exist")
 		}
 		tail = append([]string{filepath.Base(cur)}, tail...)
 		cur = parent
-		st, err := os.Lstat(cur)
-		if err == nil {
-			unsafe, uErr := isReparseOrUnsafePath(cur)
-			if uErr != nil || unsafe || !st.IsDir() {
-				return "", domain.ValidationError("UNSAFE_TARGET_DIR", "target ancestor must be a regular non-symlink directory")
-			}
+		if _, err := os.Lstat(cur); err == nil {
 			eval, err := filepath.EvalSymlinks(cur)
 			if err != nil {
-				return "", domain.ValidationError("UNSAFE_TARGET_DIR", fmt.Sprintf("cannot canonicalize ancestor: %v", err))
+				return "", domain.ValidationError(errCode, fmt.Sprintf("cannot canonicalize ancestor: %v", err))
 			}
 			parts := append([]string{filepath.Clean(eval)}, tail...)
 			return filepath.Join(parts...), nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", domain.ValidationError("UNSAFE_TARGET_DIR", fmt.Sprintf("stat ancestor: %v", err))
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", domain.ValidationError(errCode, fmt.Sprintf("stat ancestor: %v", err))
 		}
 	}
+}
+
+// relPathIfInsideDir returns (relativePath, true) iff candidate is strictly nested inside dir.
+func relPathIfInsideDir(candidate, dir string) (string, bool) {
+	cClean := filepath.Clean(candidate)
+	dClean := filepath.Clean(dir)
+	if sameCanonicalDirPath(cClean, dClean) {
+		return "", false
+	}
+	if strings.HasSuffix(dClean, string(filepath.Separator)) {
+		if len(cClean) <= len(dClean) || !sameCanonicalDirPath(cClean[:len(dClean)], dClean) {
+			return "", false
+		}
+		return cClean[len(dClean):], true
+	}
+	if len(cClean) <= len(dClean)+1 {
+		return "", false
+	}
+	if cClean[len(dClean)] != filepath.Separator || !sameCanonicalDirPath(cClean[:len(dClean)], dClean) {
+		return "", false
+	}
+	return cClean[len(dClean)+1:], true
+}
+
+// validateAndCanonicalizeLayout enforces complete TargetLayout validation (non-empty TargetDir,
+// full ancestor reparse/symlink chain check, and strict artifact name validation) for ALL direct
+// Go API calls accepting a TargetLayout (F4, L-21a, B1).
+func validateAndCanonicalizeLayout(layout TargetLayout) (TargetLayout, error) {
+	if strings.TrimSpace(layout.TargetDir) == "" {
+		return TargetLayout{}, domain.ValidationError("INVALID_TARGET_DIR", "target directory is required")
+	}
+	if err := ValidateTargetLayoutNames(layout); err != nil {
+		return TargetLayout{}, err
+	}
+	canonDir, err := canonicalizeExistingOrParentDir(layout.TargetDir)
+	if err != nil {
+		return TargetLayout{}, err
+	}
+	layout.TargetDir = canonDir
+	return layout, nil
+}
+
+// ValidateBackupDirForLayout centrally validates a configured backup root against TargetLayout (B1, M-03, M-04):
+// - Validates layout names and canonical targetDir chain.
+// - Validates every existing ancestor and leaf of backupDir against symlinks/junctions/reparse points.
+// - Rejects any overlap with targetDir itself (equal or parent of targetDir) or any active layout entry.
+// - Rejects reserved internal prefixes (.verify-scratch-*, .restore-*, .openportfolio.*, .staging-*,
+//   leading dots, manifest.json, SHA256SUMS, case-insensitive) and invalid Windows segment names inside targetDir.
+// Returns (canonicalBackupDir, topSegmentInsideTargetDirOrEmpty, err) without creating or mutating any path!
+func ValidateBackupDirForLayout(layout TargetLayout, rawBackupDir string) (canonBackupDir string, topSegInTarget string, err error) {
+	layout, err = validateAndCanonicalizeLayout(layout)
+	if err != nil {
+		return "", "", err
+	}
+	if strings.TrimSpace(rawBackupDir) == "" {
+		rawBackupDir = filepath.Join(layout.TargetDir, defaultBackupsDirName)
+	}
+	canonBk, err := canonicalizeExistingOrParentDirWithCode(rawBackupDir, "UNSAFE_FILESYSTEM_ENTRY")
+	if err != nil {
+		return "", "", err
+	}
+	if sameCanonicalDirPath(canonBk, layout.TargetDir) {
+		return "", "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT",
+			"backup directory must not equal target data directory")
+	}
+	if _, targetInsideBackup := relPathIfInsideDir(layout.TargetDir, canonBk); targetInsideBackup {
+		return "", "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT",
+			"backup directory must not be an ancestor of target data directory")
+	}
+	if rel, inside := relPathIfInsideDir(canonBk, layout.TargetDir); inside {
+		segs := strings.FieldsFunc(rel, func(r rune) bool { return r == '/' || r == '\\' })
+		if len(segs) == 0 {
+			return "", "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT", "invalid backup directory inside target directory")
+		}
+		topSeg := segs[0]
+		if isActiveLayoutEntry(topSeg, layout) {
+			return "", "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT",
+				fmt.Sprintf("backup directory %q overlaps active target layout entry %q", rawBackupDir, topSeg))
+		}
+		for i, seg := range segs {
+			if err := validatePathSegmentCommon(seg, "backupDir"); err != nil {
+				return "", "", err
+			}
+			if i == 0 {
+				if IsReservedBackupSegment(seg) {
+					return "", "", domain.ValidationError("RESERVED_ARTIFACT_NAME",
+						fmt.Sprintf("backup directory inside target directory uses reserved name or prefix %q", seg))
+				}
+			} else if strings.HasPrefix(seg, ".") || hasReservedInternalPrefix(seg) {
+				return "", "", domain.ValidationError("RESERVED_ARTIFACT_NAME",
+					fmt.Sprintf("backup directory inside target directory uses reserved nested segment %q", seg))
+			}
+		}
+		return canonBk, topSeg, nil
+	}
+	return canonBk, "", nil
+}
+
+// validateBackupDirForCreate enforces the same unified backup-root path, ancestor-link, reserved-prefix,
+// and non-overlap invariants for direct CreateBackup calls before any directory creation (M-03, M-04).
+func validateBackupDirForCreate(rawBackupDir, dbPath, receiptsDir string, configFiles []string) (string, error) {
+	if strings.TrimSpace(rawBackupDir) == "" {
+		return "", domain.ValidationError("BACKUP_DIR_NOT_CONFIGURED", "backup root directory is required")
+	}
+	canonBk, err := canonicalizeExistingOrParentDirWithCode(rawBackupDir, "UNSAFE_FILESYSTEM_ENTRY")
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(dbPath) != "" {
+		if absDB, aErr := filepath.Abs(dbPath); aErr == nil {
+			dbDir := filepath.Dir(absDB)
+			dbFile := filepath.Base(absDB)
+			if canonDBDir, cErr := canonicalizeExistingOrParentDirWithCode(dbDir, "UNSAFE_TARGET_DIR"); cErr == nil {
+				if sameCanonicalDirPath(canonBk, canonDBDir) {
+					return "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT",
+						"backup root directory must not equal database directory")
+				}
+				if _, dbInsideBk := relPathIfInsideDir(canonDBDir, canonBk); dbInsideBk {
+					return "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT",
+						"backup root directory must not be an ancestor of database directory")
+				}
+				if rel, inside := relPathIfInsideDir(canonBk, canonDBDir); inside {
+					segs := strings.FieldsFunc(rel, func(r rune) bool { return r == '/' || r == '\\' })
+					for i, seg := range segs {
+						if err := validatePathSegmentCommon(seg, "backupDir"); err != nil {
+							return "", err
+						}
+						if i == 0 {
+							lower := strings.ToLower(seg)
+							if lower == strings.ToLower(dbFile) ||
+								lower == strings.ToLower(dbFile+"-wal") ||
+								lower == strings.ToLower(dbFile+"-shm") ||
+								lower == strings.ToLower(dbFile+"-journal") {
+								return "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT",
+									fmt.Sprintf("backup root directory overlaps database artifact %q", seg))
+							}
+							if IsReservedBackupSegment(seg) {
+								return "", domain.ValidationError("RESERVED_ARTIFACT_NAME",
+									fmt.Sprintf("backup root directory inside data directory uses reserved name or prefix %q", seg))
+							}
+						} else if strings.HasPrefix(seg, ".") || hasReservedInternalPrefix(seg) {
+							return "", domain.ValidationError("RESERVED_ARTIFACT_NAME",
+								fmt.Sprintf("backup root directory inside data directory uses reserved nested segment %q", seg))
+						}
+					}
+				}
+			}
+		}
+	}
+	if strings.TrimSpace(receiptsDir) != "" {
+		canonRec, rErr := canonicalizeExistingOrParentDirWithCode(receiptsDir, "UNSAFE_FILESYSTEM_ENTRY")
+		if rErr != nil {
+			return "", rErr
+		}
+		if sameCanonicalDirPath(canonBk, canonRec) {
+			return "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT", "backup root directory must not equal receipts directory")
+		}
+		if _, inside := relPathIfInsideDir(canonBk, canonRec); inside {
+			return "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT", "backup root directory must not be inside receipts directory")
+		}
+		if _, inside := relPathIfInsideDir(canonRec, canonBk); inside {
+			return "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT", "backup root directory must not contain receipts directory")
+		}
+	}
+	for _, cfg := range configFiles {
+		absCfg, aErr := filepath.Abs(cfg)
+		if aErr != nil {
+			return "", domain.ValidationError("INVALID_CONFIG_FILE", "cannot resolve config file path")
+		}
+		if err := validatePathChainSafe(filepath.Dir(absCfg), true, "INVALID_CONFIG_FILE"); err != nil {
+			return "", err
+		}
+		if sameCanonicalDirPath(absCfg, canonBk) {
+			return "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT", "backup root directory overlaps config file")
+		}
+		if _, cfgInsideBk := relPathIfInsideDir(absCfg, canonBk); cfgInsideBk {
+			return "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT", "backup root directory must not contain active config files")
+		}
+	}
+	return canonBk, nil
+}
+
+// ValidateScratchDir validates a scratch directory candidate against full ancestor reparse/symlink safety,
+// Windows segment grammar, and non-overlap with forbidden directories (bundle, TX, receipts, config) (L-06, L-17).
+func ValidateScratchDir(rawScratchDir string, forbiddenDirs ...string) (string, error) {
+	if strings.TrimSpace(rawScratchDir) == "" {
+		return "", domain.ValidationError("INVALID_SCRATCH_DIR", "scratch directory is empty")
+	}
+	canonScratch, err := canonicalizeExistingOrParentDirWithCode(rawScratchDir, "UNSAFE_FILESYSTEM_ENTRY")
+	if err != nil {
+		return "", err
+	}
+	for _, f := range forbiddenDirs {
+		if strings.TrimSpace(f) == "" {
+			continue
+		}
+		if isPathInsideOrEqualDir(canonScratch, f) {
+			return "", domain.ValidationError("INVALID_SCRATCH_DIR",
+				fmt.Sprintf("scratch directory must not reside inside protected directory %q", filepath.Base(f)))
+		}
+	}
+	return canonScratch, nil
 }
 
 // EnsureTargetDirSafe creates targetDir safely for mutating entrypoints (serve, backup, restore)

@@ -396,9 +396,14 @@ func inspectOpenScratchSQLite(ctx context.Context, scratchDBPath string) sqliteS
 	// 4c. Full schema_migrations validation (contiguous versions, exact names, exact SHA-256 checksums, TooNew separate, D-06).
 	migRes, err := db.ValidateAppliedMigrations(ctx, conn)
 	if err != nil {
-		// L-13(a): Detect a genuinely empty, valid SQLite file left behind by an interrupted first-time db.Open
+		// B2-L13-01 / L-13(a): Detect a genuinely empty, valid SQLite file left behind by an interrupted first-time db.Open
 		// BEFORE any migration ran (0 user tables, valid integrity_check, no schema_migrations table yet).
-		if isEmptyUninitializedSQLite(ctx, conn) {
+		// Always evaluate & close sqlite_master rows BEFORE any secondary query on MaxOpenConns(1)!
+		isEmpty, emptyErr := checkEmptyUninitializedSQLite(ctx, conn)
+		if emptyErr != nil {
+			return sqliteScratchResult{Health: classifySQLiteError(ctx, emptyErr), Reason: "inspect empty uninitialized sqlite failed", Err: emptyErr}
+		}
+		if isEmpty {
 			return sqliteScratchResult{
 				Health: SQLiteHealthUninitializedBootstrap,
 				Reason: "empty uninitialized SQLite database with zero tables/migrations (interrupted first init)",
@@ -415,10 +420,16 @@ func inspectOpenScratchSQLite(ctx context.Context, scratchDBPath string) sqliteS
 		}
 	}
 	if migRes.Mismatch != "" {
-		if migRes.Count == 0 && isEmptyUninitializedSQLite(ctx, conn) {
-			return sqliteScratchResult{
-				Health: SQLiteHealthUninitializedBootstrap,
-				Reason: "empty uninitialized SQLite database with zero applied migrations (interrupted first init)",
+		if migRes.Count == 0 {
+			isEmpty, emptyErr := checkEmptyUninitializedSQLite(ctx, conn)
+			if emptyErr != nil {
+				return sqliteScratchResult{Health: classifySQLiteError(ctx, emptyErr), Reason: "inspect empty schema_migrations failed", Err: emptyErr}
+			}
+			if isEmpty {
+				return sqliteScratchResult{
+					Health: SQLiteHealthUninitializedBootstrap,
+					Reason: "empty uninitialized SQLite database with zero applied migrations (interrupted first init)",
+				}
 			}
 		}
 		return sqliteScratchResult{
@@ -482,6 +493,9 @@ func classifySQLiteError(ctx context.Context, err error) SQLiteHealth {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return SQLiteHealthIncomplete
 	}
+	if isOutOfSpaceError(err) {
+		return SQLiteHealthIncomplete
+	}
 	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EIO) ||
 		errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EROFS) {
 		return SQLiteHealthIncomplete
@@ -526,28 +540,82 @@ func classifySQLiteError(ctx context.Context, err error) SQLiteHealth {
 	return SQLiteHealthCorrupt
 }
 
-// isEmptyUninitializedSQLite returns true ONLY when a scratch DB that already passed integrity_check
-// contains zero domain tables (only optionally an empty schema_migrations table and sqlite_* internals).
-func isEmptyUninitializedSQLite(ctx context.Context, conn *sql.DB) bool {
-	rows, err := conn.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+// checkEmptyUninitializedSQLite returns (true, nil) ONLY when a scratch DB that already passed integrity_check
+// contains zero user objects OR exclusively an empty schema_migrations table matching db.Migrate's expected columns
+// (version, name, checksum, applied_at).
+//
+// B2-L13-01 structural deadlock fix: all rows from sqlite_master are read and rows.Close() is completed
+// BEFORE issuing any secondary query on the MaxOpenConns(1) connection!
+// Context cancellation and SQLite I/O/resource errors are returned in err so callers classify them as
+// VERIFICATION_INCOMPLETE rather than misclassifying them as CORRUPT.
+func checkEmptyUninitializedSQLite(ctx context.Context, conn *sql.DB) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	rows, err := conn.QueryContext(ctx, `SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'`)
 	if err != nil {
-		return false
+		if classifySQLiteError(ctx, err) == SQLiteHealthIncomplete {
+			return false, err
+		}
+		return false, nil
 	}
-	defer rows.Close()
+	type masterObj struct {
+		typ  string
+		name string
+	}
+	var objects []masterObj
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return false
+		var obj masterObj
+		if scanErr := rows.Scan(&obj.typ, &obj.name); scanErr != nil {
+			_ = rows.Close()
+			if classifySQLiteError(ctx, scanErr) == SQLiteHealthIncomplete {
+				return false, scanErr
+			}
+			return false, nil
 		}
-		if name != "schema_migrations" {
-			return false
-		}
-		var cnt int
-		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&cnt); err != nil || cnt != 0 {
-			return false
-		}
+		objects = append(objects, obj)
 	}
-	return rows.Err() == nil
+	if rErr := rows.Err(); rErr != nil {
+		_ = rows.Close()
+		if classifySQLiteError(ctx, rErr) == SQLiteHealthIncomplete {
+			return false, rErr
+		}
+		return false, nil
+	}
+	if cErr := rows.Close(); cErr != nil {
+		if classifySQLiteError(ctx, cErr) == SQLiteHealthIncomplete {
+			return false, cErr
+		}
+		return false, nil
+	}
+
+	// Case 1: Genuinely empty valid SQLite file with zero tables/views/triggers/indexes.
+	if len(objects) == 0 {
+		return true, nil
+	}
+	// Case 2: Only a single table named schema_migrations is permitted (interrupted right after CREATE TABLE schema_migrations).
+	if len(objects) != 1 || objects[0].typ != "table" || objects[0].name != "schema_migrations" {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	// Single connection is now completely free! Verify both expected columns AND zero rows in one query.
+	var ver int
+	var name, checksum, appliedAt string
+	qErr := conn.QueryRowContext(ctx, `SELECT version, name, checksum, applied_at FROM schema_migrations LIMIT 1`).Scan(&ver, &name, &checksum, &appliedAt)
+	if errors.Is(qErr, sql.ErrNoRows) {
+		return true, nil
+	}
+	if qErr == nil {
+		// At least one row present -> not uninitialized empty.
+		return false, nil
+	}
+	if classifySQLiteError(ctx, qErr) == SQLiteHealthIncomplete {
+		return false, qErr
+	}
+	// Malformed schema_migrations (e.g. missing expected columns) -> NOT empty bootstrap, fail-closed as CORRUPT!
+	return false, nil
 }
 
 // isPathInsideOrEqualDir checks whether candidate is equal to or nested inside dir
@@ -597,58 +665,66 @@ func isPathInsideOrEqualDir(candidate, dir string) bool {
 	return false
 }
 
-// resolveVerifyScratchParent chooses a writable scratch parent directory OUTSIDE the bundle itself (B-05, B1, L-06, D-12, D-13).
+// resolveVerifyScratchParent chooses a writable scratch parent directory OUTSIDE the bundle itself (B-05, B1, L-06, L-17, D-12, D-13).
 // Preference order: (1) explicit preferredDir, (2) OPENPORTFOLIO_VERIFY_SCRATCH_DIR,
 // (3) parent of backupDir (using .verify-scratch-* prefix) if writable, (4) os.TempDir().
-// CRITICAL (L-06): Inside-bundle validation runs STRICTLY BEFORE os.MkdirAll so verification NEVER creates
-// any directory or temporary artifact inside a bundle!
+// CRITICAL (L-06 / L-17): Full ancestor symlink/junction/reparse validation AND inside-bundle validation
+// run STRICTLY BEFORE os.MkdirAll so verification NEVER follows reparse ancestors or creates any directory
+// or temporary artifact inside a bundle! Explicitly configured unsafe scratch paths fail closed immediately.
 func resolveVerifyScratchParent(preferredDir, absBundleDir string) (scratchParent string, cleanupDir bool, err error) {
 	var absBundleClean string
 	if strings.TrimSpace(absBundleDir) != "" {
 		if b, bErr := filepath.Abs(absBundleDir); bErr == nil {
-			absBundleClean = b
+			absBundleClean = filepath.Clean(b)
 		} else {
-			absBundleClean = absBundleDir
+			absBundleClean = filepath.Clean(absBundleDir)
 		}
 	}
 
-	candidates := []string{}
-	if strings.TrimSpace(preferredDir) != "" {
-		candidates = append(candidates, preferredDir)
+	type scratchCandidate struct {
+		path     string
+		explicit bool
+	}
+	var candidates []scratchCandidate
+	if p := strings.TrimSpace(preferredDir); p != "" {
+		candidates = append(candidates, scratchCandidate{path: p, explicit: true})
 	}
 	if envDir := strings.TrimSpace(os.Getenv("OPENPORTFOLIO_VERIFY_SCRATCH_DIR")); envDir != "" {
-		candidates = append(candidates, envDir)
+		candidates = append(candidates, scratchCandidate{path: envDir, explicit: true})
 	}
 	// Try parent directory of the bundle (typically /data/backups) if writable.
 	if absBundleClean != "" {
 		parent := filepath.Dir(absBundleClean)
 		if parent != "" && parent != absBundleClean {
-			candidates = append(candidates, parent)
+			candidates = append(candidates, scratchCandidate{path: parent, explicit: false})
 		}
 	}
-	candidates = append(candidates, os.TempDir())
+	candidates = append(candidates, scratchCandidate{path: os.TempDir(), explicit: false})
 
-	for _, base := range candidates {
-		absBase, aErr := filepath.Abs(base)
-		if aErr != nil {
+	for _, cand := range candidates {
+		canonBase, vErr := ValidateScratchDir(cand.path, absBundleClean)
+		if vErr != nil {
+			if cand.explicit {
+				// Fail closed on explicitly configured unsafe scratch path (symlink/junction ancestor, invalid segment, or inside bundle)!
+				return "", false, vErr
+			}
 			continue
 		}
-		// L-06: Reject any candidate equal to or nested inside the bundle BEFORE creating directories!
-		if absBundleClean != "" && isPathInsideOrEqualDir(absBase, absBundleClean) {
+		if err := os.MkdirAll(canonBase, 0o750); err != nil {
 			continue
 		}
-		// Reject symlink/junction scratch base if it already exists.
-		if unsafe, uErr := isReparseOrUnsafePath(absBase); uErr != nil || unsafe {
-			continue
-		}
-		if err := os.MkdirAll(absBase, 0o750); err != nil {
+		// Re-check canonical chain after MkdirAll to guard against races before creating private scratch dir.
+		if err := validatePathChainSafe(canonBase, true, "UNSAFE_FILESYSTEM_ENTRY"); err != nil {
+			if cand.explicit {
+				return "", false, err
+			}
 			continue
 		}
 		nonce, nErr := newNonce()
 		if nErr != nil {
 			return "", false, nErr
 		}
-		dir := filepath.Join(absBase, verifyScratchPrefix+nonce)
+		dir := filepath.Join(canonBase, verifyScratchPrefix+nonce)
 		if err := os.Mkdir(dir, 0o700); err == nil {
 			return dir, true, nil
 		}

@@ -18,6 +18,10 @@ func sameCanonicalDirPath(a, b string) bool {
 	return filepath.Clean(a) == filepath.Clean(b)
 }
 
+func isPlatformOutOfSpaceError(err error) bool {
+	return errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT)
+}
+
 func isReparseOrUnsafePath(absPath string) (bool, error) {
 	info, err := os.Lstat(absPath)
 	if err != nil {

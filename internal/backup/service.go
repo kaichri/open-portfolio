@@ -102,6 +102,9 @@ func validateConfigFileForBackup(cfgPath string) error {
 	if err != nil {
 		return domain.ValidationError("INVALID_CONFIG_FILE", "cannot resolve config file path")
 	}
+	if err := validatePathChainSafe(filepath.Dir(absCfg), true, "INVALID_CONFIG_FILE"); err != nil {
+		return err
+	}
 	unsafe, uErr := isReparseOrUnsafePath(absCfg)
 	if uErr != nil {
 		return domain.ValidationError("MISSING_CONFIG_FILE", fmt.Sprintf("configured backup file is missing or unreadable: %s", filepath.Base(cfgPath)))
@@ -140,6 +143,20 @@ func CreateBackup(ctx context.Context, store *db.Store, opts Options) (Result, e
 	if strings.TrimSpace(opts.BackupRootDir) == "" {
 		return Result{}, domain.ValidationError("BACKUP_DIR_NOT_CONFIGURED", "backup root directory is required")
 	}
+	var dbPath string
+	if store != nil {
+		dbPath = store.Path()
+	}
+	// B1 / M-03 / M-04: Validate BackupRootDir, ReceiptsDir, ConfigFiles, and ScratchDir BEFORE any MkdirAll or mutation!
+	canonBackupRoot, err := validateBackupDirForCreate(opts.BackupRootDir, dbPath, opts.ReceiptsDir, opts.ConfigFiles)
+	if err != nil {
+		return Result{}, err
+	}
+	if strings.TrimSpace(opts.ScratchDir) != "" {
+		if _, sErr := ValidateScratchDir(opts.ScratchDir, opts.ReceiptsDir); sErr != nil {
+			return Result{}, sErr
+		}
+	}
 	seenCfgFolded := map[string]bool{}
 	for _, cfg := range opts.ConfigFiles {
 		if err := validateConfigFileForBackup(cfg); err != nil {
@@ -152,7 +169,7 @@ func CreateBackup(ctx context.Context, store *db.Store, opts Options) (Result, e
 		seenCfgFolded[folded] = true
 	}
 
-	absBackupRoot, err := EnsureTargetDirSafe(opts.BackupRootDir)
+	absBackupRoot, err := EnsureTargetDirSafe(canonBackupRoot)
 	if err != nil {
 		return Result{}, fmt.Errorf("prepare backup root: %w", err)
 	}

@@ -203,9 +203,14 @@ func validateDoneMarker(m DoneMarker, expectedOpID string, expectedLayout Target
 	}
 
 	// D-02 Invariant 5 & 7:
-	// COMMITTED => expectActiveDb == true && !preExistingDbCorrupt
-	if m.Outcome == "COMMITTED" && (!m.ExpectActiveDB || m.PreExistingDBCorrupt) {
-		return domain.ValidationError("CORRUPT_DONE_MARKER", "COMMITTED done marker must have expectActiveDb=true and preExistingDbCorrupt=false")
+	// COMMITTED => expectActiveDb == true && !preExistingDbCorrupt && empty WAL/Journal hashes (L-21d: enforced even when 01 is gone!)
+	if m.Outcome == "COMMITTED" {
+		if !m.ExpectActiveDB || m.PreExistingDBCorrupt {
+			return domain.ValidationError("CORRUPT_DONE_MARKER", "COMMITTED done marker must have expectActiveDb=true and preExistingDbCorrupt=false")
+		}
+		if m.ActiveEvidence.WALSHA256 != "" || m.ActiveEvidence.JournalSHA256 != "" {
+			return domain.ValidationError("CORRUPT_DONE_MARKER", "COMMITTED done marker must not declare WAL or journal hashes")
+		}
 	}
 	// preExistingDbCorrupt => outcome == ROLLED_BACK && expectActiveDb == true
 	if m.PreExistingDBCorrupt && (m.Outcome != "ROLLED_BACK" || !m.ExpectActiveDB) {

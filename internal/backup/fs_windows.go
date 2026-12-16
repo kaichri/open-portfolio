@@ -19,6 +19,10 @@ func sameCanonicalDirPath(a, b string) bool {
 	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
 }
 
+func isPlatformOutOfSpaceError(err error) bool {
+	return errors.Is(err, windows.ERROR_DISK_FULL) || errors.Is(err, windows.ERROR_HANDLE_DISK_FULL)
+}
+
 // isReparseOrUnsafePath checks BOTH Windows FILE_ATTRIBUTE_REPARSE_POINT (catches junctions, symlinks,
 // mount points regardless of Go version!) AND Go's FileMode irregular/symlink flags (B-02, P6).
 func isReparseOrUnsafePath(absPath string) (bool, error) {

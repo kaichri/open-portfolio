@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"dev.openportfolio/app/internal/domain"
 )
@@ -307,4 +308,39 @@ func checkFreeSpaceWithHooks(dir string, requiredBytes uint64, ioH fsIOHooks) er
 			fmt.Sprintf("insufficient disk space on target volume: required %d bytes, available %d bytes", requiredBytes, avail))
 	}
 	return nil
+}
+
+// isOutOfSpaceError classifies platform-native disk-full / quota errors, SQLite SQLITE_FULL (13),
+// and domain disk-space precondition errors uniformly across Linux and Windows (B3 / L-20).
+func isOutOfSpaceError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ENOSPC) || isPlatformOutOfSpaceError(err) {
+		return true
+	}
+	if de, ok := domain.AsDomainError(err); ok {
+		if de.Code == "INSUFFICIENT_DISK_SPACE" || de.Code == "ROLLBACK_INSUFFICIENT_SPACE" {
+			return true
+		}
+	}
+	type sqliteCoder interface{ Code() int }
+	var sc sqliteCoder
+	if errors.As(err, &sc) && (sc.Code()&0xff) == 13 { // SQLITE_FULL
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, pat := range []string{
+		"insufficient_disk_space",
+		"rollback_insufficient_space",
+		"no space left",
+		"sqlite_full",
+		"database or disk is full",
+		"not enough space on the disk",
+	} {
+		if strings.Contains(lower, pat) {
+			return true
+		}
+	}
+	return false
 }
