@@ -203,7 +203,16 @@ func TestM43b_N13_RuntimeBoundsLargeFlowsAndCancellation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			flows := makeMonthlyDCA(tc.withdraws)
 			start := time.Now()
-			res, err := ComputeXIRRContext(context.Background(), flows)
+			var (
+				res XIRRResult
+				err error
+			)
+			if xirrRaceDetectorEnabled {
+				// Phase 0 rule: decouple wall-clock timeout from -race instrumentation overhead (~8x slower).
+				res, err = ComputeXIRRWithOptions(context.Background(), flows, XIRROptions{MaxDuration: 15 * time.Second})
+			} else {
+				res, err = ComputeXIRRContext(context.Background(), flows)
+			}
 			elapsed := time.Since(start)
 			if err != nil {
 				t.Fatalf("%s error: %v", tc.name, err)
@@ -211,7 +220,7 @@ func TestM43b_N13_RuntimeBoundsLargeFlowsAndCancellation(t *testing.T) {
 			if res.Status != "COMPUTED" || res.IZFPct == nil {
 				t.Fatalf("%s expected COMPUTED, got status=%s reason=%s (elapsed=%s)", tc.name, res.Status, res.ReasonCode, elapsed)
 			}
-			if elapsed > 2*time.Second {
+			if !xirrRaceDetectorEnabled && elapsed > 2*time.Second {
 				t.Fatalf("%s took too long: %s", tc.name, elapsed)
 			}
 		})
@@ -230,7 +239,15 @@ func TestM43b_N13_RuntimeBoundsLargeFlowsAndCancellation(t *testing.T) {
 		AmountEUR: money.MustParse("65000.00"),
 	})
 	start601 := time.Now()
-	res601, err := ComputeXIRRContext(context.Background(), flows601)
+	var (
+		res601 XIRRResult
+		err    error
+	)
+	if xirrRaceDetectorEnabled {
+		res601, err = ComputeXIRRWithOptions(context.Background(), flows601, XIRROptions{MaxDuration: 15 * time.Second})
+	} else {
+		res601, err = ComputeXIRRContext(context.Background(), flows601)
+	}
 	elapsed601 := time.Since(start601)
 	if err != nil {
 		t.Fatalf("n=601 S=1 error: %v", err)
@@ -238,7 +255,7 @@ func TestM43b_N13_RuntimeBoundsLargeFlowsAndCancellation(t *testing.T) {
 	if res601.Status != "COMPUTED" || res601.IZFPct == nil {
 		t.Fatalf("n=601 S=1 expected COMPUTED, got %+v", res601)
 	}
-	if elapsed601 > 1*time.Second {
+	if !xirrRaceDetectorEnabled && elapsed601 > 1*time.Second {
 		t.Fatalf("n=601 S=1 too slow: %s", elapsed601)
 	}
 
@@ -265,7 +282,7 @@ func TestM43b_N13_RuntimeBoundsLargeFlowsAndCancellation(t *testing.T) {
 	if resHeavy.Status == "COMPUTED" {
 		t.Fatalf("heavy S=8 n=1000 must not emit false COMPUTED, got %+v", resHeavy)
 	}
-	if elapsedHeavy > 2*time.Second {
+	if !xirrRaceDetectorEnabled && elapsedHeavy > 2*time.Second {
 		t.Fatalf("N-13 REGRESSION: heavy S=8 n=1000 exceeded bounded runtime: %s (status=%s reason=%s)",
 			elapsedHeavy, resHeavy.Status, resHeavy.ReasonCode)
 	}

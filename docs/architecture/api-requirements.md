@@ -16,7 +16,7 @@ React, TypeScript und Vite liefern eine Premium-PWA. Tailwind CSS, shadcn/ui, Mo
 | `/api/v1/activities`, `/api/v1/activities/{id}/revisions` | POST | Manuelle Buchung oder Korrektur als versioniertes Ledgerereignis mit Idempotenz |
 | `/api/v1/performance`, `/api/v1/allocation` | GET | Kennzahlen, Serien, Methodenrevision, Benchmark-Vergleich, Exposure-Gruppen |
 | `/api/v1/income`, `/api/v1/dividend-events`, `/api/v1/costs` | GET | Brutto/Netto, Zeitraster, Ankündigungen, Gebühren, Steuern, Zinsen und separate Schätzwerte |
-| `/api/v1/accounts`, `/api/v1/credit-facilities/{id}` | GET | Kontosalden und Kreditstatus je Vertrag, Ursprungsbuchungen, Sicherheitendetails |
+| `/api/v1/accounts`, `/api/v1/credit-facilities`, `/api/v1/credit-facilities/{id}` | GET | Kontosalden, deterministische Liste aller Kreditfazilitäten (`{"items":[...]}` inkl. `collateralAccountIds`) und Kreditstatus je Vertrag |
 | `/api/v1/credit-facilities/{id}/rules` | GET, POST | Regeln je Vertrag, neue befristete Version mit Prüfung auf Konflikte |
 | `/api/v1/credit-facilities/{id}/stress` | POST | Szenarioberechnung auf einer Basisrevision, ohne Ledgeränderung |
 | `/api/v1/imports` | POST, GET | Lokalen PDF-Batch oder explizit gewählten historischen Export als Multipart annehmen und Auftrag mit 202 zurückgeben; Läufe listen |
@@ -51,10 +51,12 @@ Schreiboperationen für Kontostammdaten und fachliche Regelsätze werden beim Sp
   - Benutzerdefinierte Ansichten: `GET/POST /api/v1/views`, `PUT/DELETE /api/v1/views/{id}` (adressierbar als `scope=view:<id>` auf allen Bewertungs-, Performance-, Allokations-, Ertrags- und Aktivitätsendpunkten).
   - Coinbase Read-Only Integration & Bestandsabgleich: `GET /api/v1/integrations/coinbase`, `POST /api/v1/integrations/coinbase/sync`, `POST /api/v1/integrations/coinbase/reconcile`, `POST /api/v1/integrations/coinbase/csv-import`.
   - Historische Parqet-Migrationsvorbereitung: `GET /api/v1/imports/migration/plan`, `PUT /api/v1/imports/migration/policies`.
-- **M4 Endpunkte (implementiert, Detailvertrag in [m4-credit-and-stress-contracts.md](../contracts/m4-credit-and-stress-contracts.md)):**
-  - Kreditrisiko, Sicherheiten & Historie (Read-Only): `GET /api/v1/credit/risk`, `GET /api/v1/credit/collateral`, `GET /api/v1/credit/history`.
-  - Interaktive Stress- & Trade-Simulation (strikt Read-Only, unverbindlich, ohne Ledger-Änderung): `POST /api/v1/credit/stress`, `POST /api/v1/credit/simulate-trade`.
+- **M4 / M4.3b Endpunkte (implementiert, Detailvertrag in [m4-credit-and-stress-contracts.md](../contracts/m4-credit-and-stress-contracts.md)):**
+  - Fazilitäten & Multi-Facility-Harmonisierung (`N-06`, `N-11`, `N-12`): `GET /api/v1/credit-facilities` liefert alle konfigurierten Kreditfazilitäten deterministisch sortiert inkl. `collateralAccountIds`. Bei mehreren Flatex-Fazilitäten erfolgt niemals eine stille Erstauswahl: `/api/v1/summary` liefert `credit.creditIncluded=false`, `credit.ambiguousFacility=true`, `credit.facilityCount`, `credit.creditStatus="AMBIGUOUS_CREDIT_FACILITY"` (und mit `?facilityId=<id>` isolierte Snapshot-Cache-Keys + `credit.facilityId`); `/api/v1/credit`, `/api/v1/credit/risk`, `/api/v1/credit/collateral`, `/api/v1/credit/history`, `POST /api/v1/credit/stress` und `POST /api/v1/credit/simulate-trade` liefern ohne explizites `facilityId` einheitlich **`409 AMBIGUOUS_CREDIT_FACILITY`** und mit unbekannter ID **`404 CREDIT_FACILITY_NOT_FOUND`**. `/api/v1/credit` leitet `eligiblePositions` ausschließlich aus `credit_facility_collateral_accounts` der gewählten Fazilität ab (konsistent zu Summary, `/credit/collateral`, `/credit/risk` und Saved Views).
+  - Kreditrisiko, Sicherheiten & Historie (Read-Only): `GET /api/v1/credit/risk`, `GET /api/v1/credit/collateral`, `GET /api/v1/credit/history` (alle mit optionalem `?facilityId=...`).
+  - Interaktive Stress- & Trade-Simulation (strikt Read-Only, unverbindlich, ohne Ledger-Änderung): `POST /api/v1/credit/stress`, `POST /api/v1/credit/simulate-trade` (beide mit optionalem `facilityId` im JSON-Body).
   - Regel-, Zins-, Meldungs- & Szenarioverwaltung: `GET/POST /api/v1/credit/lending-factors`, `GET/POST /api/v1/credit/rates`, `GET/POST /api/v1/credit/reported-snapshots`, `GET/POST /api/v1/credit/scenarios`, `DELETE /api/v1/credit/scenarios/{id}`.
+  - Performance / XIRR (`K10`, `N-13`–`N-15`): `GET /api/v1/performance` berechnet TWR als primäre Renditekennzahl und IZF/XIRR kontextgebunden mit begrenztem Rechenbudget (`ComputeXIRRContext`). Bei `S > 8` Vorzeichenwechseln, mehrdeutigen Zahlungsströmen oder überschrittenem Rechenbudget liefert das API niemals eine unbewiesene Rendite, sondern `izfPct: null` mit transparentem Status (`MULTIPLE_SOLUTIONS`, `AMBIGUOUS_ROOT`, `NUMERICAL_LIMIT`, `UNAVAILABLE` / `COMPUTATION_BUDGET_EXCEEDED` bzw. `COMPUTATION_CANCELED`).
 
 ## MCP-Endpunkt & optionale CK-MCP-Integration (M6)
 
