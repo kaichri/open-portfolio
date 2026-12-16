@@ -1354,10 +1354,16 @@ func computeCreditSummaryTx(ctx context.Context, q marketdata.Queryable, sf scop
 	colRows, err := q.QueryContext(ctx, `
 		SELECT l.instrument_id, i.asset_class, l.quantity
 		FROM credit_facility_collateral_accounts cfa
+		JOIN accounts a ON a.id = cfa.account_id
 		JOIN ledger_legs l ON l.account_id = cfa.account_id
 		JOIN ledger_events e ON e.id = l.event_id
 		JOIN instruments i ON i.id = l.instrument_id
-		WHERE cfa.facility_id = ? AND l.leg_role = 'POSITION' AND e.trade_date <= ?
+		WHERE cfa.facility_id = ?
+		  AND a.provider = 'FLATEX'
+		  AND a.collateral_eligible = 1
+		  AND a.account_type IN ('DEPOT', 'CASH')
+		  AND l.leg_role = 'POSITION'
+		  AND e.trade_date <= ?
 	`, facID, asOfDate)
 	if err != nil {
 		return zero, err
@@ -1958,7 +1964,7 @@ func (e *Engine) GetPerformance(ctx context.Context, rawScope, fromDate, toDate 
 				ReasonCode: "INCOMPLETE_VALUATION_PERIOD",
 			}
 		} else {
-			xirrRes, err = ComputeXIRR(xirrFlows)
+			xirrRes, err = ComputeXIRRContext(ctx, xirrFlows)
 			if err != nil {
 				return PerformanceResponse{}, err
 			}
@@ -2257,26 +2263,191 @@ func (e *Engine) GetCreditDetailWithFacility(ctx context.Context, rawScope, asOf
 	excluded := []ExcludedCollateralItem{}
 	hundred := money.MustParse("100")
 
+	// N-12: Derive eligiblePositions strictly from the selected facility's assigned
+	// Flatex collateral accounts (credit_facility_collateral_accounts), never from the
+	// global account-level collateral_eligible flag across unrelated facilities or
+	// view-truncated position lists.
+	if scopedSum.Credit.CreditIncluded && scopedSum.Credit.FacilityID != "" {
+		colAcctSet := map[string]struct{}{}
+		cRows, err := e.store.ReadDB().QueryContext(ctx, `
+			SELECT cfa.account_id
+			FROM credit_facility_collateral_accounts cfa
+			JOIN accounts a ON a.id = cfa.account_id
+			WHERE cfa.facility_id = ?
+			  AND a.provider = 'FLATEX'
+			  AND a.collateral_eligible = 1
+			  AND a.account_type IN ('DEPOT', 'CASH')
+		`, scopedSum.Credit.FacilityID)
+		if err != nil {
+			return CreditDetailResponse{}, err
+		}
+		for cRows.Next() {
+			var aid string
+			if err := cRows.Scan(&aid); err != nil {
+				_ = cRows.Close()
+				return CreditDetailResponse{}, err
+			}
+			colAcctSet[aid] = struct{}{}
+		}
+		if err := cRows.Err(); err != nil {
+			_ = cRows.Close()
+			return CreditDetailResponse{}, err
+		}
+		_ = cRows.Close()
+
+		// Fast path: for scope=all/flatex, scopedPos is already snapshot-cached and contains every collateral account.
+		allColAcctsInScope := !strings.HasPrefix(sc, "view:")
+
+		if allColAcctsInScope {
+			for _, p := range scopedPos {
+				if p.Status != "OPEN" || p.MarketValueEUR == nil {
+					continue
+				}
+				if _, ok := colAcctSet[p.AccountID]; !ok {
+					continue
+				}
+				if !p.CollateralEligible || p.Provider != account.ProviderFlatex {
+					continue
+				}
+				mv, _ := money.Parse(*p.MarketValueEUR)
+				pct, _ := money.Parse(p.LendingRatioPct)
+				ratio, _ := pct.Div(hundred)
+				cv, _ := mv.Mul(ratio)
+				cv, _ = cv.Quantize(money.ScaleSettlement)
+				cvStr, _ := cv.FormatAmount2()
+				eligible = append(eligible, CreditCollateralItem{
+					InstrumentID:       p.InstrumentID,
+					Name:               p.Name,
+					AccountName:        p.AccountName,
+					MarketValueEUR:     *p.MarketValueEUR,
+					LendingRatioPct:    p.LendingRatioPct,
+					CollateralValueEUR: cvStr,
+				})
+			}
+		} else if len(colAcctSet) > 0 {
+			// Fallback for saved views that include the credit account but omit one or more collateral depots.
+			type facPosKey struct {
+				accountID    string
+				instrumentID string
+			}
+			type facPosAccum struct {
+				accountName    string
+				instrumentID   string
+				instrumentName string
+				assetClass     string
+				qty            money.Decimal
+			}
+			if err := e.store.WithReadTx(ctx, func(ctx context.Context, rtx *sql.Tx) error {
+				colRows, err := rtx.QueryContext(ctx, `
+					SELECT cfa.account_id, a.name, l.instrument_id, i.name, i.asset_class, l.quantity
+					FROM credit_facility_collateral_accounts cfa
+					JOIN accounts a ON a.id = cfa.account_id
+					JOIN ledger_legs l ON l.account_id = cfa.account_id
+					JOIN ledger_events e ON e.id = l.event_id
+					JOIN instruments i ON i.id = l.instrument_id
+					WHERE cfa.facility_id = ?
+					  AND a.provider = 'FLATEX'
+					  AND a.collateral_eligible = 1
+					  AND a.account_type IN ('DEPOT', 'CASH')
+					  AND l.leg_role = 'POSITION'
+					  AND e.trade_date <= ?
+				`, scopedSum.Credit.FacilityID, scopedSum.AsOf)
+				if err != nil {
+					return err
+				}
+				byPos := map[facPosKey]*facPosAccum{}
+				for colRows.Next() {
+					var aid, aName, iid, iName, cls, qStr string
+					if err := colRows.Scan(&aid, &aName, &iid, &iName, &cls, &qStr); err != nil {
+						_ = colRows.Close()
+						return err
+					}
+					qd, err := money.Parse(qStr)
+					if err != nil {
+						continue
+					}
+					k := facPosKey{accountID: aid, instrumentID: iid}
+					acc, ok := byPos[k]
+					if !ok {
+						acc = &facPosAccum{
+							accountName:    aName,
+							instrumentID:   iid,
+							instrumentName: iName,
+							assetClass:     cls,
+							qty:            money.Zero(),
+						}
+						byPos[k] = acc
+					}
+					acc.qty, _ = acc.qty.Add(qd)
+				}
+				if err := colRows.Err(); err != nil {
+					_ = colRows.Close()
+					return err
+				}
+				_ = colRows.Close()
+
+				for _, acc := range byPos {
+					if !acc.qty.IsPositive() {
+						continue
+					}
+					if strings.EqualFold(acc.assetClass, string(account.AssetClassCrypto)) {
+						continue
+					}
+					rq, err := marketdata.ResolveEURPriceTx(ctx, rtx, acc.instrumentID, acc.assetClass, scopedSum.AsOf)
+					if err != nil || rq.PriceEUR == nil || rq.Quality == marketdata.QualityMissing {
+						continue
+					}
+					mv, _ := acc.qty.Mul(*rq.PriceEUR)
+					mv, _ = mv.Quantize(money.ScaleSettlement)
+					mvStr, _ := mv.FormatAmount2()
+
+					lendingRatioStr := "0.00"
+					cv := money.Zero()
+					if ratio, found := resolveLendingFactorValTx(ctx, rtx, acc.instrumentID, rq.Venue, scopedSum.AsOf); found {
+						pctDec, _ := ratio.Mul(hundred)
+						lendingRatioStr, _ = pctDec.FormatAmount2()
+						cv, _ = mv.Mul(ratio)
+						cv, _ = cv.Quantize(money.ScaleSettlement)
+					}
+					cvStr, _ := cv.FormatAmount2()
+					eligible = append(eligible, CreditCollateralItem{
+						InstrumentID:       acc.instrumentID,
+						Name:               acc.instrumentName,
+						AccountName:        acc.accountName,
+						MarketValueEUR:     mvStr,
+						LendingRatioPct:    lendingRatioStr,
+						CollateralValueEUR: cvStr,
+					})
+				}
+				return nil
+			}); err != nil {
+				return CreditDetailResponse{}, err
+			}
+		}
+
+		sort.SliceStable(eligible, func(i, j int) bool {
+			ci, _ := money.Parse(eligible[i].CollateralValueEUR)
+			cj, _ := money.Parse(eligible[j].CollateralValueEUR)
+			if cmp := ci.Compare(cj); cmp != 0 {
+				return cmp > 0
+			}
+			mi, _ := money.Parse(eligible[i].MarketValueEUR)
+			mj, _ := money.Parse(eligible[j].MarketValueEUR)
+			if cmp := mi.Compare(mj); cmp != 0 {
+				return cmp > 0
+			}
+			if eligible[i].Name != eligible[j].Name {
+				return eligible[i].Name < eligible[j].Name
+			}
+			return eligible[i].AccountName < eligible[j].AccountName
+		})
+	}
+
 	for _, p := range scopedPos {
 		if p.Status != "OPEN" || p.MarketValueEUR == nil {
 			continue
 		}
-		if scopedSum.Credit.CreditIncluded && p.CollateralEligible && p.Provider == account.ProviderFlatex {
-			mv, _ := money.Parse(*p.MarketValueEUR)
-			pct, _ := money.Parse(p.LendingRatioPct)
-			ratio, _ := pct.Div(hundred)
-			cv, _ := mv.Mul(ratio)
-			cv, _ = cv.Quantize(money.ScaleSettlement)
-			cvStr, _ := cv.FormatAmount2()
-			eligible = append(eligible, CreditCollateralItem{
-				InstrumentID:       p.InstrumentID,
-				Name:               p.Name,
-				AccountName:        p.AccountName,
-				MarketValueEUR:     *p.MarketValueEUR,
-				LendingRatioPct:    p.LendingRatioPct,
-				CollateralValueEUR: cvStr,
-			})
-		} else if p.Provider == account.ProviderCoinbase {
+		if p.Provider == account.ProviderCoinbase {
 			excluded = append(excluded, ExcludedCollateralItem{
 				Name:        p.Name,
 				AccountName: p.AccountName,

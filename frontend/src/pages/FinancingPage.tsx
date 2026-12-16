@@ -19,6 +19,7 @@ import {
   apiFetch,
   dec,
   useCreditCollateral,
+  useCreditFacilities,
   useCreditHistory,
   useCreditRisk,
   useDeleteStressScenario,
@@ -66,15 +67,31 @@ function limitingLabel(factor: string): string {
   }
 }
 
-export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
+export function FinancingPage({
+  scope: _scope,
+  facilityId,
+  onFacilityChange,
+}: {
+  scope: PortfolioScope;
+  facilityId?: string;
+  onFacilityChange?: (id?: string) => void;
+}) {
   const { resolved } = useTheme();
   const { asOf, ready } = useValuationDate();
   const isDark = resolved === 'dark';
 
+  const facilitiesQ = useCreditFacilities(ready);
+  const flatexFacilities = useMemo(
+    () => (facilitiesQ.data?.items ?? []).filter((f) => f.provider === 'FLATEX'),
+    [facilitiesQ.data],
+  );
+  const needsFacilitySelection = flatexFacilities.length > 1 && !facilityId;
+  const canLoadFacility = ready && !needsFacilitySelection;
+
   const historyFrom = useMemo(() => computeRangeStart(asOf, '1J'), [asOf]);
-  const riskQ = useCreditRisk(asOf, ready);
-  const colQ = useCreditCollateral(asOf, ready);
-  const histQ = useCreditHistory(historyFrom, asOf, ready);
+  const riskQ = useCreditRisk(asOf, canLoadFacility, facilityId);
+  const colQ = useCreditCollateral(asOf, canLoadFacility, facilityId);
+  const histQ = useCreditHistory(historyFrom, asOf, canLoadFacility, facilityId);
   const scenQ = useStressScenarios();
   const saveScenMut = useSaveStressScenario();
   const delScenMut = useDeleteStressScenario();
@@ -110,8 +127,11 @@ export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
   const [tradeFee, setTradeFee] = useState('5.90');
   const [tradeFunding, setTradeFunding] = useState<'CREDIT' | 'CASH'>('CREDIT');
 
+  const effectiveFacilityId = facilityId || riskQ.data?.facilityId || undefined;
+
   const stressReq: StressRequestDTO = useMemo(() => {
     const req: StressRequestDTO = {
+      facilityId: effectiveFacilityId,
       asOf,
       scenarioName: activePresetName,
       globalDropPct: globalDrop.toFixed(2),
@@ -138,14 +158,19 @@ export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
     }
     if (Object.keys(cleanInstFactors).length > 0) req.instrumentLendingFactorsPct = cleanInstFactors;
     return req;
-  }, [asOf, activePresetName, globalDrop, useClassDrops, equityDrop, etfDrop, etcDrop, lendingReduction, creditDelta, rateDelta, instDrops, instFactors]);
+  }, [effectiveFacilityId, asOf, activePresetName, globalDrop, useClassDrops, equityDrop, etfDrop, etcDrop, lendingReduction, creditDelta, rateDelta, instDrops, instFactors]);
 
   const stressQ = useRunStressTest(stressReq, !!riskQ.data);
 
-  // Default trade instrument selection once collateral positions load
+  // Default trade instrument selection once collateral positions load (and reset if switching facility)
   useEffect(() => {
-    if (!tradeInstId && colQ.data?.eligiblePositions.length) {
-      setTradeInstId(colQ.data.eligiblePositions[0].instrumentId);
+    const eligible = colQ.data?.eligiblePositions ?? [];
+    if (eligible.length === 0) {
+      if (tradeInstId) setTradeInstId('');
+      return;
+    }
+    if (!tradeInstId || !eligible.some((p) => p.instrumentId === tradeInstId)) {
+      setTradeInstId(eligible[0].instrumentId);
     }
   }, [tradeInstId, colQ.data]);
 
@@ -161,7 +186,7 @@ export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
             const res = await apiFetch<StressResponseDTO>('/api/v1/credit/stress', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ ...sc.config, asOf, scenarioName: sc.name }),
+              body: JSON.stringify({ ...sc.config, facilityId: effectiveFacilityId, asOf, scenarioName: sc.name }),
             });
             return [sc.id, res] as const;
           } catch {
@@ -179,7 +204,7 @@ export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
     return () => {
       cancelled = true;
     };
-  }, [scenarios, asOf, ready, riskQ.data]);
+  }, [scenarios, effectiveFacilityId, asOf, ready, riskQ.data]);
 
   const applyScenarioConfig = (name: string, cfg: StressRequestDTO) => {
     setActivePresetName(name);
@@ -223,6 +248,7 @@ export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
     e.preventDefault();
     if (!tradeInstId) return;
     await tradeMut.mutateAsync({
+      facilityId: effectiveFacilityId,
       asOf,
       side: tradeSide,
       instrumentId: tradeInstId,
@@ -305,8 +331,79 @@ export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
     };
   }, [histQ.data, isDark]);
 
+  const isAmbiguousError =
+    needsFacilitySelection ||
+    (riskQ.isError &&
+      riskQ.error instanceof ApiProblemError &&
+      (riskQ.error.status === 409 || riskQ.error.code === 'AMBIGUOUS_CREDIT_FACILITY')) ||
+    (colQ.isError &&
+      colQ.error instanceof ApiProblemError &&
+      (colQ.error.status === 409 || colQ.error.code === 'AMBIGUOUS_CREDIT_FACILITY'));
+
+  if (isAmbiguousError) {
+    return (
+      <Panel className="p-6">
+        <div className="flex items-start gap-3">
+          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[var(--op-warning)]" aria-hidden="true" />
+          <div className="w-full space-y-3">
+            <div className="space-y-1">
+              <h1 className="text-[18px] font-bold">Kreditfazilität eindeutig auswählen</h1>
+              <p className="text-[13px] text-[var(--op-muted)]">
+                Es sind mehrere Flatex-Kreditfazilitäten konfiguriert ({flatexFacilities.length || 'mehrere'}). Um keine Fazilitäten zu vermischen oder irreführende Gesamtwerte anzuzeigen, wählen Sie bitte eine Fazilität für Risk Center, Beleihungswerte und Stresssimulation aus.
+              </p>
+            </div>
+            {flatexFacilities.length > 0 && (
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                {flatexFacilities.map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => onFacilityChange?.(f.id)}
+                    className="flex flex-col items-start rounded-[8px] border border-[var(--op-divider)] bg-[var(--op-surface-subtle)] p-3.5 text-left transition-colors hover:border-[var(--op-accent)] hover:bg-[var(--op-accent-soft)]/30"
+                  >
+                    <span className="text-[14px] font-semibold text-[var(--op-text)]">{f.name}</span>
+                    <span className="mt-1 text-[12px] text-[var(--op-muted)] tabular-nums">
+                      Kreditlimit: {formatEUR(dec(f.creditLimit))} · {f.collateralAccountIds.length} Sicherheitenkonto/-konten
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </Panel>
+    );
+  }
+
   if (riskQ.isError) {
     if (riskQ.error instanceof ApiProblemError && riskQ.error.status === 404) {
+      if (facilityId && flatexFacilities.length > 0) {
+        return (
+          <Panel className="p-6">
+            <div className="flex items-start gap-3">
+              <Info className="mt-0.5 h-5 w-5 shrink-0 text-[var(--op-accent)]" aria-hidden="true" />
+              <div className="space-y-2.5">
+                <h1 className="text-[18px] font-bold">Ausgewählte Kreditfazilität nicht gefunden</h1>
+                <p className="text-[13px] text-[var(--op-muted)]">
+                  Die angegebene Fazilitäts-ID ist nicht mehr vorhanden. Wählen Sie eine der verfügbaren Flatex-Kreditfazilitäten aus.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {flatexFacilities.map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => onFacilityChange?.(f.id)}
+                      className="rounded-[6px] border border-[var(--op-divider)] bg-[var(--op-surface-subtle)] px-3 py-1.5 text-[12.5px] font-medium hover:border-[var(--op-accent)]"
+                    >
+                      {f.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </Panel>
+        );
+      }
       return (
         <Panel className="p-6">
           <div className="flex items-start gap-3">
@@ -383,6 +480,26 @@ export function FinancingPage({ scope: _scope }: { scope: PortfolioScope }) {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {flatexFacilities.length > 1 && onFacilityChange && (
+            <div className="flex items-center gap-1.5">
+              <label htmlFor="financing-facility-select" className="text-[12px] font-medium text-[var(--op-muted)]">
+                Fazilität:
+              </label>
+              <select
+                id="financing-facility-select"
+                aria-label="Kreditfazilität wechseln"
+                value={effectiveFacilityId ?? ''}
+                onChange={(e) => onFacilityChange(e.target.value || undefined)}
+                className="rounded-[6px] border border-[var(--op-divider)] bg-[var(--op-surface)] px-2.5 py-1 text-[12.5px] font-medium text-[var(--op-text)]"
+              >
+                {flatexFacilities.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.name} ({formatEUR(dec(f.creditLimit))})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <StatusBadge variant="accent">Server-Berechnung (apd/v3)</StatusBadge>
           <StatusBadge variant="positive">0,00 € Coinbase-Sicherheit</StatusBadge>
           {risk.unconfirmedRuleNotices.length > 0 && (

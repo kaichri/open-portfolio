@@ -15,6 +15,7 @@ import type { EChartsCoreOption } from 'echarts/core';
 import {
   dec,
   useAllocation,
+  useCreditFacilities,
   usePerformance,
   usePositions,
   useSummary,
@@ -30,7 +31,15 @@ import { EChartBox } from '@/components/charts/EChartBox';
 
 const RANGES: TimeRange[] = ['1M', '3M', 'YTD', '1J', 'MAX'];
 
-export function OverviewPage({ scope }: { scope: PortfolioScope }) {
+export function OverviewPage({
+  scope,
+  facilityId,
+  onFacilityChange,
+}: {
+  scope: PortfolioScope;
+  facilityId?: string;
+  onFacilityChange?: (id?: string) => void;
+}) {
   const { resolved } = useTheme();
   const { asOf, ready } = useValuationDate();
   const [range, setRange] = useState<TimeRange>('1J');
@@ -39,10 +48,15 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
   const [perfTab, setPerfTab] = useState<'twr' | 'drawdown'>('twr');
   const [showTableAlt, setShowTableAlt] = useState(false);
 
-  const summaryQ = useSummary(scope, asOf, ready);
+  const summaryQ = useSummary(scope, asOf, ready, facilityId);
+  const facilitiesQ = useCreditFacilities(ready);
   const perfQ = usePerformance(scope, range, asOf, ready);
   const allocQ = useAllocation(scope, asOf, ready);
   const posQ = usePositions(scope, asOf, ready);
+  const flatexFacilities = useMemo(
+    () => (facilitiesQ.data?.items ?? []).filter((f) => f.provider === 'FLATEX'),
+    [facilitiesQ.data],
+  );
 
   const isDark = resolved === 'dark';
   const axisLabelColor = isDark ? '#A7B7C9' : '#4F6075';
@@ -358,6 +372,26 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
 
             {summary.credit.creditIncluded ? (
               <>
+                {flatexFacilities.length > 1 && onFacilityChange && (
+                  <div className="mt-2.5">
+                    <label htmlFor="overview-facility-select" className="sr-only">
+                      Kreditfazilität wählen
+                    </label>
+                    <select
+                      id="overview-facility-select"
+                      aria-label="Kreditfazilität wählen"
+                      value={summary.credit.facilityId ?? facilityId ?? ''}
+                      onChange={(e) => onFacilityChange(e.target.value || undefined)}
+                      className="w-full rounded-[6px] border border-[var(--op-divider)] bg-[var(--op-surface-subtle)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--op-text)]"
+                    >
+                      {flatexFacilities.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name} · Limit {formatEUR(dec(f.creditLimit))}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
                 <div className="mt-3 flex items-baseline justify-between gap-2">
                   <div>
                     <div className="text-[12px] text-[var(--op-muted)]">Verfügbarer Puffer</div>
@@ -394,8 +428,8 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
                     <dd className="font-medium tabular-nums">{formatEUR(dec(summary.credit.creditLimitEur))}</dd>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <dt className="text-[var(--op-muted)]">Beleihung</dt>
-                    <dd className="font-medium tabular-nums">60,00 %</dd>
+                    <dt className="text-[var(--op-muted)]">Beleihungswert</dt>
+                    <dd className="font-medium tabular-nums">{formatEUR(dec(summary.credit.eligibleCollateralEur))}</dd>
                   </div>
                 </dl>
 
@@ -404,6 +438,40 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
                   <span>Coinbase-Assets &amp; -Cash strikt aus Sicherheiten ausgeschlossen.</span>
                 </div>
               </>
+            ) : summary.credit.ambiguousFacility || summary.credit.creditStatus === 'AMBIGUOUS_CREDIT_FACILITY' ? (
+              <div className="mt-4 space-y-2.5 rounded-[6px] border border-[var(--op-warning)]/35 bg-[var(--op-warning-soft)] p-3 text-[12.5px]">
+                <div className="flex items-start gap-2 text-[var(--op-warning)]">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>
+                    Es bestehen <strong>{summary.credit.facilityCount ?? flatexFacilities.length} Flatex-Kreditfazilitäten</strong>. Um irreführende Gesamtwerte zu vermeiden, wird keine Fazilität stillschweigend vorausgewählt.
+                  </span>
+                </div>
+                {flatexFacilities.length > 0 && onFacilityChange && (
+                  <div>
+                    <label htmlFor="overview-facility-pick" className="mb-1 block text-[11.5px] font-medium text-[var(--op-text)]">
+                      Kreditfazilität eindeutig auswählen
+                    </label>
+                    <select
+                      id="overview-facility-pick"
+                      aria-label="Kreditfazilität eindeutig auswählen"
+                      value=""
+                      onChange={(e) => onFacilityChange(e.target.value || undefined)}
+                      className="w-full rounded-[6px] border border-[var(--op-divider)] bg-[var(--op-surface)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--op-text)]"
+                    >
+                      <option value="">Bitte Fazilität wählen…</option>
+                      {flatexFacilities.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name} · Limit {formatEUR(dec(f.creditLimit))}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+            ) : summary.credit.creditStatus === 'NO_FACILITY' ? (
+              <div className="mt-4 rounded-[6px] bg-[var(--op-surface-subtle)] p-3 text-[12.5px] text-[var(--op-muted)]">
+                Es ist noch keine Flatex-Kreditfazilität konfiguriert. Sobald eine Fazilität angelegt ist, erscheinen hier Rahmen, Beleihungswert und Puffer.
+              </div>
             ) : (
               <div className="mt-4 rounded-[6px] bg-[var(--op-surface-subtle)] p-3 text-[12.5px] text-[var(--op-muted)]">
                 {scope === 'coinbase' ? (
@@ -422,7 +490,7 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
           <div className="border-t border-[var(--op-divider)] px-4 py-2.5 sm:px-5">
             <Link
               to="/financing"
-              search={(prev) => ({ ...prev, scope })}
+              search={(prev) => ({ ...prev, scope, facilityId: summary.credit.facilityId ?? facilityId })}
               className="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--op-accent)] hover:underline"
             >
               Risk Center &amp; Stresssimulation öffnen
@@ -614,6 +682,11 @@ export function OverviewPage({ scope }: { scope: PortfolioScope }) {
           {perfQ.data && (perfQ.data.reasonCode || perfQ.data.izfReasonCode) && perfQ.data.status !== 'COMPUTED' && (
             <div className="border-t border-[var(--op-divider)] px-4 py-2 text-[11.5px] text-[var(--op-muted)] sm:px-5">
               Hinweis: Periodenkennzahlen wegen unvollständiger Kurs-/FX-Abdeckung ausgesetzt ({perfQ.data.reasonCode ?? perfQ.data.izfReasonCode}).
+            </div>
+          )}
+          {perfQ.data && perfQ.data.status === 'COMPUTED' && perfQ.data.izfStatus !== 'COMPUTED' && perfQ.data.izfReasonCode && (
+            <div className="border-t border-[var(--op-divider)] px-4 py-2 text-[11.5px] text-[var(--op-muted)] sm:px-5">
+              Hinweis IZF: Keine eindeutige interne Zinsfuß-Lösung für diesen Zahlungsstrom ({perfQ.data.izfStatus} · {perfQ.data.izfReasonCode}); TWR bleibt als primäre Renditekennzahl gültig.
             </div>
           )}
         </Panel>

@@ -58,12 +58,30 @@ export interface CreditSummaryDTO {
   previewOnly: boolean;
   ruleVersion: string;
   creditIncluded: boolean;
+  creditStatus?: string;
+  ambiguousFacility?: boolean;
+  facilityCount?: number;
+  facilityId?: string;
   creditLimitEur: string;
   creditUsedEur: string;
   eligibleCollateralEur: string;
   availableCoverageEur: string;
   creditHeadroomEur: string;
   creditUtilizationPct: string;
+}
+
+export interface CreditFacilityDTO {
+  id: string;
+  name: string;
+  creditAccountId: string;
+  provider: string;
+  contractCurrency: string;
+  creditLimit: string;
+  ruleVersion: string;
+  collateralAccountIds: string[];
+  version: number;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface SummaryDTO {
@@ -345,13 +363,25 @@ export interface AccountDTO {
   collateralEligible: boolean;
 }
 
-export function useSummary(scope: PortfolioScope, asOf?: string, enabled = true) {
+export function useSummary(scope: PortfolioScope, asOf?: string, enabled = true, facilityId?: string) {
   const effectiveAsOf = asOf ?? todayInViennaISO();
+  const fac = facilityId?.trim() || '';
   return useQuery({
-    queryKey: ['summary', scope, effectiveAsOf],
+    queryKey: ['summary', scope, effectiveAsOf, fac],
     enabled: enabled && Boolean(effectiveAsOf),
-    queryFn: () =>
-      apiFetch<SummaryDTO>(`/api/v1/summary?scope=${encodeURIComponent(scope)}&asOf=${encodeURIComponent(effectiveAsOf)}`),
+    queryFn: () => {
+      const qs = new URLSearchParams({ scope, asOf: effectiveAsOf });
+      if (fac) qs.set('facilityId', fac);
+      return apiFetch<SummaryDTO>(`/api/v1/summary?${qs.toString()}`);
+    },
+  });
+}
+
+export function useCreditFacilities(enabled = true) {
+  return useQuery({
+    queryKey: ['credit-facilities'],
+    enabled,
+    queryFn: () => apiFetch<{ items: CreditFacilityDTO[] }>('/api/v1/credit-facilities'),
   });
 }
 
@@ -449,15 +479,17 @@ export function useIncome(scope: PortfolioScope, asOf?: string, enabled = true) 
   });
 }
 
-export function useCredit(scope: PortfolioScope, asOf?: string, enabled = true) {
+export function useCredit(scope: PortfolioScope, asOf?: string, enabled = true, facilityId?: string) {
   const effectiveAsOf = asOf ?? todayInViennaISO();
+  const fac = facilityId?.trim() || '';
   return useQuery({
-    queryKey: ['credit', scope, effectiveAsOf],
+    queryKey: ['credit', scope, effectiveAsOf, fac],
     enabled: enabled && Boolean(effectiveAsOf),
-    queryFn: () =>
-      apiFetch<CreditDetailDTO>(
-        `/api/v1/credit?scope=${encodeURIComponent(scope)}&asOf=${encodeURIComponent(effectiveAsOf)}`,
-      ),
+    queryFn: () => {
+      const qs = new URLSearchParams({ scope, asOf: effectiveAsOf });
+      if (fac) qs.set('facilityId', fac);
+      return apiFetch<CreditDetailDTO>(`/api/v1/credit?${qs.toString()}`);
+    },
   });
 }
 
@@ -872,6 +904,7 @@ export interface CreditRiskResponseDTO {
 }
 
 export interface StressRequestDTO {
+  facilityId?: string;
   asOf?: string;
   scenarioName?: string;
   globalDropPct?: string;
@@ -935,6 +968,7 @@ export interface StressResponseDTO {
 }
 
 export interface TradeSimulationRequestDTO {
+  facilityId?: string;
   asOf?: string;
   side: 'BUY' | 'SELL';
   instrumentId: string;
@@ -1003,35 +1037,46 @@ export interface SavedStressScenarioDTO {
   updatedAt: string;
 }
 
-export function useCreditRisk(asOf?: string, enabled = true) {
+export function useCreditRisk(asOf?: string, enabled = true, facilityId?: string) {
   const effectiveAsOf = asOf ?? todayInViennaISO();
+  const fac = facilityId?.trim() || '';
   return useQuery({
-    queryKey: ['credit-risk', effectiveAsOf],
+    queryKey: ['credit-risk', effectiveAsOf, fac],
     enabled: enabled && Boolean(effectiveAsOf),
-    queryFn: () => apiFetch<CreditRiskResponseDTO>(`/api/v1/credit/risk?asOf=${encodeURIComponent(effectiveAsOf)}`),
+    queryFn: () => {
+      const qs = new URLSearchParams({ asOf: effectiveAsOf });
+      if (fac) qs.set('facilityId', fac);
+      return apiFetch<CreditRiskResponseDTO>(`/api/v1/credit/risk?${qs.toString()}`);
+    },
   });
 }
 
-export function useCreditCollateral(asOf?: string, enabled = true) {
+export function useCreditCollateral(asOf?: string, enabled = true, facilityId?: string) {
   const effectiveAsOf = asOf ?? todayInViennaISO();
+  const fac = facilityId?.trim() || '';
   return useQuery({
-    queryKey: ['credit-collateral', effectiveAsOf],
+    queryKey: ['credit-collateral', effectiveAsOf, fac],
     enabled: enabled && Boolean(effectiveAsOf),
-    queryFn: () =>
-      apiFetch<CollateralResponseDTO>(`/api/v1/credit/collateral?asOf=${encodeURIComponent(effectiveAsOf)}`),
+    queryFn: () => {
+      const qs = new URLSearchParams({ asOf: effectiveAsOf });
+      if (fac) qs.set('facilityId', fac);
+      return apiFetch<CollateralResponseDTO>(`/api/v1/credit/collateral?${qs.toString()}`);
+    },
   });
 }
 
-export function useCreditHistory(from?: string, to?: string, enabled = true) {
+export function useCreditHistory(from?: string, to?: string, enabled = true, facilityId?: string) {
   const effectiveTo = to ?? todayInViennaISO();
   const effectiveFrom = from ?? computeRangeStart(effectiveTo, '1J');
+  const fac = facilityId?.trim() || '';
   return useQuery({
-    queryKey: ['credit-history', effectiveFrom, effectiveTo],
+    queryKey: ['credit-history', effectiveFrom, effectiveTo, fac],
     enabled: enabled && Boolean(effectiveTo),
-    queryFn: () =>
-      apiFetch<CreditHistoryResponseDTO>(
-        `/api/v1/credit/history?from=${encodeURIComponent(effectiveFrom)}&to=${encodeURIComponent(effectiveTo)}`,
-      ),
+    queryFn: () => {
+      const qs = new URLSearchParams({ from: effectiveFrom, to: effectiveTo });
+      if (fac) qs.set('facilityId', fac);
+      return apiFetch<CreditHistoryResponseDTO>(`/api/v1/credit/history?${qs.toString()}`);
+    },
   });
 }
 

@@ -922,6 +922,65 @@ func (s *Service) GetCreditFacility(ctx context.Context, id string) (CreditFacil
 	return cf, rows.Err()
 }
 
+// ListCreditFacilities returns all configured credit facilities in deterministic order,
+// including each facility's assigned collateral account IDs.
+func (s *Service) ListCreditFacilities(ctx context.Context) ([]CreditFacility, error) {
+	rows, err := s.store.ReadDB().QueryContext(ctx, `
+		SELECT id, name, credit_account_id, provider, contract_currency, credit_limit, rule_version, version, created_at, updated_at
+		FROM credit_facilities
+		ORDER BY created_at ASC, id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	facilities := []CreditFacility{}
+	for rows.Next() {
+		var cf CreditFacility
+		if err := rows.Scan(&cf.ID, &cf.Name, &cf.CreditAccountID, &cf.Provider, &cf.ContractCurrency, &cf.CreditLimit, &cf.RuleVersion, &cf.Version, &cf.CreatedAt, &cf.UpdatedAt); err != nil {
+			return nil, err
+		}
+		cf.CollateralAccountIDs = []string{}
+		facilities = append(facilities, cf)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if len(facilities) == 0 {
+		return facilities, nil
+	}
+
+	colRows, err := s.store.ReadDB().QueryContext(ctx, `
+		SELECT facility_id, account_id
+		FROM credit_facility_collateral_accounts
+		ORDER BY facility_id ASC, account_id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer colRows.Close()
+
+	colByFac := make(map[string][]string, len(facilities))
+	for colRows.Next() {
+		var fid, aid string
+		if err := colRows.Scan(&fid, &aid); err != nil {
+			return nil, err
+		}
+		colByFac[fid] = append(colByFac[fid], aid)
+	}
+	if err := colRows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range facilities {
+		if ids, ok := colByFac[facilities[i].ID]; ok {
+			facilities[i].CollateralAccountIDs = ids
+		}
+	}
+	return facilities, nil
+}
+
 type rowScanner interface {
 	Scan(dest ...any) error
 }

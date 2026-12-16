@@ -24,6 +24,7 @@ interface GlobalSearch {
   scope: PortfolioScope;
   assetClass?: string;
   asOf?: string;
+  facilityId?: string;
 }
 
 function validateScope(raw: unknown): PortfolioScope {
@@ -39,6 +40,7 @@ const rootRoute = createRootRoute({
     scope: validateScope(search.scope),
     assetClass: typeof search.assetClass === 'string' ? search.assetClass : undefined,
     asOf: isValidISODate(search.asOf) ? search.asOf : undefined,
+    facilityId: typeof search.facilityId === 'string' && search.facilityId.trim() !== '' ? search.facilityId.trim() : undefined,
   }),
   component: RootLayout,
 });
@@ -80,8 +82,15 @@ const overviewRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/overview',
   component: function OverviewRouteComponent() {
-    const { scope } = useSearch({ from: rootRoute.id });
-    return <OverviewPage scope={scope} />;
+    const { scope, facilityId } = useSearch({ from: rootRoute.id });
+    const navigate = useNavigate();
+    const onFacilityChange = (next?: string) => {
+      void navigate({
+        to: '.',
+        search: (prev) => ({ ...prev, facilityId: next || undefined }),
+      });
+    };
+    return <OverviewPage scope={scope} facilityId={facilityId} onFacilityChange={onFacilityChange} />;
   },
 });
 
@@ -153,8 +162,15 @@ const financingRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/financing',
   component: function FinancingRouteComponent() {
-    const { scope } = useSearch({ from: rootRoute.id });
-    return <FinancingPage scope={scope} />;
+    const { scope, facilityId } = useSearch({ from: rootRoute.id });
+    const navigate = useNavigate();
+    const onFacilityChange = (next?: string) => {
+      void navigate({
+        to: '.',
+        search: (prev) => ({ ...prev, facilityId: next || undefined }),
+      });
+    };
+    return <FinancingPage scope={scope} facilityId={facilityId} onFacilityChange={onFacilityChange} />;
   },
 });
 

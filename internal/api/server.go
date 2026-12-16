@@ -161,6 +161,7 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 	registerAPI(http.MethodGet, "/api/v1/accounts/{id}/balance", s.handleAccountBalance)
 	registerAPI(http.MethodGet, "/api/v1/instruments", s.handleListInstruments)
 	registerAPI(http.MethodPost, "/api/v1/instruments", s.handleCreateInstrument)
+	registerAPI(http.MethodGet, "/api/v1/credit-facilities", s.handleListCreditFacilities)
 	registerAPI(http.MethodPost, "/api/v1/credit-facilities", s.handleCreateCreditFacility)
 	registerAPI(http.MethodGet, "/api/v1/credit-facilities/{id}", s.handleGetCreditFacility)
 	registerAPI(http.MethodPost, "/api/v1/credit-facilities/{id}/collateral-accounts", s.handleAssignCollateral)
@@ -500,6 +501,15 @@ func (s *Server) handleCreateInstrument(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusCreated, inst)
+}
+
+func (s *Server) handleListCreditFacilities(w http.ResponseWriter, r *http.Request) {
+	items, err := s.accounts.ListCreditFacilities(r.Context())
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (s *Server) handleCreateCreditFacility(w http.ResponseWriter, r *http.Request) {

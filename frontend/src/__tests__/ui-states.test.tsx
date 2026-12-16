@@ -88,7 +88,7 @@ test('K35/K36: FinancingPage renders clear empty-DB guidance on 404 NO_CREDIT_FA
   const asOf = todayInViennaISO();
   await qc
     .fetchQuery({
-      queryKey: ['credit-risk', asOf],
+      queryKey: ['credit-risk', asOf, ''],
       queryFn: async () => {
         throw new ApiProblemError(404, 'NO_CREDIT_FACILITY', 'no credit facility configured');
       },
@@ -105,4 +105,103 @@ test('K35/K36: FinancingPage renders clear empty-DB guidance on 404 NO_CREDIT_FA
   assert.match(html, /Noch keine Kreditfazilität konfiguriert/);
   assert.match(html, /IN-04/);
   assert.doesNotMatch(html, /60,00 %/);
+});
+
+test('N-11: FinancingPage renders explicit facility selection (not generic error) when multiple facilities exist or 409 AMBIGUOUS_CREDIT_FACILITY', async () => {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false, retryOnMount: false, staleTime: Infinity } },
+  });
+  const asOf = todayInViennaISO();
+  qc.setQueryData(['credit-facilities'], {
+    items: [
+      {
+        id: 'fac-a',
+        name: 'Flatex Kreditlinie A',
+        creditAccountId: 'cred-a',
+        provider: 'FLATEX',
+        contractCurrency: 'EUR',
+        creditLimit: '50000.00',
+        ruleVersion: 'SYNTHETIC_M1_V1',
+        collateralAccountIds: ['depot-a'],
+        version: 1,
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'fac-b',
+        name: 'Flatex Kreditlinie B',
+        creditAccountId: 'cred-b',
+        provider: 'FLATEX',
+        contractCurrency: 'EUR',
+        creditLimit: '25000.00',
+        ruleVersion: 'SYNTHETIC_M1_V1',
+        collateralAccountIds: ['depot-b'],
+        version: 1,
+        createdAt: '2026-01-02T00:00:00Z',
+        updatedAt: '2026-01-02T00:00:00Z',
+      },
+    ],
+  });
+  await qc
+    .fetchQuery({
+      queryKey: ['credit-risk', asOf, ''],
+      queryFn: async () => {
+        throw new ApiProblemError(409, 'AMBIGUOUS_CREDIT_FACILITY', '2 Flatex credit facilities exist');
+      },
+    })
+    .catch(() => {});
+
+  const html = renderToStaticMarkup(
+    <ThemeProvider>
+      <QueryClientProvider client={qc}>
+        <FinancingPage scope="all" />
+      </QueryClientProvider>
+    </ThemeProvider>,
+  );
+  assert.match(html, /Kreditfazilität eindeutig auswählen/);
+  assert.match(html, /Flatex Kreditlinie A/);
+  assert.match(html, /Flatex Kreditlinie B/);
+  assert.doesNotMatch(html, /Kredit- und Risikomodell konnte nicht geladen werden/);
+});
+
+test('N-11: FinancingPage renders unknown facilityId recovery with available facilities', async () => {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false, retryOnMount: false, staleTime: Infinity } },
+  });
+  const asOf = todayInViennaISO();
+  qc.setQueryData(['credit-facilities'], {
+    items: [
+      {
+        id: 'fac-a',
+        name: 'Flatex Kreditlinie A',
+        creditAccountId: 'cred-a',
+        provider: 'FLATEX',
+        contractCurrency: 'EUR',
+        creditLimit: '50000.00',
+        ruleVersion: 'SYNTHETIC_M1_V1',
+        collateralAccountIds: ['depot-a'],
+        version: 1,
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+    ],
+  });
+  await qc
+    .fetchQuery({
+      queryKey: ['credit-risk', asOf, 'fac-missing'],
+      queryFn: async () => {
+        throw new ApiProblemError(404, 'CREDIT_FACILITY_NOT_FOUND', 'specified Flatex credit facility not found');
+      },
+    })
+    .catch(() => {});
+
+  const html = renderToStaticMarkup(
+    <ThemeProvider>
+      <QueryClientProvider client={qc}>
+        <FinancingPage scope="all" facilityId="fac-missing" />
+      </QueryClientProvider>
+    </ThemeProvider>,
+  );
+  assert.match(html, /Ausgewählte Kreditfazilität nicht gefunden/);
+  assert.match(html, /Flatex Kreditlinie A/);
 });
