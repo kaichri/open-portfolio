@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode"
 
@@ -412,6 +413,9 @@ func ValidateConfigFilesInLayout(layout TargetLayout, configFiles []string) erro
 	cfgDir := layout.ConfigPath()
 	seenFolded := map[string]bool{}
 	for _, raw := range configFiles {
+		if err := validateRawPathSegments(raw, "configFile"); err != nil {
+			return err
+		}
 		absCfg, err := filepath.Abs(raw)
 		if err != nil {
 			return domain.ValidationError("INVALID_CONFIG_FILE", "cannot resolve config file path")
@@ -454,9 +458,13 @@ func canonicalizeExistingOrParentDir(dir string) (string, error) {
 // validateRawPathSegments checks all path segments after the volume root against Windows/POSIX
 // naming semantics (trailing dot/space, ADS colons, control chars, Windows device names) BEFORE
 // filepath.Abs / Win32 GetFullPathNameW (which otherwise silently strips trailing dots/spaces) (M-03).
+// Unsupported namespace/device/UNC spellings are rejected first, before any normalization (M-05).
 func validateRawPathSegments(rawPath, field string) error {
 	if strings.TrimSpace(rawPath) == "" {
 		return domain.ValidationError("INVALID_TARGET_PATH", fmt.Sprintf("%s is required", field))
+	}
+	if err := validateExternalPathForm(rawPath, field); err != nil {
+		return err
 	}
 	rawRest := strings.TrimPrefix(rawPath, filepath.VolumeName(rawPath))
 	for _, seg := range strings.FieldsFunc(rawRest, func(r rune) bool { return r == '/' || r == '\\' }) {
@@ -471,12 +479,59 @@ func validateRawPathSegments(rawPath, field string) error {
 	if err != nil {
 		return domain.ValidationError("INVALID_TARGET_PATH", fmt.Sprintf("cannot resolve %s", field))
 	}
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(abs)
+		if len(vol) != 2 || vol[1] != ':' || !isASCIIAlpha(vol[0]) || strings.HasPrefix(abs, `\\`) || strings.HasPrefix(abs, `\?\`) || strings.HasPrefix(abs, `\.\`) {
+			return domain.ValidationError("UNSUPPORTED_PATH_FORM",
+				fmt.Sprintf("%s must resolve to a regular local drive path", field))
+		}
+	}
+	if strings.HasPrefix(abs, "//") || strings.HasPrefix(abs, `\\`) {
+		return domain.ValidationError("UNSUPPORTED_PATH_FORM",
+			fmt.Sprintf("%s must not use a UNC or namespace path form", field))
+	}
 	vol := filepath.VolumeName(abs)
 	rest := strings.TrimPrefix(abs, vol)
 	parts := strings.FieldsFunc(rest, func(r rune) bool { return r == '/' || r == '\\' })
 	for _, seg := range parts {
 		if err := validatePathSegmentCommon(seg, field); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func isPathSeparatorChar(c byte) bool {
+	return c == '/' || c == '\\'
+}
+
+func isASCIIAlpha(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// validateExternalPathForm is the single public-boundary policy for external path inputs (CLI, HTTP,
+// direct Go API). Supported are regular local absolute paths (and relative paths resolved against the
+// process working directory). Multi-separator UNC/namespace/device spellings (\\?\, \\.\, //?/, //./,
+// \\server\share, //server/share, \\?\UNC\..., \??\, mixed-slash variants) and Windows drive-relative
+// paths (C:foo) are rejected BEFORE filepath.Abs/filepath.Clean can normalize or strip them (M-05).
+func validateExternalPathForm(rawPath, field string) error {
+	s := strings.TrimSpace(rawPath)
+	if strings.ContainsRune(s, 0) {
+		return domain.ValidationError("INVALID_TARGET_PATH", fmt.Sprintf("%s contains NUL character", field))
+	}
+	norm := strings.ReplaceAll(s, "/", `\`)
+	if strings.HasPrefix(norm, `\\`) {
+		return domain.ValidationError("UNSUPPORTED_PATH_FORM",
+			fmt.Sprintf("%s must not use UNC, extended-length, or device namespace paths", field))
+	}
+	if runtime.GOOS == "windows" {
+		if strings.HasPrefix(norm, `\?\`) || strings.HasPrefix(norm, `\.\`) || strings.HasPrefix(norm, `\??\`) {
+			return domain.ValidationError("UNSUPPORTED_PATH_FORM",
+				fmt.Sprintf("%s must not use Windows namespace or device paths", field))
+		}
+		if len(s) >= 2 && isASCIIAlpha(s[0]) && s[1] == ':' && (len(s) == 2 || !isPathSeparatorChar(s[2])) {
+			return domain.ValidationError("UNSUPPORTED_PATH_FORM",
+				fmt.Sprintf("%s must not be a drive-relative Windows path", field))
 		}
 	}
 	return nil
@@ -666,88 +721,50 @@ func ValidateBackupDirForLayout(layout TargetLayout, rawBackupDir string) (canon
 	return canonBk, "", nil
 }
 
-// validateBackupDirForCreate enforces the same unified backup-root path, ancestor-link, reserved-prefix,
-// and non-overlap invariants for direct CreateBackup calls before any directory creation (M-03, M-04).
-func validateBackupDirForCreate(rawBackupDir, dbPath, receiptsDir string, configFiles []string) (string, error) {
-	if strings.TrimSpace(rawBackupDir) == "" {
-		return "", domain.ValidationError("BACKUP_DIR_NOT_CONFIGURED", "backup root directory is required")
-	}
-	canonBk, err := canonicalizeExistingOrParentDirWithCode(rawBackupDir, "UNSAFE_FILESYSTEM_ENTRY")
+// resolveLayoutForBackupCreate derives the effective TargetLayout for CreateBackup so the central
+// ValidateBackupDirForLayout policy (case-insensitive active names, config-dir containment, reserved
+// prefixes, ancestor links) applies uniformly to direct Go API and HTTP callers (L-22).
+func resolveLayoutForBackupCreate(dbPath, receiptsDir string, configFiles []string) (TargetLayout, error) {
+	layout, err := ResolveTargetLayout(dbPath, receiptsDir, "")
 	if err != nil {
-		return "", err
+		return TargetLayout{}, err
 	}
-	if strings.TrimSpace(dbPath) != "" {
-		if absDB, aErr := filepath.Abs(dbPath); aErr == nil {
-			dbDir := filepath.Dir(absDB)
-			dbFile := filepath.Base(absDB)
-			if canonDBDir, cErr := canonicalizeExistingOrParentDirWithCode(dbDir, "UNSAFE_TARGET_DIR"); cErr == nil {
-				if sameCanonicalDirPath(canonBk, canonDBDir) {
-					return "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT",
-						"backup root directory must not equal database directory")
-				}
-				if _, dbInsideBk := relPathIfInsideDir(canonDBDir, canonBk); dbInsideBk {
-					return "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT",
-						"backup root directory must not be an ancestor of database directory")
-				}
-				if rel, inside := relPathIfInsideDir(canonBk, canonDBDir); inside {
-					segs := strings.FieldsFunc(rel, func(r rune) bool { return r == '/' || r == '\\' })
-					for i, seg := range segs {
-						if err := validatePathSegmentCommon(seg, "backupDir"); err != nil {
-							return "", err
-						}
-						if i == 0 {
-							lower := strings.ToLower(seg)
-							if lower == strings.ToLower(dbFile) ||
-								lower == strings.ToLower(dbFile+"-wal") ||
-								lower == strings.ToLower(dbFile+"-shm") ||
-								lower == strings.ToLower(dbFile+"-journal") {
-								return "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT",
-									fmt.Sprintf("backup root directory overlaps database artifact %q", seg))
-							}
-							if IsReservedBackupSegment(seg) {
-								return "", domain.ValidationError("RESERVED_ARTIFACT_NAME",
-									fmt.Sprintf("backup root directory inside data directory uses reserved name or prefix %q", seg))
-							}
-						} else if strings.HasPrefix(seg, ".") || hasReservedInternalPrefix(seg) {
-							return "", domain.ValidationError("RESERVED_ARTIFACT_NAME",
-								fmt.Sprintf("backup root directory inside data directory uses reserved nested segment %q", seg))
-						}
-					}
-				}
-			}
+	cfgName := layout.ConfigDir
+	cfgDirSeen := false
+	for _, raw := range configFiles {
+		if err := validateRawPathSegments(raw, "configFile"); err != nil {
+			return TargetLayout{}, err
+		}
+		absCfg, err := filepath.Abs(raw)
+		if err != nil {
+			return TargetLayout{}, domain.ValidationError("INVALID_CONFIG_FILE", "cannot resolve config file path")
+		}
+		parentCanon, err := canonicalizeExistingOrParentDirWithCode(filepath.Dir(absCfg), "INVALID_CONFIG_FILE")
+		if err != nil {
+			return TargetLayout{}, err
+		}
+		if sameCanonicalDirPath(parentCanon, layout.TargetDir) {
+			// Legacy/direct config files at target root remain supported; file containment is checked separately.
+			continue
+		}
+		rel, inside := relPathIfInsideDir(parentCanon, layout.TargetDir)
+		if !inside || strings.ContainsAny(rel, `/\`) {
+			return TargetLayout{}, domain.ValidationError("EXTERNAL_CONFIG_PATH_UNSUPPORTED",
+				"config file must reside inside target directory or a direct child config directory")
+		}
+		if !cfgDirSeen {
+			cfgName = rel
+			cfgDirSeen = true
+		} else if !strings.EqualFold(cfgName, rel) {
+			return TargetLayout{}, domain.ValidationError("EXTERNAL_CONFIG_PATH_UNSUPPORTED",
+				"config files must reside in a single config directory")
 		}
 	}
-	if strings.TrimSpace(receiptsDir) != "" {
-		canonRec, rErr := canonicalizeExistingOrParentDirWithCode(receiptsDir, "UNSAFE_FILESYSTEM_ENTRY")
-		if rErr != nil {
-			return "", rErr
-		}
-		if sameCanonicalDirPath(canonBk, canonRec) {
-			return "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT", "backup root directory must not equal receipts directory")
-		}
-		if _, inside := relPathIfInsideDir(canonBk, canonRec); inside {
-			return "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT", "backup root directory must not be inside receipts directory")
-		}
-		if _, inside := relPathIfInsideDir(canonRec, canonBk); inside {
-			return "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT", "backup root directory must not contain receipts directory")
-		}
+	layout.ConfigDir = cfgName
+	if err := ValidateTargetLayoutNames(layout); err != nil {
+		return TargetLayout{}, err
 	}
-	for _, cfg := range configFiles {
-		absCfg, aErr := filepath.Abs(cfg)
-		if aErr != nil {
-			return "", domain.ValidationError("INVALID_CONFIG_FILE", "cannot resolve config file path")
-		}
-		if err := validatePathChainSafe(filepath.Dir(absCfg), true, "INVALID_CONFIG_FILE"); err != nil {
-			return "", err
-		}
-		if sameCanonicalDirPath(absCfg, canonBk) {
-			return "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT", "backup root directory overlaps config file")
-		}
-		if _, cfgInsideBk := relPathIfInsideDir(absCfg, canonBk); cfgInsideBk {
-			return "", domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT", "backup root directory must not contain active config files")
-		}
-	}
-	return canonBk, nil
+	return layout, nil
 }
 
 // ValidateScratchDir validates a scratch directory candidate against full ancestor reparse/symlink safety,

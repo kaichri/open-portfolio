@@ -378,6 +378,11 @@ try {
     #     so recover-restore verifies active DB cleanly, fails only to unlink 02-done.json -> exit 0 + cleanupPending=true,
     #     then after chmod 0700 retries cleanly -> exit 0 + cleanupPending=false + 0 TX residues!
     $txOpId = "0123456789abcdef0123456789abcdef"
+    $markerRaw = docker run --rm --user 10001:10001 -v "${dstVol}:/target" alpine:3.21 cat /target/.openportfolio.installation.json
+    if ($LASTEXITCODE -ne 0) { throw "read restored installation marker for Step 9f failed" }
+    $restoredMarker = ($markerRaw -join "`n") | ConvertFrom-Json
+    $targetInstallId = [string]$restoredMarker.installId
+    if ([string]::IsNullOrWhiteSpace($targetInstallId)) { throw "restored installation marker missing installId for Step 9f" }
     $doneObj = @{
         schemaVersion        = 3
         opId                 = $txOpId
@@ -389,7 +394,8 @@ try {
             receiptsDir = "receipts"
             configDir   = "config"
         }
-        prevInstallId        = ""
+        prevInstallId        = $targetInstallId
+        installId            = $targetInstallId
         expectActiveDb       = $true
         activeEvidence       = @{
             dbSha256            = $authRestJson.manifest.databaseSha256

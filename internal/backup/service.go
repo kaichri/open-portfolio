@@ -98,6 +98,9 @@ func ValidateBundleID(id string) error {
 
 // validateConfigFileForBackup enforces K13 secret exclusion and fail-closed config checks.
 func validateConfigFileForBackup(cfgPath string) error {
+	if err := validateRawPathSegments(cfgPath, "configFile"); err != nil {
+		return err
+	}
 	absCfg, err := filepath.Abs(cfgPath)
 	if err != nil {
 		return domain.ValidationError("INVALID_CONFIG_FILE", "cannot resolve config file path")
@@ -147,13 +150,25 @@ func CreateBackup(ctx context.Context, store *db.Store, opts Options) (Result, e
 	if store != nil {
 		dbPath = store.Path()
 	}
-	// B1 / M-03 / M-04: Validate BackupRootDir, ReceiptsDir, ConfigFiles, and ScratchDir BEFORE any MkdirAll or mutation!
-	canonBackupRoot, err := validateBackupDirForCreate(opts.BackupRootDir, dbPath, opts.ReceiptsDir, opts.ConfigFiles)
+	// B1 / M-03 / M-04 / M-05 / L-22: Validate backup root and all config paths through the central
+	// TargetLayout policy (incl. config-dir containment and case-insensitive active names) BEFORE any MkdirAll or mutation.
+	if strings.TrimSpace(dbPath) == "" {
+		return Result{}, domain.ValidationError("INVALID_TARGET_PATH", "backup store path is required")
+	}
+	layout, err := resolveLayoutForBackupCreate(dbPath, opts.ReceiptsDir, opts.ConfigFiles)
+	if err != nil {
+		return Result{}, err
+	}
+	canonBackupRoot, _, err := ValidateBackupDirForLayout(layout, opts.BackupRootDir)
 	if err != nil {
 		return Result{}, err
 	}
 	if strings.TrimSpace(opts.ScratchDir) != "" {
-		if _, sErr := ValidateScratchDir(opts.ScratchDir, opts.ReceiptsDir); sErr != nil {
+		forbidden := []string{layout.ReceiptsPath(), layout.ConfigPath()}
+		if strings.TrimSpace(opts.ReceiptsDir) != "" {
+			forbidden = append(forbidden, opts.ReceiptsDir)
+		}
+		if _, sErr := ValidateScratchDir(opts.ScratchDir, forbidden...); sErr != nil {
 			return Result{}, sErr
 		}
 	}
@@ -161,6 +176,21 @@ func CreateBackup(ctx context.Context, store *db.Store, opts Options) (Result, e
 	for _, cfg := range opts.ConfigFiles {
 		if err := validateConfigFileForBackup(cfg); err != nil {
 			return Result{}, err
+		}
+		absCfg, aErr := filepath.Abs(cfg)
+		if aErr != nil {
+			return Result{}, domain.ValidationError("INVALID_CONFIG_FILE", "cannot resolve config file path")
+		}
+		parentCanon, pErr := canonicalizeExistingOrParentDirWithCode(filepath.Dir(absCfg), "INVALID_CONFIG_FILE")
+		if pErr != nil {
+			return Result{}, pErr
+		}
+		canonCfg := filepath.Join(parentCanon, filepath.Base(absCfg))
+		if sameCanonicalDirPath(canonCfg, canonBackupRoot) {
+			return Result{}, domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT", "backup root directory overlaps config file")
+		}
+		if _, cfgInsideBk := relPathIfInsideDir(canonCfg, canonBackupRoot); cfgInsideBk {
+			return Result{}, domain.ValidationError("BACKUP_DIR_OVERLAPS_TARGET_LAYOUT", "backup root directory must not contain active config files")
 		}
 		folded := strings.ToLower(filepath.Base(cfg))
 		if seenCfgFolded[folded] {

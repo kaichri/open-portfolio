@@ -322,6 +322,9 @@ func VerifyBackupInRootWithOptions(ctx context.Context, backupRootDir, bundleID 
 	if err := ValidateBundleID(bundleID); err != nil {
 		return Manifest{}, err
 	}
+	if err := validateRawPathSegments(backupRootDir, "backupRootDir"); err != nil {
+		return Manifest{}, err
+	}
 	absRoot, err := filepath.Abs(backupRootDir)
 	if err != nil {
 		return Manifest{}, domain.ValidationError("BACKUP_INVALID", "backup root cannot be resolved")
@@ -378,6 +381,9 @@ type verifiedBundleDetails struct {
 func verifyBackupDetailed(ctx context.Context, backupDir string, opts VerifyOptions) (Manifest, verifiedBundleDetails, error) {
 	if strings.TrimSpace(backupDir) == "" {
 		return Manifest{}, verifiedBundleDetails{}, domain.ValidationError("BACKUP_INVALID", "backup directory is required")
+	}
+	if err := validateRawPathSegments(backupDir, "backupDir"); err != nil {
+		return Manifest{}, verifiedBundleDetails{}, err
 	}
 	absDir, err := filepath.Abs(backupDir)
 	if err != nil {

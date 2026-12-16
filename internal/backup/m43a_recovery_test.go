@@ -628,7 +628,7 @@ func TestM43a_T12_T26_T27_StartupGuardAndInstallMarker(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(dCfg, "config"), 0o750)
 	_ = os.MkdirAll(filepath.Join(dCfg, "receipts"), 0o750)
 	_ = os.MkdirAll(filepath.Join(dCfg, "backups", ".staging-123"), 0o750)
-	_ = os.MkdirAll(filepath.Join(dCfg, "backups", ".verify-scratch-456"), 0o750)
+	_ = os.MkdirAll(filepath.Join(dCfg, "backups", ".verify-scratch-0000000000000456"), 0o750)
 	_ = os.WriteFile(filepath.Join(dCfg, "config", "settings.json"), []byte(`{"ok":true}`), 0o640)
 	if err := runGuard(dCfg, ""); err != nil {
 		t.Fatalf("S1 config-only + staging/scratch prefixes should be allowed, got: %v", err)

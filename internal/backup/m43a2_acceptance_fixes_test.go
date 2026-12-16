@@ -698,9 +698,10 @@ func TestM43a2_L18_L19_L20_L21_RemainingFindings(t *testing.T) {
 
 		// Plant 3 pre-existing stale .verify-scratch-* residues simulating prior hard exits during DONE verification.
 		for i := 1; i <= 3; i++ {
-			staleDir := filepath.Join(dir, fmt.Sprintf("%sstale%02d", verifyScratchPrefix, i))
-			_ = os.MkdirAll(staleDir, 0o700)
-			_ = os.WriteFile(filepath.Join(staleDir, "leftover.db"), []byte("stale-scratch"), 0o600)
+			staleDir := filepath.Join(dir, fmt.Sprintf("%s%016x", verifyScratchPrefix, i))
+			verifyDir := filepath.Join(staleDir, fmt.Sprintf("verify-%016x", i))
+			_ = os.MkdirAll(verifyDir, 0o700)
+			_ = os.WriteFile(filepath.Join(verifyDir, "openportfolio.sqlite"), []byte("stale-scratch"), 0o600)
 		}
 
 		// Trigger an aborted recovery attempt (OnCopyFile fails mid-DONE-verify).

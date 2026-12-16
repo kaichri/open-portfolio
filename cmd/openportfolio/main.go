@@ -410,11 +410,12 @@ func runRecoverRestoreCLI(args []string) int {
 	receiptsDir := fs.String("receipts-dir", "receipts", "expected active receipts directory name inside targetDir")
 	configDir := fs.String("config-dir", "config", "expected active config directory name inside targetDir")
 	scratchDir := fs.String("scratch-dir", os.Getenv("OPENPORTFOLIO_VERIFY_SCRATCH_DIR"), "writable scratch directory for verification")
+	backupDir := fs.String("backup-dir", os.Getenv("OPENPORTFOLIO_BACKUP_DIR"), "configured backup root directory (protected from cleanup)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: openportfolio recover-restore [--legacy] [--repair-install-marker] [--db-file <name>] [--receipts-dir <name>] [--config-dir <name>] [--scratch-dir <dir>] <target-data-dir>")
+		fmt.Fprintln(os.Stderr, "usage: openportfolio recover-restore [--legacy] [--repair-install-marker] [--db-file <name>] [--receipts-dir <name>] [--config-dir <name>] [--scratch-dir <dir>] [--backup-dir <dir>] <target-data-dir>")
 		return 2
 	}
 	targetDir := fs.Arg(0)
@@ -429,7 +430,11 @@ func runRecoverRestoreCLI(args []string) int {
 	defer stop()
 
 	if *legacyMode {
-		report, err := backup.InspectLegacyRestoreArtifactsWithLayout(ctx, layout, true)
+		report, err := backup.InspectLegacyRestoreArtifactsWithOptions(ctx, backup.LegacyInspectionOptions{
+			Layout:         layout,
+			BackupDir:      *backupDir,
+			CleanSafeStage: true,
+		})
 		_ = json.NewEncoder(os.Stdout).Encode(report)
 		if err != nil {
 			slog.Error("legacy restore inspection requires manual recovery", "error", err.Error())
@@ -448,7 +453,11 @@ func runRecoverRestoreCLI(args []string) int {
 		return 0
 	}
 
-	res, err := backup.RecoverInterruptedRestoreWithLayout(ctx, layout, *scratchDir, nil)
+	res, err := backup.RecoverInterruptedRestoreWithOptions(ctx, backup.RecoveryOptions{
+		Layout:     layout,
+		BackupDir:  *backupDir,
+		ScratchDir: *scratchDir,
+	})
 	if err != nil {
 		slog.Error("restore recovery failed", "error", err.Error())
 		return 1

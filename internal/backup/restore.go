@@ -166,6 +166,22 @@ func RestoreFullDetailed(ctx context.Context, opts RestoreOptions) (RestoreResul
 	if err != nil {
 		return RestoreResult{}, err
 	}
+	// M-05/M-06: Validate external source and scratch path forms AND capture canonical source path
+	// BEFORE any target mutation, directory creation, or cleanup. The selected restore source is
+	// then protected against every cleanup candidate in Phase 0c.
+	canonSourceBundle, err := canonicalizeExistingOrParentDirWithCode(opts.BackupDir, "BACKUP_INVALID")
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	effectiveScratch := strings.TrimSpace(opts.ScratchDir)
+	if effectiveScratch == "" {
+		effectiveScratch = strings.TrimSpace(os.Getenv("OPENPORTFOLIO_VERIFY_SCRATCH_DIR"))
+	}
+	if effectiveScratch != "" {
+		if _, sErr := ValidateScratchDir(effectiveScratch, canonSourceBundle); sErr != nil {
+			return RestoreResult{}, sErr
+		}
+	}
 	canonDir, err := EnsureTargetDirSafe(layout.TargetDir)
 	if err != nil {
 		return RestoreResult{}, err
@@ -194,7 +210,28 @@ func RestoreFullDetailed(ctx context.Context, opts RestoreOptions) (RestoreResul
 		return RestoreResult{}, domain.ConflictError("LEGACY_RESTORE_ARTIFACTS_DETECTED",
 			"legacy restore artifacts exist in target directory; inspect with 'openportfolio recover-restore --legacy' before restoring")
 	}
-	// Clean non-authoritative .restore-prep-* and safe L0 .restore-stage-* dirs.
+	// M-06: Validate ALL cleanup candidates against the selected restore source and backup-bundle
+	// preservation invariant BEFORE deleting anything. The selected restore source can never be
+	// deleted here, even when positioned inside a reserved-prefix directory.
+	cleanupG := cleanupGuard{layout: layout, protectedPaths: []string{canonSourceBundle}, io: ioH}
+	if err := cleanupG.validateAll(targetRoot, layout.TargetDir, cleanupPrep, inv.prepDirs); err != nil {
+		return RestoreResult{}, err
+	}
+	if err := cleanupG.validateAll(targetRoot, layout.TargetDir, cleanupLegacyStage, inv.legacyStageDirs); err != nil {
+		return RestoreResult{}, err
+	}
+	for _, txName := range inv.txDirs {
+		txAbs := filepath.Join(layout.TargetDir, txName)
+		if sameCanonicalDirPath(canonSourceBundle, txAbs) {
+			return RestoreResult{}, domain.ConflictError("CLEANUP_ARTIFACT_PROTECTED",
+				"selected restore source equals an existing restore transaction directory (preserved fail-closed)")
+		}
+		if _, inside := relPathIfInsideDir(canonSourceBundle, txAbs); inside {
+			return RestoreResult{}, domain.ConflictError("CLEANUP_ARTIFACT_PROTECTED",
+				"selected restore source resides inside an existing restore transaction directory (preserved fail-closed)")
+		}
+	}
+	// Clean validated non-authoritative .restore-prep-* and safe L0 .restore-stage-* dirs.
 	for _, p := range inv.prepDirs {
 		_ = targetRoot.RemoveAll(p)
 	}
@@ -1036,6 +1073,15 @@ func isDirEmptyRoot(root *os.Root, relDir string) (bool, error) {
 	return len(names) == 0, nil
 }
 
+// RecoveryOptions carries the full validated layout, protected backup root, scratch, and hooks
+// for recovery. BackupDir empty selects the default <target>/backups root.
+type RecoveryOptions struct {
+	Layout     TargetLayout
+	BackupDir  string
+	ScratchDir string
+	Hooks      *RecoveryHooks
+}
+
 // RecoverInterruptedRestore recovers an interrupted restore on targetDir using DefaultTargetLayout.
 func RecoverInterruptedRestore(ctx context.Context, targetDir string) (string, error) {
 	layout, err := DefaultTargetLayout(targetDir)
@@ -1058,19 +1104,28 @@ func RecoverInterruptedRestoreWithHooks(ctx context.Context, targetDir string, h
 
 // RecoverInterruptedRestoreWithLayout acquires the OS lock and recovers any interrupted restore for layout.
 func RecoverInterruptedRestoreWithLayout(ctx context.Context, layout TargetLayout, scratchDir string, hooks *RecoveryHooks) (RecoveryResult, error) {
+	return RecoverInterruptedRestoreWithOptions(ctx, RecoveryOptions{Layout: layout, ScratchDir: scratchDir, Hooks: hooks})
+}
+
+// RecoverInterruptedRestoreWithOptions validates layout, backup root, and scratch paths completely
+// BEFORE locking or any cleanup, then recovers interrupted restores. M-05/M-06.
+func RecoverInterruptedRestoreWithOptions(ctx context.Context, opts RecoveryOptions) (RecoveryResult, error) {
 	// F4 / L-21a: Validate layout names and full TargetDir ancestor chain BEFORE any stat, lock, or cleanup!
-	var err error
-	layout, err = validateAndCanonicalizeLayout(layout)
+	layout, err := validateAndCanonicalizeLayout(opts.Layout)
 	if err != nil {
 		return RecoveryResult{}, err
 	}
-	if strings.TrimSpace(scratchDir) != "" {
-		if _, sErr := ValidateScratchDir(scratchDir, layout.ReceiptsPath(), layout.ConfigPath()); sErr != nil {
-			return RecoveryResult{}, sErr
-		}
+	canonBackup, _, err := ValidateBackupDirForLayout(layout, opts.BackupDir)
+	if err != nil {
+		return RecoveryResult{}, err
+	}
+	if err := validateRecoveryScratch(opts.ScratchDir, layout); err != nil {
+		return RecoveryResult{}, err
 	}
 	if _, err := os.Stat(layout.TargetDir); errors.Is(err, os.ErrNotExist) {
 		return RecoveryResult{Action: "NONE"}, nil
+	} else if err != nil {
+		return RecoveryResult{}, fmt.Errorf("stat target dir: %w", err)
 	}
 	lock, err := AcquireDataDirLockExisting(layout.TargetDir)
 	if err != nil {
@@ -1078,7 +1133,26 @@ func RecoverInterruptedRestoreWithLayout(ctx context.Context, layout TargetLayou
 	}
 	defer func() { _ = lock.Release() }()
 	layout.TargetDir = lock.CanonicalDir()
-	return RecoverInterruptedRestoreLockedWithLayout(ctx, lock, layout, scratchDir, hooks)
+	return RecoverInterruptedRestoreLockedWithOptions(ctx, lock, RecoveryOptions{
+		Layout:     layout,
+		BackupDir:  canonBackup,
+		ScratchDir: opts.ScratchDir,
+		Hooks:      opts.Hooks,
+	})
+}
+
+func validateRecoveryScratch(scratchDir string, layout TargetLayout) error {
+	if strings.TrimSpace(scratchDir) != "" {
+		if _, err := ValidateScratchDir(scratchDir, layout.ReceiptsPath(), layout.ConfigPath()); err != nil {
+			return err
+		}
+	}
+	if envScratch := strings.TrimSpace(os.Getenv("OPENPORTFOLIO_VERIFY_SCRATCH_DIR")); envScratch != "" {
+		if _, err := ValidateScratchDir(envScratch, layout.ReceiptsPath(), layout.ConfigPath()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // RecoverInterruptedRestoreLocked performs recovery using DefaultTargetLayout when caller holds lock.
@@ -1087,21 +1161,36 @@ func RecoverInterruptedRestoreLocked(ctx context.Context, targetDir string) (str
 	if err != nil {
 		return "", err
 	}
+	layout, err = validateAndCanonicalizeLayout(layout)
+	if err != nil {
+		return "", err
+	}
+	canonBackup, protectTop, err := ValidateBackupDirForLayout(layout, "")
+	if err != nil {
+		return "", err
+	}
 	root, err := os.OpenRoot(layout.TargetDir)
 	if err != nil {
 		return "", err
 	}
 	defer root.Close()
-	res, err := recoverRestoreLockedRoot(ctx, root, layout, "", "", nil)
+	res, err := recoverRestoreLockedRoot(ctx, root, layout, protectTop, canonBackup, "", nil)
 	return res.Action, err
 }
 
 // RecoverInterruptedRestoreLockedWithLayout performs recovery under caller's DataDirLock with explicit TargetLayout.
 func RecoverInterruptedRestoreLockedWithLayout(ctx context.Context, lock *DataDirLock, layout TargetLayout, scratchDir string, hooks *RecoveryHooks) (RecoveryResult, error) {
+	return RecoverInterruptedRestoreLockedWithOptions(ctx, lock, RecoveryOptions{Layout: layout, ScratchDir: scratchDir, Hooks: hooks})
+}
+
+// RecoverInterruptedRestoreLockedWithOptions performs recovery under caller's DataDirLock after
+// validating all layout, backup root, and scratch paths (M-05/M-06).
+func RecoverInterruptedRestoreLockedWithOptions(ctx context.Context, lock *DataDirLock, opts RecoveryOptions) (RecoveryResult, error) {
 	if lock == nil || lock.Root() == nil {
 		return RecoveryResult{}, fmt.Errorf("valid DataDirLock required")
 	}
 	// F4 / L-21a: Direct WithLayout API calls MUST NEVER bypass TargetLayout name or path validation!
+	layout := opts.Layout
 	if err := ValidateTargetLayoutNames(layout); err != nil {
 		return RecoveryResult{}, err
 	}
@@ -1115,15 +1204,17 @@ func RecoverInterruptedRestoreLockedWithLayout(ctx context.Context, lock *DataDi
 		}
 	}
 	layout.TargetDir = lock.CanonicalDir()
-	if strings.TrimSpace(scratchDir) != "" {
-		if _, sErr := ValidateScratchDir(scratchDir, layout.ReceiptsPath(), layout.ConfigPath()); sErr != nil {
-			return RecoveryResult{}, sErr
-		}
+	canonBackup, protectTop, err := ValidateBackupDirForLayout(layout, opts.BackupDir)
+	if err != nil {
+		return RecoveryResult{}, err
 	}
-	return recoverRestoreLockedRoot(ctx, lock.Root(), layout, "", scratchDir, hooks)
+	if err := validateRecoveryScratch(opts.ScratchDir, layout); err != nil {
+		return RecoveryResult{}, err
+	}
+	return recoverRestoreLockedRoot(ctx, lock.Root(), layout, protectTop, canonBackup, opts.ScratchDir, opts.Hooks)
 }
 
-func recoverRestoreLockedRoot(ctx context.Context, targetRoot *os.Root, layout TargetLayout, protectedBackupTopSeg, scratchDir string, hooks *RecoveryHooks) (RecoveryResult, error) {
+func recoverRestoreLockedRoot(ctx context.Context, targetRoot *os.Root, layout TargetLayout, protectedBackupTopSeg, protectedBackupDir, scratchDir string, hooks *RecoveryHooks) (RecoveryResult, error) {
 	if err := ValidateTargetLayoutNames(layout); err != nil {
 		return RecoveryResult{}, err
 	}
@@ -1139,18 +1230,39 @@ func recoverRestoreLockedRoot(ctx context.Context, targetRoot *os.Root, layout T
 			"legacy restore journal or .restore-prev-* artifacts detected (fail-closed, 0 files modified); run 'openportfolio recover-restore --legacy' for diagnosis and manual recovery instructions")
 	}
 
-	// L-19: Reclaim stale non-authoritative target .verify-scratch-* directories BEFORE recovery/DONE verification
-	// so repeated recovery crashes remain strictly O(1) in disk usage (never deleting active layout or backup root!).
-	cleanStaleTargetScratchDirs(targetRoot, layout, protectedBackupTopSeg, ioH)
+	// M-06: Validate ALL cleanup candidates (stale scratch, prep, legacy stage) against the central
+	// ownership/bundle-preservation guard BEFORE deleting ANY artifact. Ambiguous or bundle-containing
+	// artifacts fail closed with zero mutations.
+	cleanupG := cleanupGuard{
+		layout:           layout,
+		protectedTopSegs: []string{protectedBackupTopSeg},
+		protectedPaths:   []string{protectedBackupDir},
+		io:               ioH,
+	}
+	scratchNames, err := listStaleTargetScratchDirs(layout.TargetDir)
+	if err != nil {
+		return RecoveryResult{}, err
+	}
+	if err := cleanupG.validateAll(targetRoot, layout.TargetDir, cleanupVerifyScratch, scratchNames); err != nil {
+		return RecoveryResult{}, err
+	}
+	if err := cleanupG.validateAll(targetRoot, layout.TargetDir, cleanupPrep, inv.prepDirs); err != nil {
+		return RecoveryResult{}, err
+	}
+	if err := cleanupG.validateAll(targetRoot, layout.TargetDir, cleanupLegacyStage, inv.legacyStageDirs); err != nil {
+		return RecoveryResult{}, err
+	}
 
-	// Clean non-authoritative .restore-prep-* and safe L0 .restore-stage-* dirs (P1/P2/L0),
-	// with defense-in-depth guards against active layout entries and protected backup root (M-01, M-03).
+	// L-19: Reclaim validated stale non-authoritative target .verify-scratch-* directories BEFORE
+	// recovery/DONE verification so repeated recovery crashes remain bounded O(1) in disk usage.
+	for _, name := range scratchNames {
+		_ = targetRoot.RemoveAll(name)
+	}
+
+	// Clean validated non-authoritative .restore-prep-* and safe L0 .restore-stage-* dirs.
 	cleanedStage := false
 	var stageCleanupWarn string
 	for _, prep := range inv.prepDirs {
-		if isActiveLayoutEntry(prep, layout) || (protectedBackupTopSeg != "" && strings.EqualFold(prep, protectedBackupTopSeg)) {
-			continue
-		}
 		if err := targetRoot.RemoveAll(prep); err != nil {
 			stageCleanupWarn = fmt.Sprintf("cleanup prep %s: %v", prep, err)
 		} else {
@@ -1158,9 +1270,6 @@ func recoverRestoreLockedRoot(ctx context.Context, targetRoot *os.Root, layout T
 		}
 	}
 	for _, st := range inv.legacyStageDirs {
-		if isActiveLayoutEntry(st, layout) || (protectedBackupTopSeg != "" && strings.EqualFold(st, protectedBackupTopSeg)) {
-			continue
-		}
 		if err := targetRoot.RemoveAll(st); err != nil {
 			stageCleanupWarn = fmt.Sprintf("cleanup legacy stage %s: %v", st, err)
 		} else {
@@ -2290,7 +2399,7 @@ func PrepareDataDirForStartup(ctx context.Context, lock *DataDirLock, opts Start
 	ioH := ioHooksFromRecovery(opts.Hooks)
 
 	// Step 1: Run recovery first (handles S7, L-19 stale scratch cleanup, S5/S4 DONE, S3 APPLYING rollback, L0 stage, Prep cleanup).
-	recRes, err := recoverRestoreLockedRoot(ctx, root, layout, protectedBackupTopSeg, opts.ScratchDir, opts.Hooks)
+	recRes, err := recoverRestoreLockedRoot(ctx, root, layout, protectedBackupTopSeg, canonBackupDir, opts.ScratchDir, opts.Hooks)
 	if err != nil {
 		return recRes, err
 	}
@@ -2340,8 +2449,10 @@ func PrepareDataDirForStartup(ctx context.Context, lock *DataDirLock, opts Start
 	}
 
 	// B1/M-01/M-03 & L-16: Safely clean orphaned non-authoritative .verify-scratch-* directories & marker *.tmp files
-	// across ALL states (S1/S2/S6) — strictly AFTER full layout & backupDir validation and NEVER touching active layout or backup root!
-	cleanStaleTargetScratchDirs(root, layout, protectedBackupTopSeg, ioH)
+	// across ALL states (S1/S2/S6) after full layout & backupDir validation. M-06: guarded fail-closed.
+	if err := cleanStaleTargetScratchDirs(root, layout, protectedBackupTopSeg, canonBackupDir, ioH); err != nil {
+		return recRes, err
+	}
 	cleanOrphanedMarkerTemps(root, layout.TargetDir, ioH)
 
 	if !dbExists {
@@ -2392,9 +2503,11 @@ func PrepareDataDirForStartup(ctx context.Context, lock *DataDirLock, opts Start
 	case SQLiteHealthHealthy:
 		return recRes, nil
 	case SQLiteHealthUninitializedBootstrap:
-		// B2 / L-13(a): Allow resuming an interrupted first-time bootstrap ONLY when zero marker, zero receipts,
-		// zero backups, and zero sidecars exist (genuinely empty valid SQLite file with 0 tables/migrations).
-		if !im.Exists && len(recFiles) == 0 && !hasBackupBundles && !walExists && !jrnExists && !shmExists {
+		// B2 / L-13(a) / B2-NEW-01: Allow resuming an interrupted first-time bootstrap when zero marker,
+		// zero receipts, and zero backups exist. Authentic WAL hard crashes can leave a valid bootstrap
+		// DB with -wal/-shm/-journal sidecars; verifySQLiteOnScratch above already replayed and validated
+		// them consistently. Existing installations (marker/receipts/backups) stay fail-closed.
+		if !im.Exists && len(recFiles) == 0 && !hasBackupBundles {
 			return recRes, nil
 		}
 		return recRes, domain.ConflictError("DAMAGED_INSTALLATION_CORRUPT_DB",
@@ -2410,31 +2523,45 @@ func PrepareDataDirForStartup(ctx context.Context, lock *DataDirLock, opts Start
 	}
 }
 
-// cleanStaleTargetScratchDirs removes ONLY non-reparse directories matching verifyScratchPrefix
-// that are guaranteed NOT to match any active TargetLayout artifact or configured backup root
-// (defense-in-depth for B1 / M-01 / M-03).
-func cleanStaleTargetScratchDirs(root *os.Root, layout TargetLayout, protectedBackupTopSeg string, ioH fsIOHooks) {
-	topEntries, err := os.ReadDir(layout.TargetDir)
+// listStaleTargetScratchDirs returns top-level target directory entries carrying the internal
+// verify-scratch prefix (generated names are lowercase 16-hex suffixes).
+func listStaleTargetScratchDirs(absTargetDir string) ([]string, error) {
+	topEntries, err := os.ReadDir(absTargetDir)
 	if err != nil {
-		return
+		return nil, fmt.Errorf("read target dir for stale scratch scan: %w", err)
 	}
+	var names []string
 	for _, e := range topEntries {
 		name := e.Name()
-		if !strings.HasPrefix(name, verifyScratchPrefix) {
-			continue
+		if strings.HasPrefix(name, verifyScratchPrefix) {
+			names = append(names, name)
 		}
-		if isActiveLayoutEntry(name, layout) {
-			continue
-		}
-		if protectedBackupTopSeg != "" && strings.EqualFold(name, protectedBackupTopSeg) {
-			continue
-		}
-		info, exists, stErr := statStrictRoot(root, layout.TargetDir, name, ioH)
-		if stErr != nil || !exists || !info.IsDir() || !isDirSafeMode(info.Mode()) {
-			continue
-		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// cleanStaleTargetScratchDirs removes ONLY provably internal .verify-scratch-* directories after
+// validating ALL candidates with the central cleanup guard (M-01, M-03, M-06). Ambiguous or
+// bundle-containing candidates fail closed and are preserved.
+func cleanStaleTargetScratchDirs(root *os.Root, layout TargetLayout, protectedBackupTopSeg, protectedBackupDir string, ioH fsIOHooks) error {
+	names, err := listStaleTargetScratchDirs(layout.TargetDir)
+	if err != nil {
+		return err
+	}
+	guard := cleanupGuard{
+		layout:           layout,
+		protectedTopSegs: []string{protectedBackupTopSeg},
+		protectedPaths:   []string{protectedBackupDir},
+		io:               ioH,
+	}
+	if err := guard.validateAll(root, layout.TargetDir, cleanupVerifyScratch, names); err != nil {
+		return err
+	}
+	for _, name := range names {
 		_ = root.RemoveAll(name)
 	}
+	return nil
 }
 
 // hasRealBackupBundles inspects backupDir safely via full ancestor reparse/symlink validation + os.Root (B1 / L-02, M-04, L-10):
@@ -2444,6 +2571,9 @@ func cleanStaleTargetScratchDirs(root *os.Root, layout TargetLayout, protectedBa
 func hasRealBackupBundles(backupDir string) (bool, error) {
 	if strings.TrimSpace(backupDir) == "" {
 		return false, nil
+	}
+	if err := validateRawPathSegments(backupDir, "backupDir"); err != nil {
+		return false, err
 	}
 	absBackupDir, err := filepath.Abs(backupDir)
 	if err != nil {
@@ -2476,6 +2606,11 @@ func hasRealBackupBundles(backupDir string) (bool, error) {
 		return false, fmt.Errorf("read backup dir %s: %w", absBackupDir, err)
 	}
 	hasBundle := false
+	type tempCandidate struct {
+		name string
+		kind cleanupKind
+	}
+	var tempCandidates []tempCandidate
 	for _, e := range entries {
 		name := e.Name()
 		eInfo, exists, stErr := statStrictRoot(backupRoot, absBackupDir, name, fsIOHooks{})
@@ -2488,7 +2623,11 @@ func hasRealBackupBundles(backupDir string) (bool, error) {
 		}
 		if strings.HasPrefix(name, backupStagePrefix) || strings.HasPrefix(name, verifyScratchPrefix) {
 			if eInfo.IsDir() && isDirSafeMode(eInfo.Mode()) {
-				_ = backupRoot.RemoveAll(name)
+				kind := cleanupVerifyScratch
+				if strings.HasPrefix(name, backupStagePrefix) {
+					kind = cleanupBackupStage
+				}
+				tempCandidates = append(tempCandidates, tempCandidate{name: name, kind: kind})
 			}
 			continue
 		}
@@ -2496,6 +2635,17 @@ func hasRealBackupBundles(backupDir string) (bool, error) {
 		if eInfo.IsDir() && isDirSafeMode(eInfo.Mode()) {
 			hasBundle = true
 		}
+	}
+	// M-06: Validate ALL temp candidates before deleting ANY. Deletable only when provably
+	// internal with no backup bundle evidence; otherwise preserve and fail closed.
+	guard := cleanupGuard{}
+	for _, c := range tempCandidates {
+		if vErr := guard.validateCandidate(backupRoot, absBackupDir, c.kind, c.name); vErr != nil {
+			return false, vErr
+		}
+	}
+	for _, c := range tempCandidates {
+		_ = backupRoot.RemoveAll(c.name)
 	}
 	return hasBundle, nil
 }
@@ -2509,13 +2659,33 @@ func InspectLegacyRestoreArtifacts(ctx context.Context, targetDir string, cleanS
 	return InspectLegacyRestoreArtifactsWithLayout(ctx, layout, cleanSafeStage)
 }
 
+// LegacyInspectionOptions configures InspectLegacyRestoreArtifactsWithOptions.
+type LegacyInspectionOptions struct {
+	Layout         TargetLayout
+	BackupDir      string
+	CleanSafeStage bool
+}
+
 // InspectLegacyRestoreArtifactsWithLayout implements D-09 honoring custom TargetLayout (L-16):
 // strictly minimal, non-destructive fail-closed diagnosis for M4.1e/M4.2 legacy restore artifacts.
 // Only safe L0 (.restore-stage-* without journal/prev/tx) may be cleaned when cleanSafeStage is true;
 // ALL journal/.restore-prev-* states are left 100% untouched with clear manual steps.
 func InspectLegacyRestoreArtifactsWithLayout(ctx context.Context, layout TargetLayout, cleanSafeStage bool) (LegacyInspectionReport, error) {
-	var err error
-	layout, err = validateAndCanonicalizeLayout(layout)
+	return InspectLegacyRestoreArtifactsWithOptions(ctx, LegacyInspectionOptions{
+		Layout:         layout,
+		CleanSafeStage: cleanSafeStage,
+	})
+}
+
+// InspectLegacyRestoreArtifactsWithOptions validates layout, backup root, and every legacy stage
+// candidate BEFORE cleaning anything. M-06: stage dirs containing backup bundle evidence or
+// ambiguous content are preserved and reported as requiring manual recovery.
+func InspectLegacyRestoreArtifactsWithOptions(ctx context.Context, opts LegacyInspectionOptions) (LegacyInspectionReport, error) {
+	layout, err := validateAndCanonicalizeLayout(opts.Layout)
+	if err != nil {
+		return LegacyInspectionReport{}, err
+	}
+	canonBackup, protectTop, err := ValidateBackupDirForLayout(layout, opts.BackupDir)
 	if err != nil {
 		return LegacyInspectionReport{}, err
 	}
@@ -2526,6 +2696,8 @@ func InspectLegacyRestoreArtifactsWithLayout(ctx context.Context, layout TargetL
 	}
 	defer func() { _ = lock.Release() }()
 	root := lock.Root()
+	layout.TargetDir = lock.CanonicalDir()
+	canonDir = layout.TargetDir
 
 	inv, err := scanTargetRestoreArtifacts(root, canonDir)
 	if err != nil {
@@ -2554,10 +2726,22 @@ func InspectLegacyRestoreArtifactsWithLayout(ctx context.Context, layout TargetL
 
 	hasLegacy := len(inv.legacyJournals) > 0 || len(inv.legacyPrevDirs) > 0 || len(inv.legacyStageDirs) > 0
 	report.HasLegacyArtifacts = hasLegacy
-	onlyL0 := len(inv.legacyStageDirs) > 0 && len(inv.legacyJournals) == 0 && len(inv.legacyPrevDirs) == 0 && len(inv.txDirs) == 0
+	onlyL0Structure := len(inv.legacyStageDirs) > 0 && len(inv.legacyJournals) == 0 && len(inv.legacyPrevDirs) == 0 && len(inv.txDirs) == 0
+	onlyL0 := false
+	if onlyL0Structure {
+		guard := cleanupGuard{
+			layout:           layout,
+			protectedTopSegs: []string{protectTop},
+			protectedPaths:   []string{canonBackup},
+			io:               fsIOHooks{},
+		}
+		if vErr := guard.validateAll(root, canonDir, cleanupLegacyStage, inv.legacyStageDirs); vErr == nil {
+			onlyL0 = true
+		}
+	}
 	report.OnlySafeStageDirs = onlyL0
 
-	if onlyL0 && cleanSafeStage {
+	if onlyL0 && opts.CleanSafeStage {
 		for _, st := range inv.legacyStageDirs {
 			if err := root.RemoveAll(st); err != nil {
 				return report, fmt.Errorf("clean safe legacy stage %s: %w", st, err)
