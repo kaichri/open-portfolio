@@ -259,24 +259,135 @@ func (s *Store) WithWriterLock(ctx context.Context, fn func(writeDB *sql.DB) err
 	return fn(s.writeDB)
 }
 
+// EmbeddedMigration describes a versioned embedded SQL schema migration.
+type EmbeddedMigration struct {
+	Version  int
+	Name     string
+	SQL      string
+	Checksum string
+}
+
+// LoadEmbeddedMigrations returns all embedded SQL migrations sorted by version ascending.
+func LoadEmbeddedMigrations() ([]EmbeddedMigration, error) {
+	entries, err := fs.ReadDir(migrationsFS, "migrations")
+	if err != nil {
+		return nil, fmt.Errorf("read embedded migrations: %w", err)
+	}
+	var list []EmbeddedMigration
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		parts := strings.SplitN(entry.Name(), "_", 2)
+		if len(parts) < 2 {
+			return nil, fmt.Errorf("invalid migration filename %q", entry.Name())
+		}
+		ver, err := strconv.Atoi(parts[0])
+		if err != nil {
+			return nil, fmt.Errorf("parse migration version in %q: %w", entry.Name(), err)
+		}
+		raw, err := migrationsFS.ReadFile("migrations/" + entry.Name())
+		if err != nil {
+			return nil, fmt.Errorf("read migration %q: %w", entry.Name(), err)
+		}
+		list = append(list, EmbeddedMigration{
+			Version:  ver,
+			Name:     entry.Name(),
+			SQL:      string(raw),
+			Checksum: domain.SHA256Hex(raw),
+		})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Version < list[j].Version })
+	return list, nil
+}
+
+// MigrationValidationResult captures full schema_migrations verification against embedded migrations (D-06).
+type MigrationValidationResult struct {
+	Count        int
+	MaxVersion   int
+	MaxSupported int
+	TooNew       bool
+	Mismatch     string // non-empty when schema_migrations has gaps, wrong names, or wrong checksums
+}
+
+// ValidateAppliedMigrations verifies schema_migrations on an open SQLite handle against all embedded migrations:
+// - contiguous versions starting at 1 (no gaps),
+// - exact migration name and SHA-256 checksum for every applied version <= maxSupported,
+// - classifies maxVersion > maxSupported distinctly via TooNew=true (SCHEMA_VERSION_TOO_NEW, not CORRUPT).
+func ValidateAppliedMigrations(ctx context.Context, conn *sql.DB) (MigrationValidationResult, error) {
+	embedded, err := LoadEmbeddedMigrations()
+	if err != nil {
+		return MigrationValidationResult{}, err
+	}
+	byVer := make(map[int]EmbeddedMigration, len(embedded))
+	maxSupported := 0
+	for _, m := range embedded {
+		byVer[m.Version] = m
+		if m.Version > maxSupported {
+			maxSupported = m.Version
+		}
+	}
+	res := MigrationValidationResult{MaxSupported: maxSupported}
+
+	rows, err := conn.QueryContext(ctx, "SELECT version, name, checksum FROM schema_migrations ORDER BY version ASC")
+	if err != nil {
+		return res, err
+	}
+	defer rows.Close()
+
+	expectedVer := 1
+	for rows.Next() {
+		var ver int
+		var name, sum string
+		if err := rows.Scan(&ver, &name, &sum); err != nil {
+			return res, err
+		}
+		res.Count++
+		if ver > res.MaxVersion {
+			res.MaxVersion = ver
+		}
+		if ver > maxSupported {
+			res.TooNew = true
+			continue
+		}
+		if ver != expectedVer {
+			res.Mismatch = fmt.Sprintf("non-contiguous schema_migrations: expected version %d, found %d", expectedVer, ver)
+			return res, nil
+		}
+		exp, ok := byVer[ver]
+		if !ok {
+			res.Mismatch = fmt.Sprintf("unknown schema migration version %d", ver)
+			return res, nil
+		}
+		if name != exp.Name {
+			res.Mismatch = fmt.Sprintf("migration %d name mismatch: applied=%q expected=%q", ver, name, exp.Name)
+			return res, nil
+		}
+		if sum != exp.Checksum {
+			res.Mismatch = fmt.Sprintf("migration %d (%s) checksum mismatch", ver, name)
+			return res, nil
+		}
+		expectedVer++
+	}
+	if err := rows.Err(); err != nil {
+		return res, err
+	}
+	if res.Count == 0 {
+		res.Mismatch = "schema_migrations contains zero applied migrations"
+	}
+	return res, nil
+}
+
 // MaxSupportedMigrationVersion returns the highest versioned SQL migration embedded in this binary (K13).
 func MaxSupportedMigrationVersion() (int, error) {
-	entries, err := fs.ReadDir(migrationsFS, "migrations")
+	list, err := LoadEmbeddedMigrations()
 	if err != nil {
 		return 0, err
 	}
 	maxVer := 0
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".sql") {
-			continue
-		}
-		parts := strings.SplitN(e.Name(), "_", 2)
-		v, err := strconv.Atoi(parts[0])
-		if err != nil {
-			continue
-		}
-		if v > maxVer {
-			maxVer = v
+	for _, m := range list {
+		if m.Version > maxVer {
+			maxVer = m.Version
 		}
 	}
 	return maxVer, nil

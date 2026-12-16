@@ -1,4 +1,4 @@
-# Isolated M4.1e Docker Backup -> Verify -> Live-Lock -> Offline-Restore -> Production Boot Drill
+# Isolated M4.3a Strict-Policy Docker Backup -> Verify -> Live-Lock -> Offline-Restore -> Exception-Plan -> Production Boot Drill (T-23, T-32, T-37)
 # Uses ONLY ephemeral per-run container/volume/image names; never touches default openportfolio volumes.
 
 $ErrorActionPreference = "Stop"
@@ -11,33 +11,71 @@ function Get-FreeLoopbackPort {
     return $port
 }
 
+function Invoke-HttpStatusAndBody {
+    param(
+        [string]$Method,
+        [string]$Uri,
+        [hashtable]$Headers = @{}
+    )
+    $curlArgs = @("-sS", "-X", $Method, "-w", "`n%{http_code}")
+    foreach ($k in $Headers.Keys) {
+        $curlArgs += @("-H", "${k}: $($Headers[$k])")
+    }
+    $curlArgs += $Uri
+    $raw = & curl.exe @curlArgs
+    $lines = @($raw)
+    $status = [int]$lines[-1]
+    $body = ""
+    if ($lines.Count -gt 1) {
+        $body = ($lines[0..($lines.Count - 2)] -join "`n")
+    }
+    return @{ Status = $status; Body = $body }
+}
+
 $runSuffix = "$(Get-Date -Format 'yyyyMMddHHmmss')-$(Get-Random -Minimum 1000 -Maximum 9999)"
-$imageTag  = "openportfolio:drill-m41e-$runSuffix"
-$srcVol    = "op-drill-m41e-src-$runSuffix"
-$dstVol    = "op-drill-m41e-dst-$runSuffix"
-$bkVol     = "op-drill-m41e-bk-$runSuffix"
-$srcCtr    = "op-drill-m41e-src-ctr-$runSuffix"
-$dstCtr    = "op-drill-m41e-dst-ctr-$runSuffix"
+$imageTag  = "openportfolio:drill-m43a-$runSuffix"
+$srcVol    = "op-drill-m43a-src-$runSuffix"
+$dstVol    = "op-drill-m43a-dst-$runSuffix"
+$bkVol     = "op-drill-m43a-bk-$runSuffix"
+$srcCtr    = "op-drill-m43a-src-ctr-$runSuffix"
+$srcOptCtr = "op-drill-m43a-src-opt-$runSuffix"
+$dstCtr    = "op-drill-m43a-dst-ctr-$runSuffix"
 $portA     = Get-FreeLoopbackPort
+$portAOpt  = Get-FreeLoopbackPort
 $portB     = Get-FreeLoopbackPort
 $prodToken = "synthetic-drill-token-$runSuffix"
 
-Write-Host "==> Isolated M4.1e Drill Identity: IMAGE=$imageTag SRC_VOL=$srcVol DST_VOL=$dstVol BK_VOL=$bkVol"
+Write-Host "==> Isolated M4.3a Drill Identity: IMAGE=$imageTag SRC_VOL=$srcVol DST_VOL=$dstVol BK_VOL=$bkVol"
 
 try {
-    Write-Host "`n==> [1/6] Building hardened single-container image ($imageTag)..."
+    Write-Host "`n==> [1/9] Building hardened single-container image ($imageTag)..."
     docker build -t $imageTag .
     if ($LASTEXITCODE -ne 0) { throw "docker build failed" }
 
-    Write-Host "`n==> [2/6] Initializing isolated Docker volumes & non-secret config..."
+    Write-Host "`n==> [2/9] Initializing isolated Docker volumes & non-secret config..."
     docker volume create $srcVol | Out-Null
     docker volume create $dstVol | Out-Null
     docker volume create $bkVol  | Out-Null
-    # Pre-create volume ownership for non-root UID 10001 and a non-secret config file inside srcVol
     docker run --rm --user 0:0 -v "${srcVol}:/src" -v "${dstVol}:/dst" -v "${bkVol}:/bk" alpine:3.21 sh -c "mkdir -p /src/config /src/receipts /dst /bk && printf 'timezone=Europe/Vienna\nlocale=de-AT\n' > /src/config/openportfolio.conf && chown -R 10001:10001 /src /dst /bk"
     if ($LASTEXITCODE -ne 0) { throw "volume init failed" }
 
-    Write-Host "`n==> [3/6] Starting hardened Source Container A (port $portA) & ingesting synthetic Flatex PDF..."
+    Write-Host "`n==> [3/9] Verifying invalid OPENPORTFOLIO_BACKUP_REQUIRE_ALL_RECEIPTS=yes exits 1 for BOTH serve & backup (T-23f / T-32)..."
+    foreach ($subCmd in @("serve", "backup")) {
+        $ErrorActionPreference = "Continue"
+        $badOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+            --tmpfs /tmp:size=32m -v "${srcVol}:/data" `
+            -e OPENPORTFOLIO_ENV=development `
+            -e OPENPORTFOLIO_DB_PATH=/data/openportfolio.sqlite `
+            -e OPENPORTFOLIO_BACKUP_DIR=/data/backups `
+            -e OPENPORTFOLIO_BACKUP_REQUIRE_ALL_RECEIPTS=yes `
+            $imageTag $subCmd 2>&1
+        $badExit = $LASTEXITCODE
+        $ErrorActionPreference = "Stop"
+        if ($badExit -ne 1) { throw "Expected exit 1 for invalid env on '$subCmd', got exit=$badExit out=$($badOut -join ' ')" }
+        Write-Host "INVALID_ENV_REJECTED_OK cmd=$subCmd exit=$badExit"
+    }
+
+    Write-Host "`n==> [4/9] Starting hardened Source Container A (port $portA, strict default) & ingesting synthetic receipt..."
     docker run -d --name $srcCtr `
         --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
         --tmpfs /tmp:size=64m `
@@ -62,13 +100,12 @@ try {
     }
     if (-not $ready) { docker logs $srcCtr; throw "Container A did not become healthy" }
 
-    # Upload & commit a synthetic CSV receipt via multipart POST /api/v1/imports so an original receipt is persisted in /data/receipts/by-hash/...
     $accounts = Invoke-RestMethod -Uri "$baseA/api/v1/accounts"
     $flxDepot = ($accounts.items | Where-Object { $_.provider -eq "FLATEX" -and $_.accountType -eq "DEPOT" } | Select-Object -First 1).id
     $flxCash  = ($accounts.items | Where-Object { $_.provider -eq "FLATEX" -and $_.accountType -eq "CASH" }  | Select-Object -First 1).id
     if ([string]::IsNullOrWhiteSpace($flxDepot) -or [string]::IsNullOrWhiteSpace($flxCash)) { throw "Could not find Flatex depot/cash accounts" }
-    $csvText = "format_marker;external_id;trade_date;value_date;event_type;isin;instrument_name;asset_class;quantity;unit_price;trade_currency;fx_rate_quote_per_eur;gross_amount;fee_amount;tax_amount;net_cash_amount;cash_currency`nPARQET_SYNTHETIC_EXAMPLE_V0;DRILL-M41E-001;2024-06-15;2024-06-17;BUY;IE00B4L5Y983;Amundi MSCI ACWI ETF;ETF;2;120.00;EUR;;240.00;5.90;0.00;-245.90;EUR`n"
-    $tmpCsv = Join-Path $env:TEMP "drill-m41e-$runSuffix.csv"
+    $csvText = "format_marker;external_id;trade_date;value_date;event_type;isin;instrument_name;asset_class;quantity;unit_price;trade_currency;fx_rate_quote_per_eur;gross_amount;fee_amount;tax_amount;net_cash_amount;cash_currency`nPARQET_SYNTHETIC_EXAMPLE_V0;DRILL-M43A-001;2024-06-15;2024-06-17;BUY;IE00B4L5Y983;Amundi MSCI ACWI ETF;ETF;2;120.00;EUR;;240.00;5.90;0.00;-245.90;EUR`n"
+    $tmpCsv = Join-Path $env:TEMP "drill-m43a-$runSuffix.csv"
     [System.IO.File]::WriteAllText($tmpCsv, $csvText, [System.Text.UTF8Encoding]::new($false))
     try {
         $batchJson = & curl.exe -sS -f -X POST "$baseA/api/v1/imports" `
@@ -82,45 +119,58 @@ try {
         Remove-Item -Force -ErrorAction SilentlyContinue $tmpCsv
     }
     $commitBody = @{ expectedVersion = $batch.version } | ConvertTo-Json -Compress
-    $null = Invoke-RestMethod -Method Post -Uri "$baseA/api/v1/imports/$($batch.id)/commit" -ContentType "application/json" -Headers @{ "Idempotency-Key" = "drill-commit-m41e" } -Body $commitBody
+    $null = Invoke-RestMethod -Method Post -Uri "$baseA/api/v1/imports/$($batch.id)/commit" -ContentType "application/json" -Headers @{ "Idempotency-Key" = "drill-commit-m43a" } -Body $commitBody
 
-    # Capture exact source financial state & original receipt SHA-256
+    # Capture FULL source financial domain state (T-37)
     $sumA  = Invoke-RestMethod -Uri "$baseA/api/v1/summary?scope=all&asOf=2026-12-11"
     $posA  = Invoke-RestMethod -Uri "$baseA/api/v1/positions?scope=all&asOf=2026-12-11"
+    $actA  = Invoke-RestMethod -Uri "$baseA/api/v1/activities?limit=500"
     $riskA = Invoke-RestMethod -Uri "$baseA/api/v1/credit/risk?asOf=2026-12-11"
-    $srcReceiptList = docker exec $srcCtr sh -c "find /data/receipts -type f | sort | xargs sha256sum"
-    $srcCfgHash     = docker exec $srcCtr sha256sum /data/config/openportfolio.conf
-    Write-Host "SRC_SUMMARY net=$($sumA.netEur) gross=$($sumA.grossEur) cash=$($sumA.cashEur) invested=$($sumA.investedEur) headroom=$($sumA.credit.creditHeadroomEur)"
-    Write-Host "SRC_RECEIPTS=$srcReceiptList"
+    $colA  = Invoke-RestMethod -Uri "$baseA/api/v1/credit/collateral?asOf=2026-12-11"
+    $srcReceiptList = (docker exec $srcCtr sh -c "find /data/receipts -type f | sort | xargs sha256sum") -join "`n"
+    $srcCfgHash     = (docker exec $srcCtr sha256sum /data/config/openportfolio.conf) -join "`n"
+    Write-Host "SRC_DOMAIN net=$($sumA.netEur) gross=$($sumA.grossEur) cash=$($sumA.cashEur) positions=$($posA.items.Count) activities=$($actA.items.Count) availCredit=$($riskA.calculatedModel.availableCreditEur)"
 
-    Write-Host "`n==> [4/6] Running Online Full Backup (HTTP API), Verify-Backup (HTTP+CLI), AND Live-Lock Rejection check..."
+    Write-Host "`n==> [5/9] Strict Complete Manifest 2.1 Backup (HTTP), :ro Verify (HTTP+CLI pure JSON), & Live-Lock check (T-23a)..."
     $bkObj = Invoke-RestMethod -Method Post -Uri "$baseA/api/v1/admin/backups"
     $bundleName = $bkObj.bundleId
     if ([string]::IsNullOrWhiteSpace($bundleName)) { throw "HTTP backup did not return bundleId" }
-    Write-Host "BACKUP_CREATED bundle=$bundleName schema=$($bkObj.manifest.schemaVersion) receipts=$($bkObj.manifest.receiptFileCount) configs=$($bkObj.manifest.configFileCount)"
+    if ($bkObj.manifest.schemaVersion -ne "2.1" -or $bkObj.manifest.bundleComplete -ne $true -or ([int]$bkObj.manifest.missingReceiptCount) -ne 0) {
+        throw "Expected strict complete Manifest 2.1 backup, got: $($bkObj.manifest | ConvertTo-Json -Compress)"
+    }
+    Write-Host "STRICT_BACKUP_OK bundle=$bundleName schema=$($bkObj.manifest.schemaVersion) complete=$($bkObj.manifest.bundleComplete) receipts=$($bkObj.manifest.receiptFileCount) configs=$($bkObj.manifest.configFileCount)"
 
     $verifyReq = @{ bundleId = $bundleName } | ConvertTo-Json -Compress
     $httpVer = Invoke-RestMethod -Method Post -Uri "$baseA/api/v1/admin/backups/verify" -ContentType "application/json" -Body $verifyReq
-    if ($httpVer.integrityCheck -ne "ok") { throw "HTTP verify-backup failed" }
+    if ($httpVer.integrityCheck -ne "ok" -or $httpVer.schemaVersion -ne "2.1") { throw "HTTP verify-backup failed" }
 
-    $null = docker exec $srcCtr /app/openportfolio verify-backup "/data/backups/$bundleName"
-    if ($LASTEXITCODE -ne 0) { throw "CLI verify-backup failed" }
+    # CLI verify-backup on :ro mount -> stdout MUST be 100% pure JSON (N-21, T-32)!
+    $cliVerOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+        --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -e OPENPORTFOLIO_VERIFY_SCRATCH_DIR=/tmp `
+        $imageTag verify-backup "/backups/$bundleName"
+    if ($LASTEXITCODE -ne 0) { throw "CLI :ro verify-backup failed" }
+    $cliVerJson = ($cliVerOut -join "`n") | ConvertFrom-Json
+    if ($cliVerJson.schemaVersion -ne "2.1" -or $cliVerJson.bundleComplete -ne $true) { throw "CLI :ro verify JSON mismatch" }
+    Write-Host "CLI_RO_VERIFY_JSON_OK schema=$($cliVerJson.schemaVersion) complete=$($cliVerJson.bundleComplete)"
 
-    # Live-lock test: MUST FAIL while Container A is still running and holding /data/.openportfolio.lock!
+    # Live-lock test: MUST FAIL while Container A is still running!
     $ErrorActionPreference = "Continue"
-    $lockOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 --tmpfs /tmp:size=32m -v "${srcVol}:/data" -v "${bkVol}:/backups:ro" $imageTag restore "/backups/$bundleName" /data/openportfolio.sqlite /data/receipts /data/config 2>&1
+    $lockOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+        --tmpfs /tmp:size=32m -v "${srcVol}:/data" -v "${bkVol}:/backups:ro" `
+        $imageTag restore "/backups/$bundleName" /data/openportfolio.sqlite /data/receipts /data/config 2>&1
     $lockExit = $LASTEXITCODE
     $ErrorActionPreference = "Stop"
     if ($lockExit -eq 0) { throw "LIVE-LOCK FAILURE: restore succeeded against an active running server!" }
-    Write-Host "LIVE_LOCK_REJECTED_OK exit=$lockExit msg=$($lockOut -join ' ')"
+    Write-Host "LIVE_LOCK_REJECTED_OK exit=$lockExit"
 
-    Write-Host "`n==> [5/6] Stopping Container A & running Offline Restore into BRAND-NEW empty volume B ($dstVol)..."
-    docker stop $srcCtr | Out-Null
-    $restoreJson = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -v "${dstVol}:/restore-target" $imageTag restore "/backups/$bundleName" /restore-target/openportfolio.sqlite /restore-target/receipts /restore-target/config
+    Write-Host "`n==> [6/9] Offline Restore into empty Volume B + Production Boot + Full Financial Domain Parity (T-23a / T-37)..."
+    $restoreOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+        --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -v "${dstVol}:/restore-target" `
+        $imageTag restore "/backups/$bundleName" /restore-target/openportfolio.sqlite /restore-target/receipts /restore-target/config
     if ($LASTEXITCODE -ne 0) { throw "Offline restore into empty volume B failed" }
-    Write-Host "OFFLINE_RESTORE_OK=$restoreJson"
+    $restoreJson = ($restoreOut -join "`n") | ConvertFrom-Json
+    Write-Host "OFFLINE_RESTORE_JSON_OK schema=$($restoreJson.manifest.schemaVersion) cleanupPending=$($restoreJson.cleanupPending)"
 
-    Write-Host "`n==> [6/6] Starting hardened Production Container B on Volume B ONLY (no seed, fail-closed auth)..."
     docker run -d --name $dstCtr `
         --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
         --tmpfs /tmp:size=64m `
@@ -144,42 +194,155 @@ try {
     }
     if (-not $readyB) { docker logs $dstCtr; throw "Container B did not become healthy" }
 
-    # Verify K08: unauthenticated request returns 401
-    $unauthStatus = 0
-    try {
-        $null = Invoke-WebRequest -Uri "$baseB/api/v1/summary?scope=all&asOf=2026-12-11" -UseBasicParsing
-    } catch {
-        $unauthStatus = [int]$_.Exception.Response.StatusCode
-    }
-    if ($unauthStatus -ne 401) { throw "Expected 401 without token in prod mode, got $unauthStatus" }
+    $unauth = Invoke-HttpStatusAndBody -Method "GET" -Uri "$baseB/api/v1/summary?scope=all&asOf=2026-12-11"
+    if ($unauth.Status -ne 401) { throw "Expected 401 without token in prod mode, got $($unauth.Status)" }
 
     $authHdr = @{ Authorization = "Bearer $prodToken" }
     $sumB  = Invoke-RestMethod -Uri "$baseB/api/v1/summary?scope=all&asOf=2026-12-11" -Headers $authHdr
     $posB  = Invoke-RestMethod -Uri "$baseB/api/v1/positions?scope=all&asOf=2026-12-11" -Headers $authHdr
+    $actB  = Invoke-RestMethod -Uri "$baseB/api/v1/activities?limit=500" -Headers $authHdr
     $riskB = Invoke-RestMethod -Uri "$baseB/api/v1/credit/risk?asOf=2026-12-11" -Headers $authHdr
-    $dstReceiptList = docker exec $dstCtr sh -c "find /data/receipts -type f | sort | xargs sha256sum"
-    $dstCfgHash     = docker exec $dstCtr sha256sum /data/config/openportfolio.conf
+    $colB  = Invoke-RestMethod -Uri "$baseB/api/v1/credit/collateral?asOf=2026-12-11" -Headers $authHdr
+    $dstReceiptList = (docker exec $dstCtr sh -c "find /data/receipts -type f | sort | xargs sha256sum") -join "`n"
+    $dstCfgHash     = (docker exec $dstCtr sha256sum /data/config/openportfolio.conf) -join "`n"
 
-    if ($sumA.netEur -ne $sumB.netEur -or $sumA.grossEur -ne $sumB.grossEur -or $sumA.cashEur -ne $sumB.cashEur -or $sumA.investedEur -ne $sumB.investedEur -or $sumA.credit.creditHeadroomEur -ne $sumB.credit.creditHeadroomEur -or [string]::IsNullOrWhiteSpace($sumB.netEur)) {
-        throw "Summary mismatch after Docker offline restore! A=$($sumA | ConvertTo-Json -Compress) B=$($sumB | ConvertTo-Json -Compress)"
-    }
-    if ($riskA.calculatedModel.availableCreditEur -ne $riskB.calculatedModel.availableCreditEur -or $riskA.calculatedModel.totalCollateralValueEur -ne $riskB.calculatedModel.totalCollateralValueEur) {
-        throw "Credit risk mismatch after Docker offline restore!"
-    }
-    if ($posA.items.Count -ne $posB.items.Count -or $posB.items.Count -eq 0) {
-        throw "Position count mismatch after Docker offline restore: A=$($posA.items.Count) B=$($posB.items.Count)"
-    }
-    if ($srcReceiptList -ne $dstReceiptList -or [string]::IsNullOrWhiteSpace($dstReceiptList)) {
-        throw "Restored receipt checksums mismatch! A=$srcReceiptList B=$dstReceiptList"
-    }
-    if ($srcCfgHash -ne $dstCfgHash) {
-        throw "Restored config checksum mismatch! A=$srcCfgHash B=$dstCfgHash"
-    }
+    # Full T-37 canonical comparison across summary, positions, activities, credit risk, collateral, receipts, config!
+    if (($sumA | ConvertTo-Json -Depth 10 -Compress) -ne ($sumB | ConvertTo-Json -Depth 10 -Compress)) { throw "Summary mismatch after restore!" }
+    if (($posA.items | ConvertTo-Json -Depth 10 -Compress) -ne ($posB.items | ConvertTo-Json -Depth 10 -Compress)) { throw "Positions/FIFO mismatch after restore!" }
+    if (($actA.items | ConvertTo-Json -Depth 10 -Compress) -ne ($actB.items | ConvertTo-Json -Depth 10 -Compress)) { throw "Ledger activities mismatch after restore!" }
+    if (($riskA.calculatedModel | ConvertTo-Json -Depth 10 -Compress) -ne ($riskB.calculatedModel | ConvertTo-Json -Depth 10 -Compress)) { throw "Credit risk mismatch after restore!" }
+    if (($colA.eligiblePositions | ConvertTo-Json -Depth 10 -Compress) -ne ($colB.eligiblePositions | ConvertTo-Json -Depth 10 -Compress)) { throw "Collateral positions mismatch after restore!" }
+    if ($srcReceiptList -ne $dstReceiptList -or [string]::IsNullOrWhiteSpace($dstReceiptList)) { throw "Restored receipt checksums mismatch!" }
+    if ($srcCfgHash -ne $dstCfgHash) { throw "Restored config checksum mismatch!" }
+    Write-Host "FULL_DOMAIN_PARITY_OK unauth=401 activities=$($actB.items.Count) positions=$($posB.items.Count) receipts_match=true config_match=true"
 
-    Write-Host "DRILL_VERIFY_OK unauth=401 net=$($sumB.netEur) gross=$($sumB.grossEur) cash=$($sumB.cashEur) invested=$($sumB.investedEur) headroom=$($sumB.credit.creditHeadroomEur) positions=$($posB.items.Count)"
-    Write-Host "DRILL_RECEIPTS_IDENTICAL=$dstReceiptList"
-    Write-Host "DRILL_CONFIG_IDENTICAL=$dstCfgHash"
-    Write-Host "`nM4.1e ISOLATED DOCKER BACKUP/RESTORE DRILL PASSED!"
+    Write-Host "`n==> [7/9] Missing-Original Injection -> Strict 422, Query 422 Matrix, & HTTP 403 Precedence (T-23b/c / T-32)..."
+    # Delete 1 original receipt on Container A so strict backup MUST reject with 422 MISSING_ORIGINAL_RECEIPT!
+    $removedFile = (docker exec $srcCtr sh -c "f=`$(find /data/receipts/by-hash -type f | sort | head -n 1); rm -f `"`$f`"; echo `"`$f`"") -join ""
+    Write-Host "INJECTED_MISSING_ORIGINAL=$removedFile"
+    $bkCountBefore = (docker exec $srcCtr sh -c "ls -1A /data/backups | wc -l").Trim()
+
+    $r422Strict = Invoke-HttpStatusAndBody -Method "POST" -Uri "$baseA/api/v1/admin/backups"
+    if ($r422Strict.Status -ne 422 -or $r422Strict.Body -notmatch "MISSING_ORIGINAL_RECEIPT") {
+        throw "Expected 422 MISSING_ORIGINAL_RECEIPT, got status=$($r422Strict.Status) body=$($r422Strict.Body)"
+    }
+    foreach ($q in @("requireAllReceipts=", "requireAllReceipts=yes", "requireAllReceipts=true&requireAllReceipts=false", "allowIncompleteReceipts=true")) {
+        $rQ = Invoke-HttpStatusAndBody -Method "POST" -Uri "$baseA/api/v1/admin/backups?$q"
+        if ($rQ.Status -ne 422) { throw "Query '$q' expected 422, got $($rQ.Status) body=$($rQ.Body)" }
+    }
+    # 403 MUST take precedence over missing original!
+    $r403 = Invoke-HttpStatusAndBody -Method "POST" -Uri "$baseA/api/v1/admin/backups?requireAllReceipts=false"
+    if ($r403.Status -ne 403 -or $r403.Body -notmatch "BACKUP_POLICY_STRICT_ENFORCED") {
+        throw "Expected 403 BACKUP_POLICY_STRICT_ENFORCED, got status=$($r403.Status) body=$($r403.Body)"
+    }
+    $bkCountAfter = (docker exec $srcCtr sh -c "ls -1A /data/backups | wc -l").Trim()
+    if ($bkCountBefore -ne $bkCountAfter) { throw "422/403 leaked backup/staging entries! before=$bkCountBefore after=$bkCountAfter" }
+    Write-Host "STRICT_HTTP_POLICY_OK 422_missing=true 422_matrix=true 403_precedence=true leaked_entries=0"
+
+    Write-Host "`n==> [8/9] Explicit Opt-Out (OPENPORTFOLIO_BACKUP_REQUIRE_ALL_RECEIPTS=false) & :ro Verify of Incomplete 2.1 Bundle (T-23d / T-32)..."
+    docker stop $srcCtr | Out-Null
+    docker run -d --name $srcOptCtr `
+        --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+        --tmpfs /tmp:size=64m `
+        -p "127.0.0.1:${portAOpt}:8080" `
+        -v "${srcVol}:/data" -v "${bkVol}:/data/backups" `
+        -e OPENPORTFOLIO_ENV=development `
+        -e OPENPORTFOLIO_SEED_SYNTHETIC=false `
+        -e OPENPORTFOLIO_DB_PATH=/data/openportfolio.sqlite `
+        -e OPENPORTFOLIO_BACKUP_DIR=/data/backups `
+        -e OPENPORTFOLIO_RECEIPTS_DIR=/data/receipts `
+        -e OPENPORTFOLIO_CONFIG_FILES=/data/config/openportfolio.conf `
+        -e OPENPORTFOLIO_BACKUP_REQUIRE_ALL_RECEIPTS=false `
+        $imageTag serve | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "start opt-out container failed" }
+
+    $baseAOpt = "http://127.0.0.1:$portAOpt"
+    $readyOpt = $false
+    for ($i = 0; $i -lt 100; $i++) {
+        try {
+            $h = Invoke-RestMethod -Uri "$baseAOpt/healthz" -TimeoutSec 1
+            if ($h.status -eq "ok") { $readyOpt = $true; break }
+        } catch { Start-Sleep -Milliseconds 100 }
+    }
+    if (-not $readyOpt) { docker logs $srcOptCtr; throw "Opt-out container did not become healthy" }
+
+    $incObj = Invoke-RestMethod -Method Post -Uri "$baseAOpt/api/v1/admin/backups"
+    $incBundle = $incObj.bundleId
+    if ($incObj.manifest.schemaVersion -ne "2.1" -or $incObj.manifest.bundleComplete -ne $false -or $incObj.manifest.missingReceiptCount -lt 1) {
+        throw "Expected incomplete 2.1 bundle, got: $($incObj.manifest | ConvertTo-Json -Compress)"
+    }
+    docker stop $srcOptCtr | Out-Null
+
+    $incVerOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+        --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -e OPENPORTFOLIO_VERIFY_SCRATCH_DIR=/tmp `
+        $imageTag verify-backup "/backups/$incBundle"
+    if ($LASTEXITCODE -ne 0) { throw "CLI :ro verify of incomplete 2.1 bundle failed" }
+    $incVerJson = ($incVerOut -join "`n") | ConvertFrom-Json
+    if ($incVerJson.bundleComplete -ne $false) { throw "Expected bundleComplete=false from verify-backup" }
+    Write-Host "OPT_OUT_INCOMPLETE_BACKUP_OK bundle=$incBundle missing=$($incObj.manifest.missingReceiptCount)"
+
+    Write-Host "`n==> [9/9] Restore Target Protection (Bypass A & B), --dry-run Exit 3, Wrong Digest, & Authorized --confirm-plan Restore (T-23e / T-32)..."
+    docker stop $dstCtr | Out-Null
+    # Plant an extra target-only config file on Volume B (which ALREADY holds the missing original receipt!).
+    docker run --rm --user 10001:10001 -v "${dstVol}:/dst" alpine:3.21 sh -c "printf 'extra=true\n' > /dst/config/target-only.conf"
+    if ($LASTEXITCODE -ne 0) { throw "plant target-only config failed" }
+
+    # 9a. Default restore of incomplete bundle over existing Volume B MUST FAIL!
+    $ErrorActionPreference = "Continue"
+    $null = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+        --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -v "${dstVol}:/target" `
+        $imageTag restore "/backups/$incBundle" /target/openportfolio.sqlite /target/receipts /target/config 2>&1
+    $defExit = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($defExit -eq 0) { throw "Default restore of incomplete bundle over existing target MUST fail!" }
+
+    # 9b. --dry-run MUST exit 3 with pure JSON plan reporting missing-original match + removed receipt + removed config!
+    $ErrorActionPreference = "Continue"
+    $dryOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+        --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -v "${dstVol}:/target" `
+        $imageTag restore --dry-run "/backups/$incBundle" /target/openportfolio.sqlite /target/receipts /target/config
+    $dryExit = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($dryExit -ne 3) { throw "Expected --dry-run exit 3 when blocked, got $dryExit out=$($dryOut -join ' ')" }
+    $plan = ($dryOut -join "`n") | ConvertFrom-Json
+    if ($plan.restoreAllowed -ne $false -or [string]::IsNullOrWhiteSpace($plan.planDigest) -or $plan.targetOriginalsMatchingMissingDocs.Count -lt 1 -or $plan.configDiff.removed.Count -lt 1) {
+        throw "Dry-run plan missing expected blockers/diffs: $($plan | ConvertTo-Json -Depth 6 -Compress)"
+    }
+    Write-Host "DRY_RUN_PLAN_OK exit=3 digest=$($plan.planDigest) blockers=$($plan.blockingReasons -join ',')"
+
+    # 9c. Wrong digest MUST fail!
+    $ErrorActionPreference = "Continue"
+    $null = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+        --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -v "${dstVol}:/target" `
+        $imageTag restore --confirm-plan ("0" * 64) --allow-incomplete-bundle --allow-remove-target-receipts --allow-remove-target-config `
+        "/backups/$incBundle" /target/openportfolio.sqlite /target/receipts /target/config 2>&1
+    $wrongDigExit = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($wrongDigExit -eq 0) { throw "Wrong --confirm-plan digest MUST fail!" }
+
+    # 9d. Bypass B: --allow-incomplete-bundle WITHOUT --allow-remove-target-receipts MUST fail!
+    $ErrorActionPreference = "Continue"
+    $null = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+        --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -v "${dstVol}:/target" `
+        $imageTag restore --confirm-plan $plan.planDigest --allow-incomplete-bundle --allow-remove-target-config `
+        "/backups/$incBundle" /target/openportfolio.sqlite /target/receipts /target/config 2>&1
+    $bypassBExit = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($bypassBExit -eq 0) { throw "Bypass B (--allow-incomplete-bundle without --allow-remove-target-receipts) MUST fail!" }
+
+    # 9e. Fully authorized restore with exact planDigest + all required flags MUST SUCCEED cleanly!
+    $authRestOut = docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 `
+        --tmpfs /tmp:size=64m -v "${bkVol}:/backups:ro" -v "${dstVol}:/target" `
+        $imageTag restore --confirm-plan $plan.planDigest --allow-incomplete-bundle --allow-remove-target-receipts --allow-remove-target-config `
+        "/backups/$incBundle" /target/openportfolio.sqlite /target/receipts /target/config
+    if ($LASTEXITCODE -ne 0) { throw "Authorized exception restore failed" }
+    $authRestJson = ($authRestOut -join "`n") | ConvertFrom-Json
+    # Verify homogeneous target: target-only.conf MUST be gone!
+    $leftoverCfg = (docker run --rm --user 10001:10001 -v "${dstVol}:/dst" alpine:3.21 sh -c "ls -1 /dst/config" ) -join ","
+    if ($leftoverCfg -match "target-only.conf") { throw "Homogeneous generation violated: target-only.conf still exists!" }
+    Write-Host "AUTHORIZED_EXCEPTION_RESTORE_OK bundleComplete=$($authRestJson.manifest.bundleComplete) remainingConfig=$leftoverCfg"
+
+    Write-Host "`nM4.3a EXTENDED STRICT-POLICY DOCKER BACKUP/RESTORE DRILL (T-23 / T-32 / T-37) PASSED!"
 }
 catch {
     Write-Error $_
@@ -187,8 +350,8 @@ catch {
 }
 finally {
     $ErrorActionPreference = "Continue"
-    Write-Host "`n==> Cleaning up ONLY isolated M4.1e drill containers, volumes & image..."
-    if ($srcCtr -match '^op-drill-m41e-') { & docker rm -f $srcCtr $dstCtr 2>&1 | Out-Null }
-    if ($srcVol -match '^op-drill-m41e-') { & docker volume rm -f $srcVol $dstVol $bkVol 2>&1 | Out-Null }
-    if ($imageTag -match '^openportfolio:drill-m41e-') { & docker rmi -f $imageTag 2>&1 | Out-Null }
+    Write-Host "`n==> Cleaning up ONLY isolated M4.3a drill containers, volumes & image..."
+    if ($srcCtr -match '^op-drill-m43a-') { & docker rm -f $srcCtr $srcOptCtr $dstCtr 2>&1 | Out-Null }
+    if ($srcVol -match '^op-drill-m43a-') { & docker volume rm -f $srcVol $dstVol $bkVol 2>&1 | Out-Null }
+    if ($imageTag -match '^openportfolio:drill-m43a-') { & docker rmi -f $imageTag 2>&1 | Out-Null }
 }

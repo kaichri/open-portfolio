@@ -24,7 +24,15 @@ const SyntheticAsOfDate = "2026-12-11"
 //   - Plus 1 missing-quote ETC (PARTIAL status), 1 closed ETF, 8-decimal BTC, XETRA + Börse Stuttgart XSTU + NASDAQ/ECB-FX quotes,
 //     dividends across 2024-2026, internal transfer, Storno+Ersatz revision, and a real pending import preview batch.
 // Safe & idempotent: skips automatically if accounts already exist.
+// SeedSyntheticPortfolio seeds the synthetic portfolio without persisting receipt files (legacy unit-test signature).
 func SeedSyntheticPortfolio(ctx context.Context, store *db.Store, extractor imports.PdfTextExtractor) error {
+	return SeedSyntheticPortfolioWithReceipts(ctx, store, extractor, "")
+}
+
+// SeedSyntheticPortfolioWithReceipts populates the deterministic synthetic portfolio and,
+// when receiptsDir is provided (dev-only), persists synthetic original receipt files for all seeded import_documents
+// so Strict-Default backups succeed cleanly (B-13, D-14).
+func SeedSyntheticPortfolioWithReceipts(ctx context.Context, store *db.Store, extractor imports.PdfTextExtractor, receiptsDir string) error {
 	acctSvc := account.NewService(store)
 	existing, err := acctSvc.ListAccounts(ctx)
 	if err != nil {
@@ -37,6 +45,9 @@ func SeedSyntheticPortfolio(ctx context.Context, store *db.Store, extractor impo
 	ledgerSvc := ledger.NewService(store)
 	mdSvc := marketdata.NewService(store)
 	impSvc := imports.NewService(store, acctSvc, ledgerSvc, extractor)
+	if strings.TrimSpace(receiptsDir) != "" {
+		impSvc.SetReceiptsDir(receiptsDir)
+	}
 
 	// 1. Accounts & Flatex Credit Facility
 	flatexDepot, err := acctSvc.CreateAccount(ctx, account.CreateAccountInput{

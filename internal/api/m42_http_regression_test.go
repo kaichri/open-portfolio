@@ -102,10 +102,36 @@ func TestM42_HTTP_N04BackupCompletenessAndN06MultiFacilityHarmonization(t *testi
 		t.Fatal(err)
 	}
 
-	// --- N-04 HTTP checks ---
-	rrBackup := doReq(http.MethodPost, "/api/v1/admin/backups")
+	// --- N-04 / N-09 / B-13 HTTP checks ---
+	// 1. Bare api.Config{} is fail-safe STRICT by default: POST /api/v1/admin/backups MUST return 422 MISSING_ORIGINAL_RECEIPT!
+	rrDefaultStrict := doReq(http.MethodPost, "/api/v1/admin/backups")
+	if rrDefaultStrict.Code != http.StatusUnprocessableEntity || !strings.Contains(rrDefaultStrict.Body.String(), "MISSING_ORIGINAL_RECEIPT") {
+		t.Fatalf("B-13 strict default HTTP backup expected 422 MISSING_ORIGINAL_RECEIPT, got status=%d body=%s", rrDefaultStrict.Code, rrDefaultStrict.Body.String())
+	}
+	// 2. HTTP cannot weaken server strict policy: ?requireAllReceipts=false MUST return 403 BACKUP_POLICY_STRICT_ENFORCED!
+	rrWeaken := doReq(http.MethodPost, "/api/v1/admin/backups?requireAllReceipts=false")
+	if rrWeaken.Code != http.StatusForbidden || !strings.Contains(rrWeaken.Body.String(), "BACKUP_POLICY_STRICT_ENFORCED") {
+		t.Fatalf("B-13 HTTP weaken attempt expected 403 BACKUP_POLICY_STRICT_ENFORCED, got status=%d body=%s", rrWeaken.Code, rrWeaken.Body.String())
+	}
+	// 3. Explicit server opt-out AllowIncompleteReceipts=true creates transparent incomplete bundle (201) and still allows ?requireAllReceipts=true tightening (422).
+	optOutSrv, err := api.NewServer(store, api.Config{
+		Environment:             "development",
+		BackupDir:               filepath.Join(tmpDir, "backups-optout"),
+		ReceiptsDir:             receiptsDir,
+		AllowIncompleteReceipts: true,
+	}, imports.NewAutoPdfExtractor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	doOptOutReq := func(method, target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		rr := httptest.NewRecorder()
+		optOutSrv.Handler().ServeHTTP(rr, req)
+		return rr
+	}
+	rrBackup := doOptOutReq(http.MethodPost, "/api/v1/admin/backups")
 	if rrBackup.Code != http.StatusCreated {
-		t.Fatalf("POST /api/v1/admin/backups status=%d body=%s", rrBackup.Code, rrBackup.Body.String())
+		t.Fatalf("POST /api/v1/admin/backups (opt-out) status=%d body=%s", rrBackup.Code, rrBackup.Body.String())
 	}
 	var bResp struct {
 		BundleID string `json:"bundleId"`
@@ -122,7 +148,7 @@ func TestM42_HTTP_N04BackupCompletenessAndN06MultiFacilityHarmonization(t *testi
 		t.Fatalf("N-04 HTTP backup must report bundleComplete=false & missingReceiptDocuments=[doc-http-missing], got %s", rrBackup.Body.String())
 	}
 
-	rrStrict := doReq(http.MethodPost, "/api/v1/admin/backups?requireAllReceipts=true")
+	rrStrict := doOptOutReq(http.MethodPost, "/api/v1/admin/backups?requireAllReceipts=true")
 	if rrStrict.Code != http.StatusUnprocessableEntity || !strings.Contains(rrStrict.Body.String(), "MISSING_ORIGINAL_RECEIPT") {
 		t.Fatalf("N-04 strict HTTP backup expected 422 MISSING_ORIGINAL_RECEIPT, got status=%d body=%s", rrStrict.Code, rrStrict.Body.String())
 	}

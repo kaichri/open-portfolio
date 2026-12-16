@@ -440,12 +440,11 @@ func TestM41eFullFinancialRoundtripReceiptsCoinbaseAndCredit(t *testing.T) {
 		t.Fatalf("baseline credit mismatch: %+v", riskBefore.CalculatedModel)
 	}
 
-	// Create full backup requiring ALL import receipts!
+	// Create full backup (strict by default: all import receipts required!).
 	res, err := backup.CreateBackup(ctx, store, backup.Options{
-		BackupRootDir:            backupRoot,
-		ReceiptsDir:              srcReceipts,
-		ConfigFiles:              []string{srcCfg},
-		RequireAllImportReceipts: true,
+		BackupRootDir: backupRoot,
+		ReceiptsDir:   srcReceipts,
+		ConfigFiles:   []string{srcCfg},
 	})
 	if err != nil {
 		t.Fatalf("CreateBackup full: %v", err)
@@ -634,8 +633,8 @@ func TestM41eCrashRecoveryRollbackAtAllSwitchBoundariesAndLiveLock(t *testing.T)
 		expectNew bool
 	}
 	boundaries := []boundaryCase{
-		{"AfterStageVerified", func(e error) *backup.RestoreHooks { return &backup.RestoreHooks{AfterStageVerified: func() error { return e }} }, false},
-		{"AfterMovePrevious", func(e error) *backup.RestoreHooks { return &backup.RestoreHooks{AfterMovePrevious: func() error { return e }} }, false},
+		{"AfterPrepPrev", func(e error) *backup.RestoreHooks { return &backup.RestoreHooks{AfterPrepPrev: func() error { return e }} }, false},
+		{"AfterPublishTX", func(e error) *backup.RestoreHooks { return &backup.RestoreHooks{AfterPublishTX: func() error { return e }} }, false},
 		{"AfterSwapDB", func(e error) *backup.RestoreHooks { return &backup.RestoreHooks{AfterSwapDB: func() error { return e }} }, false},
 		{"AfterSwapReceipts", func(e error) *backup.RestoreHooks { return &backup.RestoreHooks{AfterSwapReceipts: func() error { return e }} }, false},
 		{"BeforeCommit", func(e error) *backup.RestoreHooks { return &backup.RestoreHooks{BeforeCommit: func() error { return e }} }, false},
@@ -653,14 +652,22 @@ func TestM41eCrashRecoveryRollbackAtAllSwitchBoundariesAndLiveLock(t *testing.T)
 			t.Run(bc.name+"_"+mode, func(t *testing.T) {
 				caseDir := filepath.Join(tmp, fmt.Sprintf("case-%s-%v", bc.name, simulateCrash))
 				caseDB, _ := createGen(caseDir, "100.00", "OLD-RECEIPT", "gen=OLD\n")
+				baseOpts := backup.RestoreOptions{
+					BackupDir:                  newBundle.BackupDir,
+					TargetDBPath:               caseDB,
+					TargetReceiptsDir:          filepath.Join(caseDir, "receipts"),
+					TargetConfigDir:            filepath.Join(caseDir, "config"),
+					AllowReplaceTargetReceipts: true,
+					AllowReplaceTargetConfig:   true,
+				}
+				plan, pErr := backup.PlanRestore(ctx, baseOpts)
+				if pErr != nil {
+					t.Fatalf("PlanRestore at %s: %v", bc.name, pErr)
+				}
+				baseOpts.ExpectedPlanDigest = plan.PlanDigest
+				baseOpts.Hooks = bc.buildHook(errInject)
 
-				_, err := backup.RestoreFull(ctx, backup.RestoreOptions{
-					BackupDir:         newBundle.BackupDir,
-					TargetDBPath:      caseDB,
-					TargetReceiptsDir: filepath.Join(caseDir, "receipts"),
-					TargetConfigDir:   filepath.Join(caseDir, "config"),
-					Hooks:             bc.buildHook(errInject),
-				})
+				_, err := backup.RestoreFull(ctx, baseOpts)
 				if err == nil {
 					t.Fatalf("expected injected failure at %s", bc.name)
 				}
@@ -673,7 +680,7 @@ func TestM41eCrashRecoveryRollbackAtAllSwitchBoundariesAndLiveLock(t *testing.T)
 					if bc.expectNew && action != "FINALIZED_COMMIT" {
 						t.Fatalf("expected FINALIZED_COMMIT at %s, got %s", bc.name, action)
 					}
-					if !bc.expectNew && bc.name != "AfterStageVerified" && action != "ROLLED_BACK" {
+					if !bc.expectNew && bc.name != "AfterPrepPrev" && action != "ROLLED_BACK" {
 						t.Fatalf("expected ROLLED_BACK at %s, got %s", bc.name, action)
 					}
 				}
@@ -797,9 +804,8 @@ CASH_CURRENCY: EUR
 		defer wg.Done()
 		<-start
 		res, err := backup.CreateBackup(ctx, store, backup.Options{
-			BackupRootDir:            backupRoot,
-			ReceiptsDir:              srcReceipts,
-			RequireAllImportReceipts: true,
+			BackupRootDir: backupRoot,
+			ReceiptsDir:   srcReceipts,
 		})
 		if err != nil {
 			errCh <- err

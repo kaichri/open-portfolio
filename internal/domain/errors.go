@@ -18,6 +18,7 @@ const (
 	ErrKindNotFound           ErrorKind = "NOT_FOUND"
 	ErrKindBusy               ErrorKind = "SERVICE_BUSY"
 	ErrKindUnauthorized       ErrorKind = "UNAUTHORIZED"
+	ErrKindForbidden          ErrorKind = "FORBIDDEN"
 	ErrKindPayloadTooLarge    ErrorKind = "PAYLOAD_TOO_LARGE"
 )
 
@@ -60,6 +61,10 @@ func BusyError(code, msg string, err error) *Error {
 
 func PayloadTooLargeError(code, msg string) *Error {
 	return &Error{Kind: ErrKindPayloadTooLarge, Code: code, Message: msg}
+}
+
+func ForbiddenError(code, msg string) *Error {
+	return &Error{Kind: ErrKindForbidden, Code: code, Message: msg}
 }
 
 func AsDomainError(err error) (*Error, bool) {

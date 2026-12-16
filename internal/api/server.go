@@ -32,16 +32,17 @@ import (
 )
 
 type Config struct {
-	Environment    string // "production" (default, fail-closed) or "development"
-	AuthToken      string // Required in production; when set, all /api/v1/* calls require Authorization: Bearer <token>
-	BackupDir      string
-	ReceiptsDir    string
-	ConfigFiles    []string
-	Timezone       string
-	SyntheticMode  bool // Only honored in development mode for opt-in synthetic Coinbase fixture client
-	SyntheticAsOf  string
-	Now            func() time.Time // Optional injectable clock for deterministic timezone/midnight testing (K09)
-	CoinbaseClient coinbase.ReadOnlyClient
+	Environment             string // "production" (default, fail-closed) or "development"
+	AuthToken               string // Required in production; when set, all /api/v1/* calls require Authorization: Bearer <token>
+	BackupDir               string
+	ReceiptsDir             string
+	ConfigFiles             []string
+	AllowIncompleteReceipts bool // Safe zero-value false = STRICT (fail-closed MISSING_ORIGINAL_RECEIPT); HTTP can NEVER weaken strict policy (B-13)
+	Timezone                string
+	SyntheticMode           bool // Only honored in development mode for opt-in synthetic Coinbase fixture client
+	SyntheticAsOf           string
+	Now                     func() time.Time // Optional injectable clock for deterministic timezone/midnight testing (K09)
+	CoinbaseClient          coinbase.ReadOnlyClient
 }
 
 type apiRoutePattern struct {
@@ -1175,12 +1176,48 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, domain.ValidationError("BACKUP_DIR_NOT_CONFIGURED", "backup directory is not configured"))
 		return
 	}
-	reqAllReceipts := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("requireAllReceipts")), "true")
+	// B-13 strict query validation order (422 before 403, before any staging or bundle creation!):
+	// Only single optional query parameter `requireAllReceipts` (true/false) is allowed.
+	q := r.URL.Query()
+	for k := range q {
+		if k != "requireAllReceipts" {
+			writeDomainError(w, r, domain.ValidationError("INVALID_QUERY_PARAMETER",
+				fmt.Sprintf("unsupported query parameter %q for backup creation", k)))
+			return
+		}
+	}
+	allowIncomplete := s.cfg.AllowIncompleteReceipts
+	if vals, present := q["requireAllReceipts"]; present {
+		if len(vals) != 1 {
+			writeDomainError(w, r, domain.ValidationError("INVALID_QUERY_PARAMETER",
+				"duplicate requireAllReceipts query parameter is not allowed"))
+			return
+		}
+		rawVal := strings.TrimSpace(vals[0])
+		switch {
+		case strings.EqualFold(rawVal, "true"):
+			// Tightening to strict is always permitted.
+			allowIncomplete = false
+		case strings.EqualFold(rawVal, "false"):
+			// HTTP can NEVER weaken a server-configured strict policy (N-09, B-13)!
+			if !s.cfg.AllowIncompleteReceipts {
+				writeDomainError(w, r, domain.ForbiddenError("BACKUP_POLICY_STRICT_ENFORCED",
+					"server backup policy requires all original receipts; HTTP cannot weaken strict policy"))
+				return
+			}
+			allowIncomplete = true
+		default:
+			writeDomainError(w, r, domain.ValidationError("INVALID_QUERY_PARAMETER",
+				fmt.Sprintf("invalid requireAllReceipts value %q: only 'true' or 'false' allowed", vals[0])))
+			return
+		}
+	}
+
 	res, err := backup.CreateBackup(r.Context(), s.store, backup.Options{
-		BackupRootDir:            s.cfg.BackupDir,
-		ReceiptsDir:              s.cfg.ReceiptsDir,
-		ConfigFiles:              s.cfg.ConfigFiles,
-		RequireAllImportReceipts: reqAllReceipts,
+		BackupRootDir:           s.cfg.BackupDir,
+		ReceiptsDir:             s.cfg.ReceiptsDir,
+		ConfigFiles:             s.cfg.ConfigFiles,
+		AllowIncompleteReceipts: allowIncomplete,
 	})
 	if err != nil {
 		writeDomainError(w, r, err)
@@ -1353,6 +1390,8 @@ func writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
 			status = http.StatusServiceUnavailable
 		case domain.ErrKindUnauthorized:
 			status = http.StatusUnauthorized
+		case domain.ErrKindForbidden:
+			status = http.StatusForbidden
 		case domain.ErrKindPayloadTooLarge:
 			status = http.StatusRequestEntityTooLarge
 		}
