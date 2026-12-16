@@ -64,9 +64,10 @@ func readLinuxProcRSS() (vmRSS, vmHWM string) {
 // - 20,000 synthetic bookings spanning 10 years, 10 instruments (Flatex + Coinbase + USD FX + lending rule change + credit draw)
 // - Verifies financial correctness BEFORE timing
 // - Measures real HTTP end-to-end (including JSON serialization) over loopback httptest.Server:
-//   * >= 30 independent COLD runs per endpoint (application caches cleared before every cold run!)
-//   * >= 100 WARM runs per endpoint
-//   * Exact nearest-rank p50, p95 (rank ceil(0.95*n)), and p99 (rank ceil(0.99*n))
+//   - >= 30 independent COLD runs per endpoint (application caches cleared before every cold run!)
+//   - >= 100 WARM runs per endpoint
+//   - Exact nearest-rank p50, p95 (rank ceil(0.95*n)), and p99 (rank ceil(0.99*n))
+//
 // - Verifies explicit cache hit + cache invalidation upon mutation
 // - Measures 20k/10y Backup Size, Backup Duration, Restore Duration, WAL behavior, Go Heap & Process RSS!
 func TestM41fK39Formal20k10yHTTPAndBackupBenchmark(t *testing.T) {

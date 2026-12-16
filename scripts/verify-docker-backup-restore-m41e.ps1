@@ -44,6 +44,8 @@ $portA     = Get-FreeLoopbackPort
 $portAOpt  = Get-FreeLoopbackPort
 $portB     = Get-FreeLoopbackPort
 $prodToken = "synthetic-drill-token-$runSuffix"
+$prodOwnerHash = '$argon2id$v=19$m=19456,t=1,p=1$hOefkFUnv3a4W8PsRHAT5g$DqySeaVaTF32bKrplhjSTvZZBVcZimSMRouiaVhc40s'
+$prodOwnerPassword = "M5-Synthetic-Test-Passphrase-2026!"
 
 Write-Host "==> Isolated M4.3a Drill Identity: IMAGE=$imageTag SRC_VOL=$srcVol DST_VOL=$dstVol BK_VOL=$bkVol"
 
@@ -188,6 +190,7 @@ try {
         -e OPENPORTFOLIO_ENV=production `
         -e OPENPORTFOLIO_SEED_SYNTHETIC=false `
         -e "OPENPORTFOLIO_AUTH_TOKEN=$prodToken" `
+        -e "OPENPORTFOLIO_OWNER_PASSWORD_HASH=$prodOwnerHash" `
         -e OPENPORTFOLIO_DB_PATH=/data/openportfolio.sqlite `
         -e OPENPORTFOLIO_RECEIPTS_DIR=/data/receipts `
         $imageTag serve | Out-Null
@@ -206,7 +209,11 @@ try {
     $unauth = Invoke-HttpStatusAndBody -Method "GET" -Uri "$baseB/api/v1/summary?scope=all&asOf=2026-12-11"
     if ($unauth.Status -ne 401) { throw "Expected 401 without token in prod mode, got $($unauth.Status)" }
 
-    $authHdr = @{ Authorization = "Bearer $prodToken" }
+    $loginBody = @{ username = "owner"; password = $prodOwnerPassword } | ConvertTo-Json -Compress
+    $loginResp = Invoke-WebRequest -Method Post -Uri "$baseB/api/v1/auth/login" -ContentType "application/json" -Body $loginBody -UseBasicParsing
+    $setCookieB = (($loginResp.Headers["Set-Cookie"] | Select-Object -First 1) -split ";")[0]
+    if (-not $setCookieB.StartsWith("__Host-openportfolio_session=")) { throw "Production login did not set session cookie" }
+    $authHdr = @{ Cookie = $setCookieB }
     $sumB  = Invoke-RestMethod -Uri "$baseB/api/v1/summary?scope=all&asOf=2026-12-11" -Headers $authHdr
     $posB  = Invoke-RestMethod -Uri "$baseB/api/v1/positions?scope=all&asOf=2026-12-11" -Headers $authHdr
     $actB  = Invoke-RestMethod -Uri "$baseB/api/v1/activities?limit=500" -Headers $authHdr

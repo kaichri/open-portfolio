@@ -22,9 +22,9 @@ import (
 func m43bStrPtr(s string) *string { return &s }
 
 // TestM43b_N11_N12_MultiFacilityListAndCollateralScoping verifies:
-// - N-11: GET /api/v1/credit-facilities lists facilities deterministically with collateralAccountIds.
-// - N-12: GET /api/v1/credit?facilityId=... scopes eligiblePositions strictly to the selected facility's
-//         assigned Flatex collateral accounts (matching Summary, /credit/collateral, /credit/risk, and custom views).
+//   - N-11: GET /api/v1/credit-facilities lists facilities deterministically with collateralAccountIds.
+//   - N-12: GET /api/v1/credit?facilityId=... scopes eligiblePositions strictly to the selected facility's
+//     assigned Flatex collateral accounts (matching Summary, /credit/collateral, /credit/risk, and custom views).
 func TestM43b_N11_N12_MultiFacilityListAndCollateralScoping(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()

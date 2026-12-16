@@ -23,12 +23,12 @@ import (
 )
 
 // TestM43a_T22_StrictPolicyHTTPAndCLISeparation verifies N-09 / N-21 / B-13 / B-15 / D-14 / T-22:
-// - ParseRequireAllReceiptsEnv matrix (default strict, true/false case-insensitive, invalid rejected).
-// - Bare api.Config{} & backup.Options{} default to STRICT.
-// - HTTP 422 query validation matrix BEFORE 403; HTTP 403 precedence over missing receipts (0 staging/bundle!).
-// - HTTP verify accepts marked-incomplete 2.1 bundle and rejects v1.0/v2.0.
-// - Real CLI binary: stdout is 100% pure JSON, stderr carries slog logs/warnings (N-21);
-//   restore --dry-run exits 0 (allowed) / 3 (blocked) / 1 (error); --confirm-plan executes cleanly.
+//   - ParseRequireAllReceiptsEnv matrix (default strict, true/false case-insensitive, invalid rejected).
+//   - Bare api.Config{} & backup.Options{} default to STRICT.
+//   - HTTP 422 query validation matrix BEFORE 403; HTTP 403 precedence over missing receipts (0 staging/bundle!).
+//   - HTTP verify accepts marked-incomplete 2.1 bundle and rejects v1.0/v2.0.
+//   - Real CLI binary: stdout is 100% pure JSON, stderr carries slog logs/warnings (N-21);
+//     restore --dry-run exits 0 (allowed) / 3 (blocked) / 1 (error); --confirm-plan executes cleanly.
 func TestM43a_T22_StrictPolicyHTTPAndCLISeparation(t *testing.T) {
 	// 1. ParseRequireAllReceiptsEnv matrix (returns allowIncomplete bool: false=STRICT, true=opt-out).
 	for _, tc := range []struct {

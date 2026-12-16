@@ -58,6 +58,36 @@ Schreiboperationen für Kontostammdaten und fachliche Regelsätze werden beim Sp
   - Regel-, Zins-, Meldungs- & Szenarioverwaltung: `GET/POST /api/v1/credit/lending-factors`, `GET/POST /api/v1/credit/rates`, `GET/POST /api/v1/credit/reported-snapshots`, `GET/POST /api/v1/credit/scenarios`, `DELETE /api/v1/credit/scenarios/{id}`.
   - Performance / XIRR (`K10`, `N-13`–`N-15`): `GET /api/v1/performance` berechnet TWR als primäre Renditekennzahl und IZF/XIRR kontextgebunden mit begrenztem Rechenbudget (`ComputeXIRRContext`). Bei `S > 8` Vorzeichenwechseln, mehrdeutigen Zahlungsströmen oder überschrittenem Rechenbudget liefert das API niemals eine unbewiesene Rendite, sondern `izfPct: null` mit transparentem Status (`MULTIPLE_SOLUTIONS`, `AMBIGUOUS_ROOT`, `NUMERICAL_LIMIT`, `UNAVAILABLE` / `COMPUTATION_BUDGET_EXCEEDED` bzw. `COMPUTATION_CANCELED`).
 
+## Authentifizierung und Session-Vertrag (M5, implementiert)
+
+Genau ein Owner-Konto (`owner`), kein Registrierungsendpunkt, keine Rollenverwaltung. Argon2id-PHC-String
+(`m=65536,t=3,p=2`) wird in Produktion per `OPENPORTFOLIO_OWNER_PASSWORD_HASH` oder
+`OPENPORTFOLIO_OWNER_PASSWORD_HASH_FILE` bereitgestellt (Compose-Secret außerhalb Git); der Start ohne
+gültigen Hash ist fail-closed.
+
+| Pfad | Methode | Vertrag |
+| --- | --- | --- |
+| `/api/v1/auth/session` | GET | Öffentlich. `200 {"authenticated": true, "username": "owner", "csrfToken": "...", "expiresAt": "..."}` bei gültigem Sitzungscookie, sonst `200 {"authenticated": false}` (abgelaufenes/ungültiges Cookie wird gelöscht und mit `"expired": true` markiert). Im Entwicklungs-Komfortmodus ohne konfigurierte Zugangsdaten `authenticated: true` für lokale Tests. |
+| `/api/v1/auth/login` | POST | Öffentlich; JSON `{"username":"owner","password":"..."}` (max. 8 KiB). Fehler generisch `401 INVALID_CREDENTIALS` (identisch für falschen Benutzer/Passwort, keine Credential-Echos); Rate-Limit `429 LOGIN_RATE_LIMITED` mit `Retry-After` (Standard: 5 Fehlversuche/Client und 20 global pro 15 min Sliding Window, in-memory). Erfolg rotiert eine vorhandene Sitzung und setzt `Set-Cookie: __Host-openportfolio_session=...; Path=/; HttpOnly; Secure; SameSite=Strict` (Sitzungslaufzeit Standard 12h, `OPENPORTFOLIO_SESSION_TTL` max. 720h). |
+| `/api/v1/auth/logout` | POST | Idempotent `204`; bei gültiger Sitzung CSRF-Pflicht (`X-CSRF-Token`), widerruft serverseitige Sitzung und löscht das Cookie. |
+
+- **Sitzungen:** Tabelle `owner_sessions` (Migration `0008`), nur SHA-256-Hash des Tokens gespeichert,
+  `credential_fingerprint` bindet Sitzungen an den aktuellen Passwort-Hash (Passwortwechsel invalidiert
+  alle Sitzungen). Abgelaufen/widerrufen → `401 UNAUTHORIZED` und Cookie-Löschung.
+- **CSRF:** Alle zustandsändernden `/api/v1/*`-Anfragen mit Sitzungscookie benötigen den passenden
+  Header `X-CSRF-Token` (sonst `403 CSRF_INVALID`). `GET`/`HEAD`/`OPTIONS` sind ausgenommen.
+- **Abdeckung:** Alle `/api/v1/*`-Endpunkte außer den Auth-Endpunkten benötigen Authentifizierung;
+  `/healthz` und die statische PWA-Hülle sind öffentlich (ohne private Daten). API-Antworten bleiben
+  `Cache-Control: no-store`; es werden keine CORS-Header gesendet (Same-Origin).
+- **Technisches Bearer-Token:** `OPENPORTFOLIO_AUTH_TOKEN` (Produktion ≥ 32 Zeichen) ist in Produktion
+  ausschließlich für `POST /api/v1/admin/backups` und `POST /api/v1/admin/backups/verify` zulässig
+  (sonst `403 TECHNICAL_TOKEN_SCOPE_FORBIDDEN`). In der Entwicklung behält es optional vollen API-Zugriff
+  für lokale Werkzeuge/Tests. Keine Vermischung mit Browser-Sitzungen oder der künftigen M6-MCP-Authentifizierung.
+- **Proxy-Header:** `X-Forwarded-Proto` und `X-Forwarded-For` werden nur von Quellen aus
+  `OPENPORTFOLIO_TRUSTED_PROXIES` ausgewertet (Default leer = ignorieren). Rechtestes `X-Forwarded-Proto`
+  steuert HTTPS-Erkennung/HSTS; rechteste nicht vertrauenswürdige `X-Forwarded-For`-Adresse bestimmt den
+  Rate-Limit-Client. Cookie-`Secure` ist in Produktion unabhängig davon immer aktiv.
+
 ## MCP-Endpunkt & optionale CK-MCP-Integration (M6)
 
 Privater **Streamable-HTTP-Endpunkt `/mcp`** als integraler Bestandteil desselben OpenPortfolio-Go-Binarys und Single-Containers (kein zusätzlicher OpenPortfolio-Container). Direkte MCP-Anbindung sowie optionaler **CK-MCP-Adapter**, damit externe KI-Clients (z. B. ChatGPT, Gemini, OpenClaw) das Portfolio abfragen, abgleichen und nach entsprechender Autorisierung aktualisieren können. OpenPortfolio bleibt jederzeit vollständig unabhängig von externen KI-Diensten funktionsfähig.

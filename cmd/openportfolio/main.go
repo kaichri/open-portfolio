@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"dev.openportfolio/app/internal/api"
+	"dev.openportfolio/app/internal/auth"
 	"dev.openportfolio/app/internal/backup"
 	"dev.openportfolio/app/internal/db"
 	"dev.openportfolio/app/internal/imports"
@@ -47,10 +49,37 @@ func main() {
 		os.Exit(runRestoreCLI(os.Args[2:]))
 	case "recover-restore":
 		os.Exit(runRecoverRestoreCLI(os.Args[2:]))
+	case "hash-password":
+		os.Exit(runHashPasswordCLI())
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q (supported: serve, backup, verify-backup, restore, recover-restore)\n", cmd)
+		fmt.Fprintf(os.Stderr, "unknown command %q (supported: serve, backup, verify-backup, restore, recover-restore, hash-password)\n", cmd)
 		os.Exit(2)
 	}
+}
+
+func runHashPasswordCLI() int {
+	const maxInputBytes = 4096
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, maxInputBytes+1))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "failed to read password from stdin")
+		return 1
+	}
+	if len(raw) > maxInputBytes {
+		fmt.Fprintf(os.Stderr, "password input exceeds %d bytes\n", maxInputBytes)
+		return 1
+	}
+	password := strings.TrimRight(string(raw), "\r\n")
+	if strings.ContainsAny(password, "\r\n") {
+		fmt.Fprintln(os.Stderr, "provide exactly one password line on stdin")
+		return 1
+	}
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		return 1
+	}
+	fmt.Fprintln(os.Stdout, hash)
+	return 0
 }
 
 func runServeCLI(args []string) int {
@@ -108,10 +137,47 @@ func runServe() error {
 	if env != "production" && env != "development" {
 		return fmt.Errorf("invalid OPENPORTFOLIO_ENV %q: only 'production' or 'development' allowed", env)
 	}
-	authToken := strings.TrimSpace(os.Getenv("OPENPORTFOLIO_AUTH_TOKEN"))
-	if env == "production" && authToken == "" {
-		return errors.New("refusing to start in production mode without OPENPORTFOLIO_AUTH_TOKEN configured")
+	authToken, err := loadSecretEnv("OPENPORTFOLIO_AUTH_TOKEN")
+	if err != nil {
+		return err
 	}
+	ownerPasswordHash, err := loadSecretEnv("OPENPORTFOLIO_OWNER_PASSWORD_HASH")
+	if err != nil {
+		return err
+	}
+	if env == "production" && ownerPasswordHash == "" {
+		return errors.New("refusing to start in production mode without OPENPORTFOLIO_OWNER_PASSWORD_HASH configured")
+	}
+	if env == "production" && authToken != "" && len(authToken) < 32 {
+		return errors.New("OPENPORTFOLIO_AUTH_TOKEN must be at least 32 characters in production")
+	}
+	if ownerPasswordHash != "" {
+		if _, err := auth.ParsePasswordHash(ownerPasswordHash); err != nil {
+			return fmt.Errorf("invalid OPENPORTFOLIO_OWNER_PASSWORD_HASH: %w", err)
+		}
+	}
+	sessionTTL := time.Duration(0)
+	if rawTTL := strings.TrimSpace(os.Getenv("OPENPORTFOLIO_SESSION_TTL")); rawTTL != "" {
+		d, err := time.ParseDuration(rawTTL)
+		if err != nil || d <= 0 || d > 30*24*time.Hour {
+			return fmt.Errorf("invalid OPENPORTFOLIO_SESSION_TTL %q", rawTTL)
+		}
+		sessionTTL = d
+	}
+	devInsecureCookie := false
+	if rawSecure := strings.ToLower(strings.TrimSpace(os.Getenv("OPENPORTFOLIO_COOKIE_SECURE"))); rawSecure != "" {
+		switch rawSecure {
+		case "true", "1":
+		case "false", "0":
+			if env != "development" {
+				return errors.New("OPENPORTFOLIO_COOKIE_SECURE=false is only allowed in development mode")
+			}
+			devInsecureCookie = true
+		default:
+			return fmt.Errorf("invalid OPENPORTFOLIO_COOKIE_SECURE %q", rawSecure)
+		}
+	}
+	trustedProxies := parseCSVEnv("OPENPORTFOLIO_TRUSTED_PROXIES")
 	seedRequested := strings.EqualFold(strings.TrimSpace(os.Getenv("OPENPORTFOLIO_SEED_SYNTHETIC")), "true")
 	if seedRequested && env != "development" {
 		return errors.New("refusing OPENPORTFOLIO_SEED_SYNTHETIC=true outside explicit development mode")
@@ -185,6 +251,10 @@ func runServe() error {
 	srv, err := api.NewServer(store, api.Config{
 		Environment:             env,
 		AuthToken:               authToken,
+		OwnerPasswordHash:       ownerPasswordHash,
+		SessionTTL:              sessionTTL,
+		TrustedProxyCIDRs:       trustedProxies,
+		DevInsecureCookie:       devInsecureCookie,
 		BackupDir:               backupDir,
 		ReceiptsDir:             layout.ReceiptsPath(),
 		ConfigFiles:             cfgFiles,
@@ -206,12 +276,18 @@ func runServe() error {
 	}
 
 	errCh := make(chan error, 1)
+	authMode := "development-disabled"
+	if ownerPasswordHash != "" {
+		authMode = "owner-session"
+	} else if authToken != "" {
+		authMode = "development-bearer"
+	}
 	go func() {
 		slog.Info("openportfolio listening",
 			"addr", listenAddr,
 			"pdfExtractor", extractor.BackendName(),
 			"timezone", tz,
-			"authEnabled", authToken != "",
+			"authMode", authMode,
 			"backupStrictReceipts", !allowIncomplete,
 		)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -476,6 +552,36 @@ func parseConfigFilesEnv() []string {
 		}
 	}
 	return cfgFiles
+}
+
+func parseCSVEnv(name string) []string {
+	var out []string
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return out
+	}
+	for _, part := range strings.Split(raw, ",") {
+		if v := strings.TrimSpace(part); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// loadSecretEnv reads NAME directly or, if unset, the content of the file referenced by NAME_FILE.
+func loadSecretEnv(name string) (string, error) {
+	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		return v, nil
+	}
+	path := strings.TrimSpace(os.Getenv(name + "_FILE"))
+	if path == "" {
+		return "", nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read %s_FILE: %w", name, err)
+	}
+	return strings.TrimSpace(string(raw)), nil
 }
 
 func envOr(key, fallback string) string {

@@ -10,6 +10,7 @@ import {
 } from '@/lib/valuationDate';
 import { formatDateAT, formatEUR, formatPercent, formatQuantity } from '@/lib/format';
 import { ApiProblemError } from '@/lib/api';
+import { sanitizeNextPath } from '@/lib/nextPath';
 import { ThemeProvider } from '@/lib/theme';
 import { Panel, QueryErrorPanel, StatusBadge } from '@/components/ui/primitives';
 import { FinancingPage } from '@/pages/FinancingPage';
@@ -204,4 +205,16 @@ test('N-11: FinancingPage renders unknown facilityId recovery with available fac
   );
   assert.match(html, /Ausgewählte Kreditfazilität nicht gefunden/);
   assert.match(html, /Flatex Kreditlinie A/);
+});
+
+test('M5: sanitizeNextPath allows only same-origin app paths and rejects open redirects', () => {
+  assert.equal(sanitizeNextPath('/positions?scope=flatex&asOf=2026-12-11'), '/positions?scope=flatex&asOf=2026-12-11');
+  assert.equal(sanitizeNextPath('/overview?scope=all'), '/overview?scope=all');
+  assert.equal(sanitizeNextPath('https://evil.example/phish'), '/overview?scope=all');
+  assert.equal(sanitizeNextPath('//evil.example'), '/overview?scope=all');
+  assert.equal(sanitizeNextPath('/\\evil.example'), '/overview?scope=all');
+  assert.equal(sanitizeNextPath('/login?next=/overview'), '/overview?scope=all');
+  assert.equal(sanitizeNextPath(undefined), '/overview?scope=all');
+  assert.equal(sanitizeNextPath(''), '/overview?scope=all');
+  assert.equal(sanitizeNextPath('/positions\nLocation:https://evil.example'), '/overview?scope=all');
 });

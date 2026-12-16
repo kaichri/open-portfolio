@@ -10,6 +10,7 @@ import {
   Landmark,
   Layers,
   LayoutDashboard,
+  LogOut,
   Menu,
   Monitor,
   Moon,
@@ -21,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { useAuth } from '@/lib/auth';
 import { useTheme, type ThemeMode } from '@/lib/theme';
 import {
   useAccounts,
@@ -77,6 +79,7 @@ export function AppShell({
   children: React.ReactNode;
 }) {
   const { mode, setMode } = useTheme();
+  const auth = useAuth();
   const { asOf, isHistorical, syntheticMode, timezone, setAsOf, resetAsOf } = useValuationDate();
   const navSearch = isHistorical ? { scope, asOf } : { scope };
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -162,6 +165,11 @@ export function AppShell({
     if (scope === `view:${id}`) {
       onScopeChange('all');
     }
+  };
+
+  const handleLogout = async () => {
+    await auth.logout();
+    window.location.replace('/login');
   };
 
   return (
@@ -298,6 +306,17 @@ export function AppShell({
             Darstellung
           </div>
           <ThemeToggleGroup mode={mode} setMode={setMode} />
+          <div className="mt-3 flex items-center justify-between gap-2 border-t border-[var(--op-divider)]/60 pt-2.5">
+            <span className="truncate px-1 text-[11px] text-[var(--op-muted)]">{auth.username ?? 'owner'}</span>
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="inline-flex min-h-[32px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium text-[var(--op-muted)] transition-colors hover:bg-[var(--op-surface-subtle)] hover:text-[var(--op-text)]"
+            >
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+              Abmelden
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -412,6 +431,17 @@ export function AppShell({
                   Darstellung
                 </div>
                 <ThemeToggleGroup mode={mode} setMode={setMode} />
+                <div className="mt-3 flex items-center justify-between gap-2 border-t border-[var(--op-divider)]/60 pt-2.5">
+                  <span className="truncate px-1 text-[11px] text-[var(--op-muted)]">{auth.username ?? 'owner'}</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleLogout()}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-[6px] px-2 text-[12.5px] font-medium text-[var(--op-muted)] hover:bg-[var(--op-surface-subtle)] hover:text-[var(--op-text)]"
+                  >
+                    <LogOut className="h-4 w-4" aria-hidden="true" />
+                    Abmelden
+                  </button>
+                </div>
               </div>
             </motion.div>
           </div>

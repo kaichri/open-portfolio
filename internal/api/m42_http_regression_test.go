@@ -32,22 +32,22 @@ func TestM42_HTTP_N04BackupCompletenessAndN06MultiFacilityHarmonization(t *testi
 	}
 	defer store.Close()
 
-	token := "m42-synthetic-auth-token-0123456789"
 	srv, err := api.NewServer(store, api.Config{
-		Environment: "production",
-		AuthToken:   token,
-		BackupDir:   backupDir,
-		ReceiptsDir: receiptsDir,
-		Timezone:    "Europe/Vienna",
+		Environment:       "production",
+		OwnerPasswordHash: m5TestOwnerHash,
+		BackupDir:         backupDir,
+		ReceiptsDir:       receiptsDir,
+		Timezone:          "Europe/Vienna",
 	}, imports.NewAutoPdfExtractor())
 	if err != nil {
 		t.Fatal(err)
 	}
 	handler := srv.Handler()
+	sess := loginOwnerThroughHandler(t, handler)
 
 	doReq := func(method, target string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, target, nil)
-		req.Header.Set("Authorization", "Bearer "+token)
+		sess.apply(req)
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
 		return rr

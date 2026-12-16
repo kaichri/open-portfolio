@@ -10,7 +10,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
-interface IsolatedServer {
+export interface IsolatedServer {
   baseURL: string;
   dataDir: string;
   stop: () => Promise<void>;
@@ -69,7 +69,10 @@ async function waitForHealth(baseURL: string, child: ChildProcess, stderrChunks:
   throw new Error(`Timed out waiting for ${baseURL}/healthz: ${stderrChunks.join('')}`);
 }
 
-async function startIsolatedServer(label: string): Promise<IsolatedServer> {
+export async function startIsolatedServer(
+  label: string,
+  extraEnv: Record<string, string> = {},
+): Promise<IsolatedServer> {
   const binPath = resolveBinaryPath();
   const port = await getFreePort();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), `op-pw-${label}-`));
@@ -86,6 +89,7 @@ async function startIsolatedServer(label: string): Promise<IsolatedServer> {
       OPENPORTFOLIO_DATA_DIR: dataDir,
       OPENPORTFOLIO_AUTH_TOKEN: '',
       OPENPORTFOLIO_TIMEZONE: 'Europe/Vienna',
+      ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

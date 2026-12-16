@@ -911,13 +911,13 @@ func TestProductionModeRefusesUnprotectedEndpoints(t *testing.T) {
 		AuthToken:   "",
 		BackupDir:   filepath.Join(dir, "backups"),
 	}, imports.NewAutoPdfExtractor()); err == nil {
-		t.Fatal("production mode must refuse to start without AuthToken")
+		t.Fatal("production mode must refuse to start without owner password hash")
 	}
 	if _, err := api.NewServer(store, api.Config{
 		Environment: "", // default is production
 		AuthToken:   "",
 		BackupDir:   filepath.Join(dir, "backups"),
 	}, imports.NewAutoPdfExtractor()); err == nil {
-		t.Fatal("default environment (production) must refuse to start without AuthToken")
+		t.Fatal("default environment (production) must refuse to start without owner password hash")
 	}
 }

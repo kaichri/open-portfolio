@@ -5,11 +5,14 @@ import {
   Navigate,
   Outlet,
   useNavigate,
+  useRouterState,
   useSearch,
 } from '@tanstack/react-router';
 import type { PortfolioScope } from '@/lib/api';
+import { useAuth } from '@/lib/auth';
 import { isValidISODate, ValuationDateProvider } from '@/lib/valuationDate';
 import { AppShell } from '@/components/layout/AppShell';
+import { LoginPage } from '@/pages/LoginPage';
 import { OverviewPage } from '@/pages/OverviewPage';
 import { PositionsPage } from '@/pages/PositionsPage';
 import { PositionDetailPage } from '@/pages/PositionDetailPage';
@@ -25,6 +28,8 @@ interface GlobalSearch {
   assetClass?: string;
   asOf?: string;
   facilityId?: string;
+  next?: string;
+  reason?: string;
 }
 
 function validateScope(raw: unknown): PortfolioScope {
@@ -41,11 +46,26 @@ const rootRoute = createRootRoute({
     assetClass: typeof search.assetClass === 'string' ? search.assetClass : undefined,
     asOf: isValidISODate(search.asOf) ? search.asOf : undefined,
     facilityId: typeof search.facilityId === 'string' && search.facilityId.trim() !== '' ? search.facilityId.trim() : undefined,
+    next: typeof search.next === 'string' ? search.next : undefined,
+    reason: search.reason === 'expired' ? 'expired' : undefined,
   }),
   component: RootLayout,
 });
 
+function AuthLoadingScreen() {
+  return (
+    <main
+      role="status"
+      className="flex min-h-screen items-center justify-center bg-[var(--op-bg)] text-[13px] text-[var(--op-muted)]"
+    >
+      Sitzung wird geprüft…
+    </main>
+  );
+}
+
 function RootLayout() {
+  const auth = useAuth();
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { scope, asOf } = useSearch({ from: rootRoute.id });
   const navigate = useNavigate();
 
@@ -63,6 +83,24 @@ function RootLayout() {
     });
   };
 
+  if (pathname === '/login') {
+    return <Outlet />;
+  }
+  if (auth.status === 'loading') {
+    return <AuthLoadingScreen />;
+  }
+  if (auth.status === 'unauthenticated') {
+    const current =
+      typeof window !== 'undefined' ? window.location.pathname + window.location.search : '/overview?scope=all';
+    return (
+      <Navigate
+        to="/login"
+        search={{ scope: 'all', next: current, reason: auth.expired ? 'expired' : undefined }}
+        replace
+      />
+    );
+  }
+
   return (
     <ValuationDateProvider urlAsOf={asOf} onUrlAsOfChange={onAsOfChange}>
       <AppShell scope={scope} onScopeChange={onScopeChange}>
@@ -71,6 +109,24 @@ function RootLayout() {
     </ValuationDateProvider>
   );
 }
+
+interface LoginSearch {
+  next?: string;
+  reason?: string;
+}
+
+const loginRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/login',
+  validateSearch: (search: Record<string, unknown>): LoginSearch => ({
+    next: typeof search.next === 'string' ? search.next : undefined,
+    reason: search.reason === 'expired' ? 'expired' : undefined,
+  }),
+  component: function LoginRouteComponent() {
+    const search = loginRoute.useSearch();
+    return <LoginPage next={search.next} reason={search.reason} />;
+  },
+});
 
 const indexRoute = createRoute({
   getParentRoute: () => rootRoute,
@@ -175,6 +231,7 @@ const financingRoute = createRoute({
 });
 
 const routeTree = rootRoute.addChildren([
+  loginRoute,
   indexRoute,
   overviewRoute,
   positionsRoute,

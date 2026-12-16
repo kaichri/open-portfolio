@@ -53,10 +53,10 @@ func openM41fTestServer(t *testing.T, cfg api.Config) (*db.Store, *api.Server) {
 }
 
 // TestK32K33SPAFallback404SecurityHeadersAnd405Allow verifies:
-// - K32: missing static asset (/assets/missing.js) returns 404, never 200 text/html SPA fallback;
-//        valid client-side route (/positions) still returns 200 text/html.
-// - K33: HTML responses emit strict Content-Security-Policy & Permissions-Policy headers;
-//        wrong HTTP method on known /api/v1/* route returns 405 Method Not Allowed with Allow header.
+//   - K32: missing static asset (/assets/missing.js) returns 404, never 200 text/html SPA fallback;
+//     valid client-side route (/positions) still returns 200 text/html.
+//   - K33: HTML responses emit strict Content-Security-Policy & Permissions-Policy headers;
+//     wrong HTTP method on known /api/v1/* route returns 405 Method Not Allowed with Allow header.
 func TestK32K33SPAFallback404SecurityHeadersAnd405Allow(t *testing.T) {
 	_, srv := openM41fTestServer(t, api.Config{})
 
@@ -324,11 +324,11 @@ func TestK36ReservedPresetCannotBeOverwritten(t *testing.T) {
 }
 
 // TestM41fGoldenCasesJSONDrivenAndK21CounterProof verifies K35 & K21:
-// - Dynamically executes GC-01, GC-02, GC-03, GC-05, GC-06 (isolated & in-sequence), and GC-07 using the
-//   actual inputs and expected outputs parsed from docs/contracts/m0-golden-cases.json (changing any expected value
-//   in the JSON file breaks this test!).
-// - Counter-proof for K21: repeated FIFO rebuilds of same-day multi-lot buys + sells produce identical deterministic
-//   lot consumption and cost basis regardless of newly generated lot UUIDs.
+//   - Dynamically executes GC-01, GC-02, GC-03, GC-05, GC-06 (isolated & in-sequence), and GC-07 using the
+//     actual inputs and expected outputs parsed from docs/contracts/m0-golden-cases.json (changing any expected value
+//     in the JSON file breaks this test!).
+//   - Counter-proof for K21: repeated FIFO rebuilds of same-day multi-lot buys + sells produce identical deterministic
+//     lot consumption and cost basis regardless of newly generated lot UUIDs.
 func TestM41fGoldenCasesJSONDrivenAndK21CounterProof(t *testing.T) {
 	ctx := context.Background()
 	rawGC, err := os.ReadFile(filepath.Join("..", "..", "docs", "contracts", "m0-golden-cases.json"))

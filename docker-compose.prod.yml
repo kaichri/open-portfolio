@@ -1,0 +1,80 @@
+name: openportfolio
+
+# OpenPortfolio · eigenständiges Produktionsprofil für die Synology DS423+
+#
+# Vor dem Start zu bestätigende Betreiberparameter (siehe docs/operations/nas-deployment.md):
+#   OPENPORTFOLIO_LOOPBACK_PORT               freier Loopback-Port auf der NAS für den Synology Reverse Proxy
+#   OPENPORTFOLIO_ENV_FILE                    Pfad zur privaten Env-Datei AUSSERHALB von Git (z. B. 0600)
+#   OPENPORTFOLIO_OWNER_PASSWORD_HASH_FILE    Pfad zur privaten Datei mit dem Argon2id-PHC-Hash (AUSSERHALB von Git)
+#   OPENPORTFOLIO_IMAGE                       versionskontrolliertes Image-Tag (Default openportfolio:v0.1.0)
+#   OPENPORTFOLIO_VERSION / OPENPORTFOLIO_REVISION  OCI-Labels beim Build
+#   OPENPORTFOLIO_DATA_VOLUME / OPENPORTFOLIO_BACKUP_VOLUME  optional abweichende Volume-Namen
+#
+# Kein Docker-Socket, keine zusätzlichen Host-Mounts, keine öffentliche Portfreigabe.
+# Der interne HTTP-Port 8080 wird ausschließlich an 127.0.0.1 gebunden.
+# Der Owner-Passwort-Hash wird als Compose-Secret gemountet, damit Compose keine $-Zeichen
+# im PHC-String interpretiert.
+
+services:
+  openportfolio:
+    image: "${OPENPORTFOLIO_IMAGE:-openportfolio:v0.1.0}"
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        OPENPORTFOLIO_VERSION: "${OPENPORTFOLIO_VERSION:-v0.1.0}"
+        OPENPORTFOLIO_REVISION: "${OPENPORTFOLIO_REVISION:-unknown}"
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 1.0
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    env_file:
+      - "${OPENPORTFOLIO_ENV_FILE:?Set OPENPORTFOLIO_ENV_FILE to the private operator env file outside git}"
+    environment:
+      OPENPORTFOLIO_ENV: "production"
+      OPENPORTFOLIO_LISTEN_ADDR: ":8080"
+      OPENPORTFOLIO_DATA_DIR: "/data"
+      OPENPORTFOLIO_DB_PATH: "/data/openportfolio.sqlite"
+      OPENPORTFOLIO_RECEIPTS_DIR: "/data/receipts"
+      OPENPORTFOLIO_CONFIG_DIR: "/data/config"
+      OPENPORTFOLIO_BACKUP_DIR: "/backups"
+      OPENPORTFOLIO_TIMEZONE: "${OPENPORTFOLIO_TIMEZONE:-Europe/Vienna}"
+      OPENPORTFOLIO_OWNER_PASSWORD_HASH_FILE: "/run/secrets/openportfolio_owner_password_hash"
+    secrets:
+      - openportfolio_owner_password_hash
+    ports:
+      - "127.0.0.1:${OPENPORTFOLIO_LOOPBACK_PORT:?Set OPENPORTFOLIO_LOOPBACK_PORT to a free loopback port for the Synology reverse proxy}:8080"
+    volumes:
+      # Persistente Daten (SQLite, Originalbelege, Config) — lokales Btrfs/ext4, niemals SMB/NFS.
+      - "${OPENPORTFOLIO_DATA_VOLUME:-openportfolio_data}:/data"
+      # Separat gesichertes Backup-Ziel außerhalb des aktiven Datenverzeichnisses.
+      - "${OPENPORTFOLIO_BACKUP_VOLUME:-openportfolio_backups}:/backups"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 60s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+secrets:
+  openportfolio_owner_password_hash:
+    file: "${OPENPORTFOLIO_OWNER_PASSWORD_HASH_FILE:?Set OPENPORTFOLIO_OWNER_PASSWORD_HASH_FILE to the private owner hash file outside git}"
+
+volumes:
+  openportfolio_data:
+  openportfolio_backups:

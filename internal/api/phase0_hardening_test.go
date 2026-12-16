@@ -39,22 +39,30 @@ func TestK08StrictEnvironmentValidationAndFailClosed(t *testing.T) {
 	}
 
 	if _, err := api.NewServer(store, api.Config{
-		Environment:   "production",
-		AuthToken:     "test-secret-token-12345",
-		SyntheticMode: true,
-		BackupDir:     filepath.Join(tmp, "backups"),
+		Environment:       "production",
+		OwnerPasswordHash: m5TestOwnerHash,
+		AuthToken:         "test-secret-token-12345",
+		SyntheticMode:     true,
+		BackupDir:         filepath.Join(tmp, "backups"),
 	}, nil); err == nil {
 		t.Fatalf("K08 FAIL: NewServer allowed SyntheticMode=true in production")
 	}
-
-	// Production with valid token must enforce 401 on read, write & backup routes and allow authorized requests.
-	srv, err := api.NewServer(store, api.Config{
+	if _, err := api.NewServer(store, api.Config{
 		Environment: "production",
 		AuthToken:   "prod-secret-token-99999",
 		BackupDir:   filepath.Join(tmp, "backups"),
+	}, nil); err == nil {
+		t.Fatalf("K08 FAIL: NewServer started production with legacy token but without owner password hash")
+	}
+
+	// Production with owner credential must enforce 401 on read, write & backup routes and allow authenticated requests.
+	srv, err := api.NewServer(store, api.Config{
+		Environment:       "production",
+		OwnerPasswordHash: m5TestOwnerHash,
+		BackupDir:         filepath.Join(tmp, "backups"),
 	}, nil)
 	if err != nil {
-		t.Fatalf("NewServer production with token: %v", err)
+		t.Fatalf("NewServer production with owner hash: %v", err)
 	}
 
 	for _, tc := range []struct {
@@ -70,16 +78,17 @@ func TestK08StrictEnvironmentValidationAndFailClosed(t *testing.T) {
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("K08 FAIL: %s %s without token returned %d, want 401", tc.method, tc.path, rec.Code)
+			t.Fatalf("K08 FAIL: %s %s without session returned %d, want 401", tc.method, tc.path, rec.Code)
 		}
 	}
 
+	sess := loginOwnerThroughHandler(t, srv.Handler())
 	authReq := httptest.NewRequest(http.MethodGet, "/api/v1/portfolios", nil)
-	authReq.Header.Set("Authorization", "Bearer prod-secret-token-99999")
+	sess.apply(authReq)
 	authRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(authRec, authReq)
 	if authRec.Code != http.StatusOK {
-		t.Fatalf("K08 FAIL: authorized GET /api/v1/portfolios returned %d, want 200", authRec.Code)
+		t.Fatalf("K08 FAIL: authenticated GET /api/v1/portfolios returned %d, want 200", authRec.Code)
 	}
 }
 
@@ -87,16 +96,17 @@ func TestK08StrictEnvironmentValidationAndFailClosed(t *testing.T) {
 func TestK14CoinbaseLiveModeBlockedBeforeMutation(t *testing.T) {
 	store, tmp := openPhase0TestStore(t)
 	srv, err := api.NewServer(store, api.Config{
-		Environment: "production",
-		AuthToken:   "prod-secret-token-99999",
-		BackupDir:   filepath.Join(tmp, "backups"),
+		Environment:       "production",
+		OwnerPasswordHash: m5TestOwnerHash,
+		BackupDir:         filepath.Join(tmp, "backups"),
 	}, nil)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
+	sess := loginOwnerThroughHandler(t, srv.Handler())
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/integrations/coinbase/sync", strings.NewReader(`{"mode":"INCREMENTAL"}`))
-	req.Header.Set("Authorization", "Bearer prod-secret-token-99999")
+	sess.apply(req)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)

@@ -1,13 +1,13 @@
 package api
 
 import (
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"path"
 	"sort"
@@ -17,6 +17,7 @@ import (
 	_ "time/tzdata"
 
 	"dev.openportfolio/app/internal/account"
+	"dev.openportfolio/app/internal/auth"
 	"dev.openportfolio/app/internal/backup"
 	"dev.openportfolio/app/internal/coinbase"
 	"dev.openportfolio/app/internal/costbasis"
@@ -32,8 +33,12 @@ import (
 )
 
 type Config struct {
-	Environment             string // "production" (default, fail-closed) or "development"
-	AuthToken               string // Required in production; when set, all /api/v1/* calls require Authorization: Bearer <token>
+	Environment             string        // "production" (default, fail-closed) or "development"
+	AuthToken               string        // Technical bearer token: full API access in development; in production scoped ONLY to /api/v1/admin/backups* (optional, >=32 chars)
+	OwnerPasswordHash       string        // Argon2id PHC string for the single owner account; mandatory in production
+	SessionTTL              time.Duration // Browser session lifetime (default 12h)
+	TrustedProxyCIDRs       []string      // Reverse proxy source IPs/CIDRs allowed to supply X-Forwarded-Proto / X-Forwarded-For
+	DevInsecureCookie       bool          // Development-only: omit Secure cookie attribute (rejected in production)
 	BackupDir               string
 	ReceiptsDir             string
 	ConfigFiles             []string
@@ -51,21 +56,25 @@ type apiRoutePattern struct {
 }
 
 type Server struct {
-	cfg        Config
-	loc        *time.Location
-	nowFn      func() time.Time
-	store      *db.Store
-	accounts   *account.Service
-	ledger     *ledger.Service
-	costbasis  *costbasis.Service
-	marketdata *marketdata.Service
-	valuation  *valuation.Engine
-	imports    *imports.Service
-	coinbase   *coinbase.Service
-	credit     *credit.Service
-	extractor  imports.PdfTextExtractor
-	apiRoutes  []apiRoutePattern
-	handler    http.Handler
+	cfg               Config
+	loc               *time.Location
+	nowFn             func() time.Time
+	store             *db.Store
+	accounts          *account.Service
+	ledger            *ledger.Service
+	costbasis         *costbasis.Service
+	marketdata        *marketdata.Service
+	valuation         *valuation.Engine
+	imports           *imports.Service
+	coinbase          *coinbase.Service
+	credit            *credit.Service
+	extractor         imports.PdfTextExtractor
+	authSvc           *auth.Service
+	trustedProxies    []*net.IPNet
+	sessionCookieName string
+	secureCookies     bool
+	apiRoutes         []apiRoutePattern
+	handler           http.Handler
 }
 
 func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) (*Server, error) {
@@ -77,11 +86,30 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 		return nil, fmt.Errorf("invalid environment %q: only 'production' or 'development' allowed", env)
 	}
 	cfg.AuthToken = strings.TrimSpace(cfg.AuthToken)
-	if env == "production" && cfg.AuthToken == "" {
-		return nil, errors.New("refusing to start in production mode without OPENPORTFOLIO_AUTH_TOKEN configured")
+	cfg.OwnerPasswordHash = strings.TrimSpace(cfg.OwnerPasswordHash)
+	if env == "production" && cfg.OwnerPasswordHash == "" {
+		return nil, errors.New("refusing to start in production mode without OPENPORTFOLIO_OWNER_PASSWORD_HASH configured")
+	}
+	if env == "production" && cfg.DevInsecureCookie {
+		return nil, errors.New("refusing to disable Secure cookies in production mode")
+	}
+	if env == "production" && cfg.AuthToken != "" && len(cfg.AuthToken) < 32 {
+		return nil, errors.New("OPENPORTFOLIO_AUTH_TOKEN must be at least 32 characters in production")
+	}
+	if cfg.OwnerPasswordHash != "" {
+		if _, err := auth.ParsePasswordHash(cfg.OwnerPasswordHash); err != nil {
+			return nil, fmt.Errorf("invalid OPENPORTFOLIO_OWNER_PASSWORD_HASH: %w", err)
+		}
+	}
+	if cfg.SessionTTL < 0 || cfg.SessionTTL > 30*24*time.Hour {
+		return nil, errors.New("invalid session TTL: must be between 1s and 720h")
 	}
 	if env == "production" && cfg.SyntheticMode {
 		return nil, errors.New("refusing to enable synthetic mode in production environment")
+	}
+	trustedProxies, err := parseTrustedProxyList(cfg.TrustedProxyCIDRs)
+	if err != nil {
+		return nil, fmt.Errorf("invalid trusted proxy list: %w", err)
 	}
 	cfg.Environment = env
 	if extractor == nil {
@@ -120,21 +148,41 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	var authSvc *auth.Service
+	if cfg.OwnerPasswordHash != "" {
+		authSvc, err = auth.NewService(store, auth.Options{
+			PasswordHash: cfg.OwnerPasswordHash,
+			SessionTTL:   cfg.SessionTTL,
+			Now:          nowFn,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("init auth service: %w", err)
+		}
+	}
+	secureCookies := !cfg.DevInsecureCookie
+	sessionCookieName := sessionCookieBaseName
+	if secureCookies {
+		sessionCookieName = sessionCookieSecurePrefix + sessionCookieBaseName
+	}
 
 	s := &Server{
-		cfg:        cfg,
-		loc:        loc,
-		nowFn:      nowFn,
-		store:      store,
-		accounts:   acctSvc,
-		ledger:     ledgerSvc,
-		costbasis:  cbSvc,
-		marketdata: mdSvc,
-		valuation:  valEng,
-		imports:    impSvc,
-		coinbase:   cbSyncSvc,
-		credit:     creditSvc,
-		extractor:  extractor,
+		cfg:               cfg,
+		loc:               loc,
+		nowFn:             nowFn,
+		store:             store,
+		accounts:          acctSvc,
+		ledger:            ledgerSvc,
+		costbasis:         cbSvc,
+		marketdata:        mdSvc,
+		valuation:         valEng,
+		imports:           impSvc,
+		coinbase:          cbSyncSvc,
+		credit:            creditSvc,
+		extractor:         extractor,
+		authSvc:           authSvc,
+		trustedProxies:    trustedProxies,
+		sessionCookieName: sessionCookieName,
+		secureCookies:     secureCookies,
 	}
 
 	mux := http.NewServeMux()
@@ -145,6 +193,11 @@ func NewServer(store *db.Store, cfg Config, extractor imports.PdfTextExtractor) 
 	}
 
 	mux.HandleFunc("GET /healthz", s.handleHealth)
+
+	// Single-owner browser authentication (M5)
+	registerAPI(http.MethodGet, "/api/v1/auth/session", s.handleAuthSession)
+	registerAPI(http.MethodPost, "/api/v1/auth/login", s.handleAuthLogin)
+	registerAPI(http.MethodPost, "/api/v1/auth/logout", s.handleAuthLogout)
 
 	// Portfolios & Saved Views (separate, consolidated & custom)
 	registerAPI(http.MethodGet, "/api/v1/portfolios", s.handleListPortfolios)
@@ -282,17 +335,18 @@ func (s *Server) withSecurityAndCaching(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
+		if s.requestHTTPS(r) {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		}
 
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			// Financial API responses must never be cached by browser or Service Worker.
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Pragma", "no-cache")
-
-			if s.cfg.AuthToken != "" {
-				auth := r.Header.Get("Authorization")
-				expected := "Bearer " + s.cfg.AuthToken
-				if subtle.ConstantTimeCompare([]byte(auth), []byte(expected)) != 1 {
-					writeProblem(w, reqID, http.StatusUnauthorized, "UNAUTHORIZED", "authentication required")
+			if !strings.HasPrefix(r.URL.Path, "/api/v1/auth/") {
+				var ok bool
+				r, ok = s.authorizeAPIRequest(w, r, reqID)
+				if !ok {
 					return
 				}
 			}
@@ -309,7 +363,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{
 		"status":        "ok",
 		"service":       "openportfolio",
-		"milestone":     "M4",
+		"milestone":     "M5",
 		"pdfExtractor":  s.extractor.BackendName(),
 		"timezone":      s.cfg.Timezone,
 		"serverDate":    now.In(s.loc).Format("2006-01-02"),
@@ -1351,18 +1405,21 @@ func (s *Server) spaHandler(assets fs.FS) http.Handler {
 }
 
 func decodeJSON(r *http.Request, dst any) error {
-	const maxJSONBytes = 2 << 20
+	return decodeJSONLimit(r, dst, 2<<20)
+}
+
+func decodeJSONLimit(r *http.Request, dst any, maxJSONBytes int64) error {
 	limited := io.LimitReader(r.Body, maxJSONBytes+1)
 	raw, err := io.ReadAll(limited)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			return domain.PayloadTooLargeError("PAYLOAD_TOO_LARGE", "JSON request body exceeds 2 MiB limit")
+			return domain.PayloadTooLargeError("PAYLOAD_TOO_LARGE", "JSON request body exceeds size limit")
 		}
 		return domain.ValidationError("INVALID_JSON", "could not read JSON request body")
 	}
-	if len(raw) > maxJSONBytes {
-		return domain.PayloadTooLargeError("PAYLOAD_TOO_LARGE", "JSON request body exceeds 2 MiB limit")
+	if int64(len(raw)) > maxJSONBytes {
+		return domain.PayloadTooLargeError("PAYLOAD_TOO_LARGE", "JSON request body exceeds size limit")
 	}
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()

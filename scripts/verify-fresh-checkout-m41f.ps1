@@ -23,6 +23,8 @@ $ctrName   = "op-fresh-ctr-$runSuffix"
 $volName   = "op-fresh-vol-$runSuffix"
 $hostPort  = Get-FreeLoopbackPort
 $prodToken = "fresh-check-token-$runSuffix"
+$freshOwnerHash = '$argon2id$v=19$m=19456,t=1,p=1$hOefkFUnv3a4W8PsRHAT5g$DqySeaVaTF32bKrplhjSTvZZBVcZimSMRouiaVhc40s'
+$freshOwnerPassword = "M5-Synthetic-Test-Passphrase-2026!"
 
 $repoRoot = (Resolve-Path ".").Path
 
@@ -97,6 +99,7 @@ try {
         -v "${volName}:/data" `
         -e OPENPORTFOLIO_ENV=production `
         -e OPENPORTFOLIO_AUTH_TOKEN=$prodToken `
+        -e "OPENPORTFOLIO_OWNER_PASSWORD_HASH=$freshOwnerHash" `
         -e OPENPORTFOLIO_DB_PATH=/data/openportfolio.sqlite `
         $imageTag serve | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "docker run fresh production container failed" }
@@ -118,7 +121,11 @@ try {
     catch { $unauthStatus = [int]$_.Exception.Response.StatusCode }
     if ($unauthStatus -ne 401) { throw "Expected 401 without token on fresh prod container, got $unauthStatus" }
 
-    $sum = Invoke-RestMethod -Uri "$base/api/v1/summary?scope=all" -Headers @{ Authorization = "Bearer $prodToken" }
+    $loginBody = @{ username = "owner"; password = $freshOwnerPassword } | ConvertTo-Json -Compress
+    $loginResp = Invoke-WebRequest -Method Post -Uri "$base/api/v1/auth/login" -ContentType "application/json" -Body $loginBody -UseBasicParsing
+    $setCookie = (($loginResp.Headers["Set-Cookie"] | Select-Object -First 1) -split ";")[0]
+    if (-not $setCookie.StartsWith("__Host-openportfolio_session=")) { throw "Fresh production login did not set session cookie" }
+    $sum = Invoke-RestMethod -Uri "$base/api/v1/summary?scope=all" -Headers @{ Cookie = $setCookie }
     if ($sum.asOf -ne $health.serverDate) {
         throw "K09 fresh prod check failed: summary.asOf=$($sum.asOf) != health.serverDate=$($health.serverDate)"
     }

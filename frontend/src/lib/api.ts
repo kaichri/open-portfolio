@@ -18,14 +18,30 @@ export class ApiProblemError extends Error {
   }
 }
 
+let csrfToken = '';
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setCsrfToken(token: string | null): void {
+  csrfToken = token ?? '';
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const headers = new Headers(init?.headers);
+  if (!headers.has('Accept')) headers.set('Accept', 'application/json');
+  const isSafe = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+  if (!isSafe && csrfToken && url.startsWith('/api/')) {
+    headers.set('X-CSRF-Token', csrfToken);
+  }
   const res = await fetch(url, {
     ...init,
     cache: 'no-store',
-    headers: {
-      Accept: 'application/json',
-      ...(init?.headers ?? {}),
-    },
+    credentials: 'same-origin',
+    headers,
   });
   if (!res.ok) {
     let code = 'HTTP_ERROR';
@@ -39,12 +55,39 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // keep default
     }
+    if (res.status === 401 && !url.startsWith('/api/v1/auth/')) {
+      unauthorizedHandler?.();
+    }
     throw new ApiProblemError(res.status, code, detail, requestId);
   }
   if (res.status === 204) {
     return undefined as T;
   }
   return (await res.json()) as T;
+}
+
+export interface AuthSessionDTO {
+  authenticated: boolean;
+  username?: string;
+  csrfToken?: string;
+  expiresAt?: string;
+  expired?: boolean;
+}
+
+export function fetchAuthSession(): Promise<AuthSessionDTO> {
+  return apiFetch<AuthSessionDTO>('/api/v1/auth/session');
+}
+
+export function loginOwner(username: string, password: string): Promise<AuthSessionDTO> {
+  return apiFetch<AuthSessionDTO>('/api/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+}
+
+export async function logoutOwner(): Promise<void> {
+  await apiFetch<void>('/api/v1/auth/logout', { method: 'POST' });
 }
 
 /** Converts an API decimal string to number strictly for UI formatting / ECharts plotting. */

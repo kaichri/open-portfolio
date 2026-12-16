@@ -26,6 +26,17 @@ Release-Blocker bleiben ausschließlich: nachgewiesener Datenverlust/-korruption
 ### Seltene numerische Sonderfälle (XIRR)
 - Bei `S > 8` Vorzeichenwechseln (z. B. monatliche Ein- und Auszahlungen an unterschiedlichen Tagen) oder extrem großen/komplexen Zahlungsströmen jenseits des kontrollierten Rechenbudgets liefert OpenPortfolio bewusst einen transparenten Status (`AMBIGUOUS_ROOT` / `NUMERICAL_LIMIT` / `UNAVAILABLE`), niemals eine falsche Rendite; TWR bleibt primäre Kennzahl. Etwaige Erweiterungen für hochfrequente `S > 8`-Muster erst bei realem Bedarf in v0.2.0+.
 
+### M5-Authentifizierung und NAS-Betrieb (nicht blockierend, v0.2.0+)
+- **Login-Rate-Limit in-memory:** Zähler setzen bei Container-Neustart zurück; bei Bedarf persistente Sperren oder ein globaler begrenzter Audit-Log ergänzen.
+- **Sitzungslebensdauer:** Aktuell absolute TTL (Default 12h) ohne gleitende Leerlaufverlängerung; optionale Idle-Timeouts/Refresh können später ergänzt werden. Abgelaufene Sitzungen werden opportunistisch bei der nächsten Anmeldung bereinigt.
+- **Owner-Verwaltung:** Passwortwechsel erfolgt über neue Hash-Datei + Neustart (invalidiert Sitzungen); ein CLI-Kommando zum direkten Setzen/Rotieren mit Datenbankprüfung ist optional.
+- **Backup-Betrieb:** Aufbewahrungsrotation, automatische verschlüsselte Off-NAS-Übertragung und Integration in eine bestehende Backup-Lösung bleiben Betreiber- bzw. v0.2.0+-Themen; MVP dokumentiert manuelle/geplante HTTP-Sicherung und Off-NAS-Pflicht vor echten Finanzdaten.
+- **Technisches Backup-Token:** Liegt in der privaten Env-Datei; optional als zusätzliches Datei-Secret (`OPENPORTFOLIO_AUTH_TOKEN_FILE`) statt Env-Variable.
+- **Argon2id-Speicherspitze:** Default `m=65536,t=3,p=2` erzeugt bei Anmeldung eine kurzzeitige Heap-Spitze (Docker-Post-Load-Messung nach vielen Test-Logins `141 MiB`, Budget `< 200 MiB`); bei Bedarf kann der Parameter auf die OWASP-Mindestgrenze abgesenkt oder `debug.FreeOSMemory` nach Verifikation erwogen werden. Kein Handlungsbedarf innerhalb der Budgets.
+- **Basis-Images:** Build-Tags (`node:22-alpine`, `golang:1.25-alpine`, `alpine:3.21`) sind nicht per Digest gepinnt; optionales Digest-Pinning für strengere Reproduzierbarkeit.
+- **HSTS/Proxy-Erkennung:** HSTS und Forwarded-Client-IP hängen von der korrekt bestätigten `OPENPORTFOLIO_TRUSTED_PROXIES`-Quelladresse ab; Secure-Cookies sind davon unabhängig immer aktiv. LAN-/WAN-Smoke-Tests auf der NAS bleiben Teil des Deployment-Abnahmeprotokolls.
+- **Kosmetik/Testkomfort:** Optionaler Theme-Umschalter auf der Login-Seite; weitere Browserläufe (Firefox/WebKit) und zusätzliche Passwort-Hash-/Rate-Limit-Randfalltests außerhalb des MVP-Risikoumfangs.
+
 ### Performance, Konfiguration, Komfort, Kosmetik, Zusatztests
 - Weitere Performanceoptimierungen (z. B. ECharts-Chunk-Splitting, zusätzliche 20k-/Langzeit-Benchmarks) nach realer DS423+-Evaluierung in v0.2.0+.
 - Erweiterte Konfigurationsmöglichkeiten, Komfortfunktionen und kosmetische UI-Verbesserungen (inkl. ggf. feinerer Playwright-Locator-Eingrenzung in `m2a-ui.spec.ts:141` und Firefox/WebKit-Zusatzläufen).
