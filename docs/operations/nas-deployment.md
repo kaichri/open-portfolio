@@ -1,10 +1,12 @@
 # OpenPortfolio · M5.1-Deployment und Betrieb auf der Synology DS423+
 
-Stand: 2026-12-16 · Zielrelease **v0.1.0 (MVP First)**
+Stand: 2026-12-17 · Zielrelease **v0.1.0 (MVP First)**
 
 Dieses Dokument beschreibt die konkrete Installation, den sicheren Betrieb, die Datensicherung
 und den Rückweg für OpenPortfolio auf der Synology DS423+. Es ergänzt die allgemeinen Regeln in
 [DEPLOYMENT.md](../../DEPLOYMENT.md) und ersetzt keine Betreiberfreigabe.
+
+**Referenzprofil.** Die unten beschriebene Loopback-Konfiguration ist das Referenzprofil für den Betrieb hinter einem Reverse Proxy; eine interne Projektbridge ohne veröffentlichten Hostport ist eine gleichwertige Alternative. Start, Backup, Verify und Offline-Restore verwenden die privaten Parameter aus der lokalen Betreiberablage. Der [NAS-Deployment-Bericht](../reviews/m5-nas-deployment-report.md) dokumentiert die Laufzeitprüfungen, die bekannte Einschränkung der lokalen Namensauflösung und den noch offenen Off-NAS-Restore-Nachweis.
 
 **Freigabegrenze:** Das tatsächliche Deployment auf der NAS, Änderungen am Synology Reverse Proxy
 und produktive Finanzdatenimporte erfolgen erst nach ausdrücklicher Freigabe des Auftraggebers.

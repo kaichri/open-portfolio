@@ -1,13 +1,13 @@
 # OpenPortfolio · Release-Backlog (MVP First)
 
-Stand: 2026-12-16
+Stand: 2026-12-17
 
 Dieses Backlog hält Themen fest, die gemäß der Prioritätsänderung **OpenPortfolio MVP First** den MVP auf der Synology DS423+ (Zielrelease **v0.1.0**) nicht blockieren. Sie werden erst nach dem MVP bzw. in v0.2.0+ angegangen, sofern der tatsächliche Betrieb sie als relevant zeigt.
 
 Release-Blocker bleiben ausschließlich: nachgewiesener Datenverlust/-korruption im normalen Betrieb; materiell falsche Finanzberechnungen; unzureichende Authentifizierung/Zugriffssicherheit; grundlegende Funktions-/Deployment-Probleme; fehlende einfache, überprüfbare Datensicherung.
 
-Die lokalen M5.1-Korrekturen adressieren F-01 und B-02 bis B-04. Die Hostprüfungen und
-Betreiberfreigabe für den leeren Erststart stehen im [M5.1-Bericht](reviews/m5.1-remediation-report.md).
+Die [M5.1-Korrekturen](reviews/m5.1-remediation-report.md) adressieren F-01 und B-02 bis B-04. Der [NAS-Deployment-Bericht](reviews/m5-nas-deployment-report.md) dokumentiert den abgenommenen Betrieb mit leerem Ledger.
+
 
 ## Zurückgestellte Themen
 
@@ -33,12 +33,13 @@ Betreiberfreigabe für den leeren Erststart stehen im [M5.1-Bericht](reviews/m5.
 - **Login-Rate-Limit in-memory:** Zähler setzen bei Container-Neustart zurück; bei Bedarf persistente Sperren oder ein globaler begrenzter Audit-Log ergänzen.
 - **Sitzungslebensdauer:** Absolute TTL (Default 12h) bis spätestens zum nächsten Serverstart. Optionale Idle-Timeouts und Refresh können später ergänzt werden.
 - **Owner-Verwaltung:** Passwortwechsel erfolgt über neue Hash-Datei + Neustart (invalidiert Sitzungen); ein CLI-Kommando zum direkten Setzen/Rotieren mit Datenbankprüfung ist optional.
-- **Backup-Betrieb:** Aufbewahrungsrotation, automatische verschlüsselte Off-NAS-Übertragung und Integration in eine bestehende Backup-Lösung bleiben Betreiber- bzw. v0.2.0+-Themen; MVP dokumentiert manuelle/geplante HTTP-Sicherung und Off-NAS-Pflicht vor echten Finanzdaten.
+- **Backup-Betrieb:** Die tägliche verifizierende Aufgabe ist eingerichtet. Automatische Aufbewahrungsrotation und verschlüsselte Off-NAS-Replikation sind v0.2.0+-Themen. Vor dem ersten echten Finanzdatenimport bleibt der tatsächlich durchgeführte Offline-Restore aus einer verschlüsselten Off-NAS-Kopie Voraussetzung.
 - **Technisches Backup-Token:** Liegt in der privaten Env-Datei; optional als zusätzliches Datei-Secret (`OPENPORTFOLIO_AUTH_TOKEN_FILE`) statt Env-Variable.
 - **Argon2id-Speicherspitze:** Default `m=65536,t=3,p=2` erzeugt bei Anmeldung eine kurzzeitige Heap-Spitze (Docker-Post-Load-Messung nach vielen Test-Logins `141 MiB`, Budget `< 200 MiB`); bei Bedarf kann der Parameter auf die OWASP-Mindestgrenze abgesenkt oder `debug.FreeOSMemory` nach Verifikation erwogen werden. Kein Handlungsbedarf innerhalb der Budgets.
 - **Basis-Images:** Build-Tags (`node:22-alpine`, `golang:1.25-alpine`, `alpine:3.21`) sind nicht per Digest gepinnt; optionales Digest-Pinning für strengere Reproduzierbarkeit.
 - **Weitere M5-Review-Punkte:** Strengere Argon2id-Mindestkosten, Origin-Prüfung beim Login, Build-Kontext-Allowlist, Healthcheck-Monitoring und Scratch-Bedarf für größere Restores. [Unabhängiger M5-Review](reviews/m5-independent-verification.md#7-nicht-blockierende-verbesserungen-release-backlog)
-- **HSTS/Proxy-Erkennung:** HSTS und Forwarded-Client-IP hängen von der korrekt bestätigten `OPENPORTFOLIO_TRUSTED_PROXIES`-Quelladresse ab; Secure-Cookies sind davon unabhängig immer aktiv. LAN-/WAN-Smoke-Tests auf der NAS bleiben Teil des Deployment-Abnahmeprotokolls.
+- **HSTS/Proxy-Erkennung:** DSM-HSTS, die wirksamen Forwarded-Header und der einzelne gemessene Upstream-Peer als Trusted Proxy sind für M5 verifiziert. Bei einer geänderten Proxy-Topologie Header und tatsächlichen Upstream-Peer erneut nachweisen.
+- **Optionales Split-DNS für v0.2.0:** Den OpenPortfolio-Hostnamen im lokalen Netz auf die NAS-Adresse auflösen. Das ermöglicht reguläres HTTPS auch für Geräte ohne lokalen Hosts-Eintrag. Im MVP sind lokaler Hosts-Eintrag und externer DDNS-Zugriff akzeptiert. Vor einer Umsetzung bestehenden Resolver, Ausfallverhalten und Rückweg prüfen.
 - **Kosmetik/Testkomfort:** Optionaler Theme-Umschalter auf der Login-Seite; weitere Browserläufe (Firefox/WebKit) und zusätzliche Passwort-Hash-/Rate-Limit-Randfalltests außerhalb des MVP-Risikoumfangs.
 
 ### Performance, Konfiguration, Komfort, Kosmetik, Zusatztests
