@@ -5,13 +5,20 @@ dist/
 *.tsbuildinfo
 node_modules/
 data/
+backups/
+receipts/
 *.sqlite
+*.sqlite3
 *.sqlite-wal
 *.sqlite-shm
+*.db
+*.bundle
+*.tar.gz
 /openportfolio
 /openportfolio.exe
 frontend/test-results/
 frontend/playwright-report/
+frontend/debug.log
 
 # Local private data and secrets (NEVER commit)
 .env
@@ -25,6 +32,8 @@ secrets/
 *.jks
 local-receipts/
 local-exports/
+deploy/nas/*.env
+deploy/nas/openportfolio_owner_password_hash
 
 # IDE & OS
 .idea/

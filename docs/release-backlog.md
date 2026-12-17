@@ -2,7 +2,7 @@
 
 Stand: 2026-12-17
 
-Dieses Backlog hält Themen fest, die gemäß der Prioritätsänderung **OpenPortfolio MVP First** den MVP auf der Synology DS423+ (Zielrelease **v0.1.0**) nicht blockieren. Sie werden erst nach dem MVP bzw. in v0.2.0+ angegangen, sofern der tatsächliche Betrieb sie als relevant zeigt.
+Dieses Backlog hält Themen fest, die gemäß der Prioritätsänderung **OpenPortfolio MVP First** den MVP auf einer Synology NAS (Zielrelease **v0.1.0**) nicht blockieren. Sie werden erst nach dem MVP bzw. in v0.2.0+ angegangen, sofern der tatsächliche Betrieb sie als relevant zeigt.
 
 Release-Blocker bleiben ausschließlich: nachgewiesener Datenverlust/-korruption im normalen Betrieb; materiell falsche Finanzberechnungen; unzureichende Authentifizierung/Zugriffssicherheit; grundlegende Funktions-/Deployment-Probleme; fehlende einfache, überprüfbare Datensicherung.
 
@@ -33,7 +33,7 @@ Die [M5.1-Korrekturen](reviews/m5.1-remediation-report.md) adressieren F-01 und 
 - **Login-Rate-Limit in-memory:** Zähler setzen bei Container-Neustart zurück; bei Bedarf persistente Sperren oder ein globaler begrenzter Audit-Log ergänzen.
 - **Sitzungslebensdauer:** Absolute TTL (Default 12h) bis spätestens zum nächsten Serverstart. Optionale Idle-Timeouts und Refresh können später ergänzt werden.
 - **Owner-Verwaltung:** Passwortwechsel erfolgt über neue Hash-Datei + Neustart (invalidiert Sitzungen); ein CLI-Kommando zum direkten Setzen/Rotieren mit Datenbankprüfung ist optional.
-- **Backup-Betrieb:** Die tägliche verifizierende Aufgabe ist eingerichtet. Automatische Aufbewahrungsrotation und verschlüsselte Off-NAS-Replikation sind v0.2.0+-Themen. Vor dem ersten echten Finanzdatenimport bleibt der tatsächlich durchgeführte Offline-Restore aus einer verschlüsselten Off-NAS-Kopie Voraussetzung.
+- **Backup-Betrieb:** Eine tägliche verifizierende Aufgabe ist über die DSM-Aufgabenplanung vorgesehen. Automatische Aufbewahrungsrotation und verschlüsselte Off-NAS-Replikation sind v0.2.0+-Themen. Vor dem ersten echten Finanzdatenimport bleibt der tatsächlich durchgeführte Offline-Restore aus einer verschlüsselten Off-NAS-Kopie Voraussetzung.
 - **Technisches Backup-Token:** Liegt in der privaten Env-Datei; optional als zusätzliches Datei-Secret (`OPENPORTFOLIO_AUTH_TOKEN_FILE`) statt Env-Variable.
 - **Argon2id-Speicherspitze:** Default `m=65536,t=3,p=2` erzeugt bei Anmeldung eine kurzzeitige Heap-Spitze (Docker-Post-Load-Messung nach vielen Test-Logins `141 MiB`, Budget `< 200 MiB`); bei Bedarf kann der Parameter auf die OWASP-Mindestgrenze abgesenkt oder `debug.FreeOSMemory` nach Verifikation erwogen werden. Kein Handlungsbedarf innerhalb der Budgets.
 - **Basis-Images:** Build-Tags (`node:22-alpine`, `golang:1.25-alpine`, `alpine:3.21`) sind nicht per Digest gepinnt; optionales Digest-Pinning für strengere Reproduzierbarkeit.
@@ -43,10 +43,12 @@ Die [M5.1-Korrekturen](reviews/m5.1-remediation-report.md) adressieren F-01 und 
 - **Kosmetik/Testkomfort:** Optionaler Theme-Umschalter auf der Login-Seite; weitere Browserläufe (Firefox/WebKit) und zusätzliche Passwort-Hash-/Rate-Limit-Randfalltests außerhalb des MVP-Risikoumfangs.
 
 ### Performance, Konfiguration, Komfort, Kosmetik, Zusatztests
-- Weitere Performanceoptimierungen (z. B. ECharts-Chunk-Splitting, zusätzliche 20k-/Langzeit-Benchmarks) nach realer DS423+-Evaluierung in v0.2.0+.
+- Weitere Performanceoptimierungen (z. B. ECharts-Chunk-Splitting, zusätzliche 20k-/Langzeit-Benchmarks) nach realer NAS-Evaluierung in v0.2.0+.
 - Erweiterte Konfigurationsmöglichkeiten, Komfortfunktionen und kosmetische UI-Verbesserungen (inkl. ggf. feinerer Playwright-Locator-Eingrenzung in `m2a-ui.spec.ts:141` und Firefox/WebKit-Zusatzläufen).
 - Zusätzliche Testabdeckung außerhalb materieller Risiken (z. B. dedizierter `0004→0005`-Upgrade-Migrationstest).
+- **Versionskonsistenz:** `frontend/package.json` trägt die Version `0.2.0`, während das Projekt als `v0.1.0` geführt wird; bei der nächsten Release-Vorbereitung vereinheitlichen.
+- **Optionale CI:** Ein minimaler GitHub-Actions-Workflow (Go-Vet/Tests, Frontend-Typecheck/Unit-Tests/Build, Secret-Scan) ist nicht Bestandteil dieses Release-Vorbereitungsauftrags und kann bei Bedarf als eigener kleiner Baustein ergänzt werden.
 
 ## Nicht Bestandteil des MVP-Backlogs
 
-Deployment, produktive Datenimporte und externe Änderungen (NAS, Tailscale, Coinbase-Livezugriff, echte Finanzdaten) benötigen weiterhin die ausdrückliche Freigabe des Auftraggebers. Parqet bleibt während der Evaluierungsphase Referenzsystem; echte Finanzdaten werden erst nach gesonderter Freigabe und vorhandener Datensicherung importiert.
+Deployment, produktive Datenimporte und externe Änderungen (NAS, privates Netz, Coinbase-Livezugriff, echte Finanzdaten) benötigen weiterhin die ausdrückliche Freigabe der Projektverantwortlichen. Parqet bleibt während der Evaluierungsphase Referenzsystem; echte Finanzdaten werden erst nach gesonderter Freigabe und vorhandener Datensicherung importiert.

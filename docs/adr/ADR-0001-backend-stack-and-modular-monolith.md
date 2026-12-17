@@ -6,7 +6,7 @@
 
 ## Kontext
 
-OpenPortfolio ist eine selbst gehostete persönliche Single-User-PWA auf einer gemeinsam genutzten Synology DS423+ (18 GB RAM), auf der bereits weitere selbst gehostete Dienste und künftig ein eigener Worker MCP für hybride lokale/cloudbasierte KI-Orchestrierung laufen. Das Architekturreview verglich `Go + SQLite`, `Go + PostgreSQL`, `TypeScript + Fastify + SQLite`, `TypeScript + Fastify + PostgreSQL` und `Java + Spring Boot + PostgreSQL`.
+OpenPortfolio ist eine selbst gehostete persönliche Single-User-PWA auf einer Synology NAS, auf der weitere selbst gehostete Dienste laufen. Das Architekturreview verglich `Go + SQLite`, `Go + PostgreSQL`, `TypeScript + Fastify + SQLite`, `TypeScript + Fastify + PostgreSQL` und `Java + Spring Boot + PostgreSQL`.
 
 ## Entscheidung
 
@@ -16,8 +16,8 @@ OpenPortfolio ist eine selbst gehostete persönliche Single-User-PWA auf einer g
 4. **Lokale PDF-Extraktion:** Gekapseltes Interface `PdfTextExtractor` mit On-Demand **`pdftotext -layout`** (`poppler-utils`) ohne Shell-Aufruf, mit striktem Timeout, Dateigrößenlimit und Prozessbeendigung unmittelbar nach Extraktion (0 MB Idle-RAM).
 5. **Standardisierte Integration & strikte KI-Unabhängigkeit:**
    - `/api/v1/*` (REST) und `/mcp` (lesendes Streamable-HTTP MCP in M6, eigene technische Identität) teilen dieselben deterministischen Abfrage-Services.
-   - Keine enge Kopplung an OpenClaw oder Worker MCP. OpenPortfolio bleibt jederzeit ohne KI-Dienste vollständig funktionsfähig. Sämtliche Finanzberechnungen erfolgen deterministisch ohne LLM.
-6. **Ziel-Performancebudgets (auf der DS423+ reproduzierbar zu validieren):**
+   - Keine enge Kopplung an externe KI-Dienste. OpenPortfolio bleibt jederzeit ohne KI-Dienste vollständig funktionsfähig. Sämtliche Finanzberechnungen erfolgen deterministisch ohne LLM.
+6. **Ziel-Performancebudgets (auf dem Ziel-NAS reproduzierbar zu validieren):**
    - Idle-RAM: **< 100 MB** (angestrebt ~20–50 MB)
    - Normalbetrieb-RAM: **< 200 MB**
    - Idle-CPU: **nahe 0 %**, keine Hintergrund-Polling-Loops oder Leerlauf-Disk-I/O

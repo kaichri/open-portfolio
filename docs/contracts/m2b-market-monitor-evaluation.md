@@ -1,11 +1,11 @@
-# M2b · Bewertung OpenClaw Market Monitor & Marktdaten-Architektur
+# M2b · Bewertung Market Monitor & Marktdaten-Architektur
 
 Stand: 2026-12-11 · Meilenstein M2b
 
-## 1. Prüfstand OpenClaw Market Monitor (nur lesend, keine Änderungen)
+## 1. Prüfstand Market Monitor (nur lesend, keine Änderungen)
 
-- **Beobachtung im lokalen Entwicklungs-Workspace:** Im Projektverzeichnis sowie auf der lokalen Windows-Entwicklungsmaschine liegt kein Quellcode, kein OpenAPI-/Schema-Vertrag und kein lokaler Endpunkt des bestehenden OpenClaw Market Monitors vor (der Dienst läuft getrennt auf der Synology DS423+, an der ohne Freigabe keine Abfragen oder Änderungen durchgeführt werden).
-- **Konsequenz (IN-06):** Die reale Abdeckung des Market Monitors (ISIN-Mapping, historische Tageskurse für Xetra / Börse Stuttgart, EZB-FX, Krypto-Wochenendkurse, Corporate Actions, Lizenz) bleibt bis zur lesenden Abnahme im Tailnet (M5/M6 oder bei expliziter Freigabe) ein dokumentierter offener Integrationsnachweis.
+- **Beobachtung im lokalen Entwicklungs-Workspace:** Im Projektverzeichnis sowie auf der lokalen Entwicklungsmaschine liegt kein Quellcode, kein OpenAPI-/Schema-Vertrag und kein lokaler Endpunkt eines bestehenden Market Monitors vor (der Dienst läuft getrennt auf einem NAS, auf dem ohne Freigabe keine Abfragen oder Änderungen durchgeführt werden).
+- **Konsequenz (IN-06):** Die reale Abdeckung des Market Monitors (ISIN-Mapping, historische Tageskurse für Xetra / Börse Stuttgart, EZB-FX, Krypto-Wochenendkurse, Corporate Actions, Lizenz) bleibt bis zur lesenden Abnahme im privaten Netz (M5/M6 oder bei expliziter Freigabe) ein dokumentierter offener Integrationsnachweis.
 - **Unabhängigkeitsgarantie:** OpenPortfolio bleibt zu 100 % eigenständig. Sämtliche historischen Bewertungen lesen ausschließlich aus den lokal persistierten SQLite-Tabellen (`instrument_listings`, `price_quotes`, `fx_quotes`) mit vollständiger Provenienz (Quelle, Handelsplatz, Währung, `observed_at`, `fetched_at`, Revision). Ein künftiger Market-Monitor-Adapter implementiert lediglich das optionale, entkoppelte Go-Interface `marketdata.QuoteProvider`.
 
 ## 2. Verbindliche EUR-Handelsplatz-Priorisierung

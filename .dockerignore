@@ -1,13 +1,42 @@
+# --- VCS / tooling ---------------------------------------------------------
 .git
 .gitignore
+.gitattributes
+
+# --- local runtime data, databases and backup artifacts (never into image) --
 data/
-docs/
-frontend/node_modules
-frontend/test-results
-frontend/playwright-report
-frontend/tsconfig.tsbuildinfo
-web/dist
-*.exe
+backups/
+receipts/
 *.sqlite
+*.sqlite3
 *.sqlite-wal
 *.sqlite-shm
+*.db
+*.bundle
+*.exe
+*.log
+
+# --- private operator data and secrets (defense in depth) ------------------
+.env
+.env.*
+secrets/
+private/
+local-receipts/
+local-exports/
+*.pem
+*.key
+*.p12
+*.jks
+deploy/nas/*.env
+deploy/nas/openportfolio_owner_password_hash
+
+# --- build outputs / dependencies -----------------------------------------
+frontend/node_modules/
+frontend/test-results/
+frontend/playwright-report/
+frontend/tsconfig.tsbuildinfo
+frontend/debug.log
+web/dist
+
+# --- documentation and test artifacts not needed to build the image --------
+docs/

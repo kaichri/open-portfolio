@@ -39,7 +39,7 @@ Alle Endpunkte liefern `Cache-Control: no-store` und Fehler als `application/pro
 | `GET/POST /api/v1/credit/reported-snapshots` | Lesen und Erfassen extern von Flatex gemeldeter Verfügungsbeträge. | Read / Config |
 | `GET/POST /api/v1/credit/scenarios`, `DELETE /api/v1/credit/scenarios/{id}` | Gespeicherte Stressszenarien verwalten (Presets gegen Löschung geschützt). | Read / Config |
 
-## 4. Vorbereitung für MCP und CK MCP (Ziel-Mapping für M6)
+## 4. Vorbereitung für MCP und CK MCP (Ziel-Mapping für M6, geplant)
 
 In M4 erfolgt **bewusst noch keine MCP-Implementierung** (diese startet erst in M6 im selben Go-Binary unter `/mcp`). Die folgenden fünf rein lesenden M6-MCP-Tools rufen direkt die in M4 implementierten und getesteten deterministischen Domain-Services und REST-Verträge auf:
 

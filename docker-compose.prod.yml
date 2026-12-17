@@ -1,6 +1,6 @@
 name: openportfolio
 
-# OpenPortfolio · eigenständiges Produktionsprofil für die Synology DS423+
+# OpenPortfolio · eigenständiges Produktionsprofil (getestet auf Synology DSM 7)
 #
 # Betreiberparameter aus der expliziten Compose-Env-Datei (siehe docs/operations/nas-deployment.md):
 #   OPENPORTFOLIO_LOOPBACK_PORT               freier Loopback-Port auf der NAS für den Synology Reverse Proxy
@@ -34,7 +34,7 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
-    # DS423+: Die dokumentierte DSM-Konfiguration hat weder CFS-Bandbreite noch einen PID-Controller.
+    # DSM 7 / cgroup v1: Ältere Hosts haben teils weder CFS-Bandbreite noch einen PID-Controller.
     mem_limit: 256m
     stop_signal: SIGTERM
     stop_grace_period: 30s

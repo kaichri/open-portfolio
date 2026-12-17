@@ -1,15 +1,15 @@
-# OpenPortfolio · M5.1-Deployment und Betrieb auf der Synology DS423+
+# OpenPortfolio · M5.1-Deployment und Betrieb auf einer Synology NAS (DSM 7)
 
 Stand: 2026-12-17 · Zielrelease **v0.1.0 (MVP First)**
 
 Dieses Dokument beschreibt die konkrete Installation, den sicheren Betrieb, die Datensicherung
-und den Rückweg für OpenPortfolio auf der Synology DS423+. Es ergänzt die allgemeinen Regeln in
+und den Rückweg für OpenPortfolio auf einer Synology NAS (DSM 7). Es ergänzt die allgemeinen Regeln in
 [DEPLOYMENT.md](../../DEPLOYMENT.md) und ersetzt keine Betreiberfreigabe.
 
 **Referenzprofil.** Die unten beschriebene Loopback-Konfiguration ist das Referenzprofil für den Betrieb hinter einem Reverse Proxy; eine interne Projektbridge ohne veröffentlichten Hostport ist eine gleichwertige Alternative. Start, Backup, Verify und Offline-Restore verwenden die privaten Parameter aus der lokalen Betreiberablage. Der [NAS-Deployment-Bericht](../reviews/m5-nas-deployment-report.md) dokumentiert die Laufzeitprüfungen, die bekannte Einschränkung der lokalen Namensauflösung und den noch offenen Off-NAS-Restore-Nachweis.
 
 **Freigabegrenze:** Das tatsächliche Deployment auf der NAS, Änderungen am Synology Reverse Proxy
-und produktive Finanzdatenimporte erfolgen erst nach ausdrücklicher Freigabe des Auftraggebers.
+und produktive Finanzdatenimporte erfolgen erst nach ausdrücklicher Freigabe der Projektverantwortlichen.
 Der erste NAS-Betrieb läuft ausschließlich mit leerem Ledger beziehungsweise synthetischen Daten.
 Werte in spitzen Klammern (`<...>`) sind vom Betreiber zu bestätigende Parameter und wurden bewusst
 nicht erfunden.
@@ -26,7 +26,7 @@ nicht erfunden.
     Datenverzeichnisses.
 - Der interne HTTP-Port `8080` wird an `127.0.0.1:<LOOPBACK_PORT>` für den Synology Reverse Proxy
   veröffentlicht. Die LAN-Isolation wird vor Ort nach Abschnitt 8 bestätigt.
-- Bestehende NAS-Dienste (weitere selbst gehostete Dienste) bleiben unverändert;
+- Bestehende NAS-Dienste bleiben unverändert;
   OpenPortfolio ist vollständig eigenständig und benötigt keine dieser Dienste.
 
 ## 2. Dateien
@@ -209,7 +209,7 @@ Container-Eigenschaften des Profils:
 - Healthcheck: `wget -qO- http://127.0.0.1:8080/healthz` alle 60 s (Startfenster 10 s, 3 Versuche).
 - `OPENPORTFOLIO_ENV=production` ist fest gesetzt; synthetische Seeds sind in Produktion gesperrt.
 
-Die DS423+-Messung vom 13.12.2026 dokumentiert einen cgroup-v1-Host ohne CFS-Bandbreite und
+Die Host-Messung dokumentiert einen cgroup-v1-Host ohne CFS-Bandbreite und
 ohne PID-Controller. Das MVP-Profil lässt die CPU-Quote und das PID-Limit weg und behält das
 Speicherlimit. Vor Ort Docker Engine, Compose, `docker info`, `/proc/cgroups` und die
 gemounteten Controller unter `/sys/fs/cgroup` prüfen. Speicherlimit, Volume-Schreibbarkeit und
@@ -217,7 +217,7 @@ Härtung am gestarteten Container verifizieren. [Unabhängiger M5-Review, B-03](
 
 ## 5. Reverse Proxy, HTTPS und Header-Vertrauen
 
-OpenPortfolio folgt den bestehenden Synology-/DDNS-/TLS-Konventionen der anderen Dienste; es werden
+OpenPortfolio folgt den bestehenden Synology-/TLS-Konventionen; es werden
 **keine** neuen WAN-Portfreigaben und keine Änderungen an bestehenden Diensten vorgenommen.
 
 1. In DSM 7 unter **Systemsteuerung → Anmeldeportal → Erweitert → Reverse Proxy** eine neue Regel
@@ -390,7 +390,7 @@ Erreichbarkeit den Dienst stoppen und erst nach einer freigegebenen Gegenmaßnah
 | Backup-Token, Sicherungszeitpunkt, Aufgabenidentität und Aufbewahrungszahl N | Synology-Aufgabenplanung |
 | Off-NAS-Sicherungsziel und Verschlüsselung | Vor produktivem Finanzdatenimport zwingend einrichten und testen |
 | Freigegebene Image-Version/Revision, Wartungsfenster und Rückweg | Erststart und spätere Update-/Restore-Fenster festlegen |
-| Freigabe des tatsächlichen Deployments | Ausdrückliche Freigabe des Auftraggebers erforderlich |
+| Freigabe des tatsächlichen Deployments | Ausdrückliche Freigabe der Projektverantwortlichen erforderlich |
 
 ## 10. Nicht Bestandteil des MVP (Release-Backlog)
 

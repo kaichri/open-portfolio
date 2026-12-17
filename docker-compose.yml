@@ -25,7 +25,7 @@ services:
       OPENPORTFOLIO_COOKIE_SECURE: "${OPENPORTFOLIO_COOKIE_SECURE:-}"
       OPENPORTFOLIO_SEED_SYNTHETIC: "${OPENPORTFOLIO_SEED_SYNTHETIC:-false}"
     ports:
-      # Localhost-only binding for local development; behind Tailscale Serve on Synology DS423+
+      # Localhost-only binding for local development; put a TLS reverse proxy in front in production.
       - "127.0.0.1:${OPENPORTFOLIO_PORT:-8080}:8080"
     volumes:
       # MUST reside on a local NAS/host filesystem (Btrfs/ext4) — NEVER over SMB or NFS!

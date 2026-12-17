@@ -12,7 +12,7 @@
 
 - Der unabhängige M4.3bc-Bericht wurde unverändert als lokaler Dokumentationscommit `2d36817` gesichert.
 - Die bestätigte Architektur bleibt unverändert: ein modularer Go-Monolith mit eingebettetem SQLite, eingebettetem React/TypeScript-PWA-Frontend und `go:embed`-Auslieferung in einem einzigen schlanken Container. Keine zusätzliche Datenbank, kein Node-/Reverse-Proxy-Container, keine neue externe Abhängigkeit außer `golang.org/x/crypto` (Argon2id). Der Finanzkern wurde nicht verändert.
-- Keine Zugriffe auf die Synology DS423+, keine Änderungen an bestehenden NAS-Diensten (weitere selbst gehostete Dienste), keine Änderungen am Synology Reverse Proxy.
+- Keine Zugriffe auf das Ziel-NAS, keine Änderungen an bestehenden NAS-Diensten, keine Änderungen am Synology Reverse Proxy.
 - Alle Tests, Beispiele und Drills verwenden ausschließlich synthetische Daten. M6 (MCP) ist nicht implementiert. Der M5-Backup-/Restore-Pfad baut auf dem abgenommenen Backup-Subsystem auf; es gab keine grundlegende Neukonstruktion und keine weiteren Backup-/Restore-Optimierungen.
 
 ---

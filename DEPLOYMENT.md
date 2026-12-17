@@ -2,13 +2,11 @@
 
 ## Betrieb und Veröffentlichung
 
-Originalbelege, Finanzdaten, Datenbankinhalte und Secrets verbleiben auf der NAS. Die lokalen Docker-Prüfungen bleiben Entwicklungstests.
-
-Die private Verwaltungs-CLI liegt außerhalb dieses Repositories. SSH-Schlüssel, Hostschlüssel und Zugangsparameter bleiben ausschließlich in der lokalen Betreiberkonfiguration.
-
-
-
-
+OpenPortfolio läuft eigenständig als Docker-Container. Deployment, Reverse Proxy, TLS, Backup und Restore
+sind in [docs/operations/nas-deployment.md](docs/operations/nas-deployment.md) beschrieben.
+Zugangsdaten, SSH-Schlüssel, Hostschlüssel und Betreiberparameter bleiben ausschließlich außerhalb des
+Repositories. Produktive Änderungen und echte Finanzdatenimporte erfordern eine ausdrückliche Freigabe.
+Die lokalen Docker-Prüfungen sind Entwicklungstests.
 
 ## OpenPortfolio Produktionsprofil (M5, MVP v0.1.0)
 

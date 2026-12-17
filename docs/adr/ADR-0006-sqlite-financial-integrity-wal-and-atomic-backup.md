@@ -6,7 +6,7 @@
 
 ## Kontext
 
-Mit dem Wechsel auf **Go + SQLite** (ADR-0001) muss sichergestellt werden, dass Ressourceneffizienz zu keinem Zeitpunkt die finanzielle Korrektheit, Transaktionssicherheit, Wiederherstellbarkeit oder Betriebssicherheit auf der Synology DS423+ beeinträchtigt.
+Mit dem Wechsel auf **Go + SQLite** (ADR-0001) muss sichergestellt werden, dass Ressourceneffizienz zu keinem Zeitpunkt die finanzielle Korrektheit, Transaktionssicherheit, Wiederherstellbarkeit oder Betriebssicherheit auf dem Ziel-NAS beeinträchtigt.
 
 ## Entscheidung
 
@@ -18,7 +18,7 @@ Mit dem Wechsel auf **Go + SQLite** (ADR-0001) muss sichergestellt werden, dass 
   - `PRAGMA journal_mode = WAL;` *(auf der Schreibverbindung beim Öffnen gesetzt)*
   - `PRAGMA temp_store = MEMORY;`
   - `PRAGMA wal_autocheckpoint = 1000;`
-- **Speicherort-Pflicht:** Die SQLite-Datenbank darf ausschließlich auf einem **lokalen NAS-Dateisystem** (z. B. lokales Btrfs/ext4-Volume der DS423+) betrieben werden — **niemals** über SMB/CIFS oder NFS, da Netzwerkdateisysteme POSIX-Dateisperren für WAL-Shm nicht zuverlässig garantieren.
+- **Speicherort-Pflicht:** Die SQLite-Datenbank darf ausschließlich auf einem **lokalen NAS-Dateisystem** (z. B. lokales Btrfs/ext4-Volume) betrieben werden — **niemals** über SMB/CIFS oder NFS, da Netzwerkdateisysteme POSIX-Dateisperren für WAL-Shm nicht zuverlässig garantieren.
 
 ### 2. Dezimalspeicherung ohne Gleitkomma- oder Sortierfehler
 - Alle Tabellen werden als SQLite **`STRICT`**-Tabellen definiert.
@@ -49,12 +49,12 @@ Mit dem Wechsel auf **Go + SQLite** (ADR-0001) muss sichergestellt werden, dass 
 
 ### 6. Containersicherheit und Laufzeit-Härtung
 - Container läuft als **Non-Root-User** (`uid/gid 10001`), mit `read_only: true` Root-Dateisystem, `cap_drop: [ALL]`, `no-new-privileges: true`, beschreibbarem Volume ausschließlich unter `/data` und begrenztem `tmpfs` unter `/tmp`.
-- Single-User-Authentifizierung (Session-Cookie `Secure`, `HttpOnly`, `SameSite=Strict`, CSRF-Schutz) zusätzlich zum privaten Tailnet (ab M5 verpflichtend im Produktivprofil; separate lesende Identität für `/mcp` in M6).
+- Single-User-Authentifizierung (Session-Cookie `Secure`, `HttpOnly`, `SameSite=Strict`, CSRF-Schutz) zusätzlich zum privaten Netz (ab M5 verpflichtend im Produktivprofil; separate lesende Identität für `/mcp` in M6 geplant).
 - `Cache-Control: no-store` für sämtliche `/api/v1/*`-Antworten; PWA-Service-Worker cacht ausschließlich statische Assets.
 - Keine privaten Finanzdaten in Logs, Fehlermeldungen (`application/problem+json`) oder Git.
 - Regelmäßige Dependency- und Container-Prüfungen (`govulncheck`, `npm audit`, Container-Image-Scan) als Teil der Wartungsroutine.
 
 ## Konsequenzen
 
-- **Positiv:** Volle ACID- und Dezimalintegrität, überprüfbar konsistente Backups, null Hintergrund-I/O, gehärteter Single-Container-Betrieb auf der DS423+.
-- **Negativ:** Netzwerk-Mounts (SMB/NFS) sind für das Datenbankverzeichnis ausgeschlossen — auf einer Synology DS423+ mit lokalem Volume ohnehin Best Practice.
+- **Positiv:** Volle ACID- und Dezimalintegrität, überprüfbar konsistente Backups, null Hintergrund-I/O, gehärteter Single-Container-Betrieb auf dem NAS.
+- **Negativ:** Netzwerk-Mounts (SMB/NFS) sind für das Datenbankverzeichnis ausgeschlossen — auf einer Synology NAS mit lokalem Volume ohnehin Best Practice.
